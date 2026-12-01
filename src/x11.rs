@@ -196,7 +196,7 @@ impl X11 {
             })
             .collect();
 
-        if outputs.is_empty() {
+        if self.monitor_dpi.is_empty() {
             // No RandR monitors at all: one output over the whole root at the
             // desktop-wide scale, which is still better than assuming 1x.
             outputs.push(Output {

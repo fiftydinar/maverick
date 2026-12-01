@@ -436,15 +436,19 @@ impl Wm {
         // The window's whole rectangle, not just its origin: a window that
         // straddles two densities is ambiguous and keeps 1x rather than
         // flickering between the two.
-        let scale = self.x11.scale_for_window(
-            crate::scale::Rect {
-                x: i32::from(client.x),
-                y: i32::from(client.y),
-                width: i32::from(client.width),
-                height: i32::from(client.height),
-            },
-            1.0,
-        );
+        // One scale for the whole desktop is the exact answer, so it skips the
+        // geometry entirely; only a mixed-density desktop has to ask per window.
+        let scale = self.x11.uniform_scale().unwrap_or_else(|| {
+            self.x11.scale_for_window(
+                crate::scale::Rect {
+                    x: i32::from(client.x),
+                    y: i32::from(client.y),
+                    width: i32::from(client.width),
+                    height: i32::from(client.height),
+                },
+                1.0,
+            )
+        });
         client.scale = scale;
 
         self.x11
