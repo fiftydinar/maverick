@@ -158,7 +158,7 @@ pub fn draw_frame(
         text.draw(
             &mut canvas,
             &title,
-            f64::from(metrics.side) + 8.0 * (f64::from(metrics.side).max(1.0) / 1.0).min(2.0),
+            f64::from(metrics.side) + 8.0 * f64::from(metrics.side).max(1.0).min(2.0),
             baseline as f32,
             px,
             colour,

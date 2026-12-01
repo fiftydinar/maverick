@@ -14,6 +14,7 @@ use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, VisualClass, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 /// DPI that means "no scaling". Every `DPI` value is read as a multiple of it,
 /// so 96 is 1.0, 144 is 1.5 and 192 is 2.0.

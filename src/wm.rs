@@ -5,11 +5,13 @@
 //! to the rules. Everything EWMH-visible on the root is maintained here.
 
 use anyhow::Result;
+use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
     EventMask, InputFocus, Keycode, ModMask, Window, WindowClass,
 };
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::bar::Bar;
 use crate::client::{Client, Kind};
@@ -540,8 +542,8 @@ impl Wm {
             let step = i16::from(self.config.layouts.stacking.cascade_step.max(1));
             let offset = ((client.stack % 12) as i16) * step;
 
-            client.x = work_area.x + i16::from(self.config.general.outer_gap) + offset;
-            client.y = work_area.y + i16::from(self.config.general.outer_gap) + offset;
+            client.x = work_area.x + self.config.general.outer_gap as i16 + offset;
+            client.y = work_area.y + self.config.general.outer_gap as i16 + offset;
         }
 
         let outer = client.outer();
@@ -1055,7 +1057,7 @@ impl Wm {
                 self.unmanage(event.window);
             }
             Event::KeyPress(event) => {
-                self.handle_key(event.detail, event.state, event.time);
+                self.handle_key(event.detail, event.state.into(), event.time);
             }
             Event::ButtonPress(event) => {
                 self.handle_button_press(event);
@@ -1189,8 +1191,13 @@ impl Wm {
                 }
             }
             Action::Launcher => {
-                if let Some(bar) = self.bar.as_mut() {
-                    bar.toggle_launcher();
+                if let Some(mut bar) = self.bar.take() {
+                    bar.toggle_launcher(&self.x11);
+                    let result = bar.paint(self);
+                    self.bar = Some(bar);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "cannot redraw the bar");
+                    }
                 }
             }
             Action::ToggleLayout => {
@@ -1619,10 +1626,11 @@ fn workspace_name(index: u32) -> &'static str {
 /// compositor and an alpha channel has nothing to blend against.
 fn compositor_running(x11: &X11) -> bool {
     let name = format!("_NET_WM_CM_S{}", x11.screen_num);
-    let Ok(atom) = x11
+    let Some(atom) = x11
         .conn
         .intern_atom(false, name.as_bytes())
-        .and_then(|cookie| cookie.reply())
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
     else {
         return false;
     };
