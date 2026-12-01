@@ -79,8 +79,10 @@ impl SyncState {
         let set = x11
             .conn
             .sync_set_counter(self.counter, value)
-            .and_then(|cookie| cookie.check());
-        if set.is_err() {
+            .ok()
+            .and_then(|cookie| cookie.check().ok());
+        if set.is_none() {
+            // The counter was destroyed, or is not ours to set.
             return false;
         }
 
@@ -101,20 +103,21 @@ impl SyncState {
             events: Some(1),
         };
 
-        match x11
-            .conn
-            .sync_create_alarm_and_get_cookie(&attributes)
-            .and_then(|(alarm, cookie)| cookie.check().map(|()| alarm))
-        {
-            Ok(alarm) => {
-                self.alarm = alarm;
-                true
-            }
-            Err(_) => {
-                self.alarm = x11rb::NONE;
-                false
-            }
+        let Ok(alarm) = x11.conn.generate_id() else {
+            return false;
+        };
+
+        let created = sync::create_alarm(&x11.conn, alarm, &attributes)
+            .ok()
+            .and_then(|cookie| cookie.check().ok());
+
+        if created.is_none() {
+            self.alarm = x11rb::NONE;
+            return false;
         }
+
+        self.alarm = alarm;
+        true
     }
 
     /// Ask the client to finish drawing, then call back once it has.
