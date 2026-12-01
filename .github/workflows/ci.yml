@@ -92,6 +92,37 @@ jobs:
       - name: Smoke test
         run: ./target/release/maverick --list-plugins
 
+  # The only job that runs the program. Everything else proves it compiles.
+  session:
+    name: session (Xvfb)
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/rust:latest
+    steps:
+      - name: Install build and X dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config libxcb1-dev libx11-dev libxkbcommon-dev fonts-dejavu-core \
+            xvfb x11-utils x11-apps
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Run a session under Xvfb
+        run: ./tests/xvfb-session.sh
+
+      - name: Upload the session log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xvfb-session-log
+          path: /tmp/tmp.*/maverick.log
+          if-no-files-found: ignore
+
   lint:
     name: clippy
     runs-on: ubuntu-latest

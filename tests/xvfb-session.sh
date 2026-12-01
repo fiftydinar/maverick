@@ -1,0 +1,146 @@
+#!/bin/sh
+# Runs maverick against Xvfb and checks it is actually a working window manager.
+#
+# This is the only test that executes the program. Everything else proves it
+# compiles; this proves it starts, takes the display, draws its own surfaces,
+# reserves space, and manages a client.
+#
+# Exits non-zero on the first thing that is not true, printing what was found.
+
+set -eu
+
+DISPLAY_NUM=":99"
+SCREEN="1280x800x24"
+WORK="$(mktemp -d)"
+
+cleanup() {
+    status=$?
+    if [ -n "${MAVERICK_PID:-}" ]; then
+        kill "$MAVERICK_PID" 2>/dev/null || true
+    fi
+    if [ -n "${CLIENT_PID:-}" ]; then
+        kill "$CLIENT_PID" 2>/dev/null || true
+    fi
+    if [ -n "${XVFB_PID:-}" ]; then
+        kill "$XVFB_PID" 2>/dev/null || true
+    fi
+    if [ "$status" -ne 0 ]; then
+        echo "--- maverick log ---"
+        cat "$WORK/maverick.log" 2>/dev/null || true
+        echo "--- window tree ---"
+        DISPLAY="$DISPLAY_NUM" xwininfo -root -tree 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+    exit "$status"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $*"
+    exit 1
+}
+
+echo "== starting Xvfb ${SCREEN} on ${DISPLAY_NUM}"
+Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN" -nolisten tcp &
+XVFB_PID=$!
+
+# Wait for the server to accept connections rather than guessing a sleep.
+for _ in $(seq 1 50); do
+    if DISPLAY="$DISPLAY_NUM" xdpyinfo >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
+DISPLAY="$DISPLAY_NUM" xdpyinfo >/dev/null 2>&1 || fail "Xvfb did not start"
+export DISPLAY="$DISPLAY_NUM"
+
+echo "== starting maverick"
+./target/release/maverick --log maverick=debug >"$WORK/maverick.log" 2>&1 &
+MAVERICK_PID=$!
+
+# It takes SUBSTRUCTURE_REDIRECT before anything else, so the property appears
+# only once it is the window manager.
+for _ in $(seq 1 50); do
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then
+        break
+    fi
+    if ! kill -0 "$MAVERICK_PID" 2>/dev/null; then
+        fail "maverick exited during startup"
+    fi
+    sleep 0.1
+done
+
+# --- it is the window manager -----------------------------------------------
+check_window=$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | sed 's/.*# //' | tr -d ' ')
+[ -n "$check_window" ] || fail "_NET_SUPPORTING_WM_CHECK is not on the root window"
+
+name=$(xprop -id "$check_window" _NET_WM_NAME 2>/dev/null | sed 's/.*= //; s/"//g')
+[ "$name" = "maverick" ] || fail "_NET_SUPPORTING_WM_CHECK names '$name', expected 'maverick'"
+echo "   WM check window: $check_window ($name)"
+
+# --- the root advertises what a panel needs ---------------------------------
+supported=$(xprop -root _NET_SUPPORTED 2>/dev/null)
+for atom in _NET_CLIENT_LIST _NET_ACTIVE_WINDOW _NET_WM_STATE _NET_WORKAREA _NET_WM_STRUT_PARTIAL; do
+    echo "$supported" | grep -q "$atom" || fail "_NET_SUPPORTED is missing $atom"
+done
+echo "   _NET_SUPPORTED advertises the expected atoms"
+
+# --- the bar and the dock exist ---------------------------------------------
+tree=$(xwininfo -root -tree 2>/dev/null)
+echo "$tree" | grep -q "maverick bar" || fail "the bar window is not on screen"
+echo "$tree" | grep -q "maverick dock" || fail "the dock window is not on screen"
+echo "   bar and dock are mapped"
+
+# --- the work area is smaller than the screen -------------------------------
+# The bar and the dock reserve vertical space; if the work area equals the
+# screen, the struts are not being applied.
+screen_height=$(xdpyinfo | awk '/dimensions:/ {split($3, d, "x"); print d[2]}')
+workarea=$(xprop -root _NET_WORKAREA 2>/dev/null | sed 's/.*= //' | tr -d ',')
+work_height=$(echo "$workarea" | awk '{print $4}')
+[ -n "$work_height" ] || fail "_NET_WORKAREA is not set"
+[ "$work_height" -lt "$screen_height" ] \
+    || fail "_NET_WORKAREA height $work_height equals the screen height $screen_height; the bar and dock reserve nothing"
+echo "   work area height $work_height < screen height $screen_height"
+
+# --- it manages a client ----------------------------------------------------
+echo "== mapping a client"
+xclock -update 1 >/dev/null 2>&1 &
+CLIENT_PID=$!
+sleep 1
+
+# A managed window has WM_STATE, and its parent is a frame rather than the root.
+client=$(xwininfo -root -tree 2>/dev/null | awk '/"xclock"/ {print $1; exit}')
+[ -n "$client" ] || fail "xclock did not create a window"
+
+state=$(xprop -id "$client" WM_STATE 2>/dev/null | sed 's/.*: //' | head -1)
+echo "$state" | grep -q "Normal" || fail "xclock does not have WM_STATE Normal (got '$state')"
+echo "   client $client has WM_STATE Normal"
+
+root_line=$(xwininfo -root 2>/dev/null | awk '/Window id:/ {print $4; exit}')
+root_id=$(printf '0x%x' "$root_line" 2>/dev/null || echo "$root_line")
+parent_line=$(xwininfo -id "$client" -tree 2>/dev/null | awk '/Parent window id:/ {print $4; exit}')
+parent_id=$(printf '0x%x' "$parent_line" 2>/dev/null || echo "$parent_line")
+
+[ -n "$parent_id" ] || fail "cannot read xclock's parent"
+[ "$parent_id" != "$root_id" ] \
+    || fail "xclock is a child of the root ($root_id); it was not reparented into a frame"
+echo "   client $client is reparented into frame $parent_id"
+
+# The frame must tell clients their decoration size, which is what a toolkit
+# reads to place shadows and popups.
+extents=$(xprop -id "$client" _NET_FRAME_EXTENTS 2>/dev/null)
+echo "$extents" | grep -q "=" || fail "_NET_FRAME_EXTENTS is not set on the managed window"
+echo "   _NET_FRAME_EXTENTS: ${extents#*= }"
+
+# --- it is in the client list ----------------------------------------------
+client_list=$(xprop -root _NET_CLIENT_LIST 2>/dev/null)
+echo "$client_list" | grep -q "$client" \
+    || fail "_NET_CLIENT_LIST does not contain $client: $client_list"
+echo "   _NET_CLIENT_LIST: ${client_list#*= }"
+
+# --- it survives -----------------------------------------------------------
+sleep 0.5
+kill -0 "$MAVERICK_PID" 2>/dev/null || fail "maverick died while managing a client"
+
+echo
+echo "all checks passed"
