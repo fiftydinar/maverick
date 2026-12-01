@@ -632,14 +632,13 @@ impl Wm {
             sequence: 0,
             event: client.window,
             window: client.window,
-            above: x11rb::NONE,
-            detail: 0,
+            above_sibling: x11rb::NONE,
             x: client.x,
             y: client.y,
             width: client.width,
             height: client.height,
             border_width: 0,
-            override_redirect: 0,
+            override_redirect: false,
         };
 
         self.x11
