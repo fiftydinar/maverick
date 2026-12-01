@@ -232,6 +232,7 @@ impl X11 {
             .map(crate::scale::MonitorDpi::dpi_to_scale)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_window(
         &self,
         parent: Window,
