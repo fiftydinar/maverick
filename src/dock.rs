@@ -125,21 +125,28 @@ impl Dock {
         Ok(dock)
     }
 
-    fn place(&mut self, x11: &X11) -> Result<()> {
-        // Bottom of the screen, full width, inset by BOTTOM_INSET so the icons
-        // do not sit on the very edge of the panel.
+    fn place(&mut self, wm: &Wm) -> Result<()> {
+        // Along its own output's bottom edge, inset so the icons do not sit on
+        // the very edge of the panel.
         let inset = (BOTTOM_INSET * self.scale).round() as i32;
-        let y =
-            i16::try_from(i32::from(x11.height) - i32::from(self.height_px) - inset).unwrap_or(0);
 
-        self.geometry = (0, y, x11.width, self.height_px);
+        let (ox, oy, ow, oh) = wm
+            .outputs
+            .get(self.output_index)
+            .map(|output| (output.x, output.y, output.width, output.height))
+            .unwrap_or((0, 0, wm.x11.width, wm.x11.height));
 
-        x11.conn.configure_window(
+        let y = i16::try_from(i32::from(oy) + i32::from(oh) - i32::from(self.height_px) - inset)
+            .unwrap_or(0);
+
+        self.geometry = (ox, y, ow, self.height_px);
+
+        wm.x11.conn.configure_window(
             self.window,
             &ConfigureWindowAux::new()
-                .x(0)
+                .x(i32::from(ox))
                 .y(i32::from(y))
-                .width(u32::from(x11.width))
+                .width(u32::from(ow))
                 .height(u32::from(self.height_px)),
         )?;
 

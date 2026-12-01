@@ -1385,11 +1385,7 @@ impl Wm {
                 }
             }
             Event::Expose(event) => {
-                if self
-                    .bar
-                    .as_ref()
-                    .is_some_and(|bar| bar.contains(event.window))
-                {
+                if self.bars.iter().any(|bar| bar.contains(event.window)) {
                     self.redraw_bar()?;
                     return Ok(());
                 }
