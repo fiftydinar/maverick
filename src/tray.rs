@@ -18,7 +18,7 @@
 #[cfg(feature = "tray")]
 mod sni;
 #[cfg(feature = "tray")]
-pub use sni::{TrayClick, TrayHost, TrayItem};
+pub use sni::{TrayClick, TrayHost};
 
 #[cfg(not(feature = "tray"))]
 mod off;

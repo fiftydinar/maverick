@@ -7,6 +7,7 @@
 use anyhow::Result;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TrayItem {
     pub id: String,
     pub title: String,

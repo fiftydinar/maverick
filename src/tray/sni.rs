@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 const REFRESH: Duration = Duration::from_millis(700);
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TrayItem {
     /// The bus name the item registered with, which is also its identity.
     pub id: String,
@@ -113,19 +114,16 @@ impl TrayHost {
         let Ok(shared) = self.shared.lock() else {
             return;
         };
-        let Some(item) = shared.items.get(index) else {
+
+        let Some(id) = shared.items.get(index).map(|item| item.id.clone()) else {
             return;
         };
-        let id = item.id.clone();
-        drop(shared);
 
-        if let Ok(mut clicks) = self
-            .shared
-            .lock()
-            .map(|s| s.clicks.lock().unwrap_or_else(|e| e.into_inner()))
-        {
-            clicks.push((id, click));
-        }
+        let Ok(mut clicks) = shared.clicks.lock() else {
+            return;
+        };
+
+        clicks.push((id, click));
     }
 
     pub fn available(&self) -> bool {
