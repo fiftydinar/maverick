@@ -92,30 +92,22 @@ impl SyncState {
             lo: self.expected as u32,
         };
 
-        let attributes = sync::AlarmAttributes {
-            trigger: sync::Trigger {
-                counter: self.counter,
-                wait_value: trigger,
-                test_type: sync::TestType::POSITIVE_COMPARISON,
-            },
-            delta: sync::Int64 { hi: 0, lo: 1 },
-            events: true,
+        let attributes = sync::CreateAlarmAux {
+            counter: Some(self.counter),
+            value_type: Some(sync::VALUETYPE::ABSOLUTE),
+            value: Some(trigger),
+            test_type: Some(sync::TESTTYPE::POSITIVE_COMPARISON),
+            delta: Some(sync::Int64 { hi: 0, lo: 1 }),
+            events: Some(1),
         };
 
         match x11
             .conn
-            .sync_create_alarm(
-                sync::CA::COUNTER
-                    | sync::CA::VALUE
-                    | sync::CA::TEST_TYPE
-                    | sync::CA::DELTA
-                    | sync::CA::EVENTS,
-                &attributes,
-            )
-            .and_then(|cookie| cookie.reply())
+            .sync_create_alarm_and_get_cookie(&attributes)
+            .and_then(|(alarm, cookie)| cookie.check().map(|()| alarm))
         {
-            Ok(reply) => {
-                self.alarm = reply.alarm;
+            Ok(alarm) => {
+                self.alarm = alarm;
                 true
             }
             Err(_) => {
