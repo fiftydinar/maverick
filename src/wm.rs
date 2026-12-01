@@ -15,7 +15,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::bar::Bar;
 use crate::client::{Client, Kind};
-use crate::config::{Config, KeyBinding, LayoutMode, ModKey};
+use crate::config::{Config, KeyBinding, LayoutMode};
 use crate::decor::{self, DecorMetrics};
 use crate::layout::{self, Placement, Rect};
 use crate::text::TextEngine;
@@ -50,7 +50,6 @@ pub struct Wm {
     keymap: crate::x11::Keymap,
     bindings: Vec<(Keycode, u16, Action)>,
     wm_check: Window,
-    composited: bool,
     stack_counter: u64,
     struts: Struts,
     /// Set while we are moving or resizing a window with the pointer.
@@ -154,7 +153,6 @@ impl Wm {
             keymap: crate::x11::Keymap::default(),
             bindings: Vec::new(),
             wm_check,
-            composited,
             stack_counter: 0,
             struts: Struts::default(),
             drag: None,
@@ -1416,7 +1414,7 @@ impl Wm {
         let dx = event.root_x - drag.start_pointer.0;
         let dy = event.root_y - drag.start_pointer.1;
 
-        let (start_x, start_y, start_w, start_h) = drag.start_geometry;
+        let (start_x, start_y, _, _) = drag.start_geometry;
         let window = drag.window;
 
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {

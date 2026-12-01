@@ -14,7 +14,7 @@ use x11rb::protocol::xproto::Window;
 use crate::client::Client;
 use crate::config::{Button, Decorations};
 use crate::text::TextEngine;
-use crate::theme::{Raster, Rgba, Theme};
+use crate::theme::{Raster, Theme};
 use crate::x11::X11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
