@@ -71,20 +71,38 @@ impl DecorMetrics {
 /// Everything is composed into one buffer and uploaded once: background, the
 /// buttons, then the title. Uploading three times would tear within the frame
 /// on a slow connection.
+/// Everything a frame needs besides the connection and the theme. Grouped so
+/// the call site reads as a decision rather than a positional list.
+pub struct FrameSpec<'a> {
+    pub metrics: DecorMetrics,
+    pub client: &'a Client,
+    pub frame: Window,
+    pub width: u16,
+    pub height: u16,
+    pub focused: bool,
+    pub buttons: &'a [Button],
+    pub show_title: bool,
+    pub font_size: f32,
+}
+
 pub fn draw_frame(
     x11: &X11,
     theme: &mut Theme,
     text: &TextEngine,
-    metrics: DecorMetrics,
-    client: &Client,
-    frame: Window,
-    width: u16,
-    height: u16,
-    focused: bool,
-    buttons: &[Button],
-    show_title: bool,
-    font_size: f32,
+    spec: FrameSpec<'_>,
 ) -> Result<()> {
+    let FrameSpec {
+        metrics,
+        client,
+        frame,
+        width,
+        height,
+        focused,
+        buttons,
+        show_title,
+        font_size,
+    } = spec;
+
     if width == 0 || height == 0 {
         return Ok(());
     }
@@ -147,7 +165,7 @@ pub fn draw_frame(
         text.draw(
             &mut canvas,
             &title,
-            (f64::from(metrics.side) + 8.0 * f64::from(metrics.side).max(1.0).min(2.0)) as f32,
+            (f64::from(metrics.side) + 8.0 * f64::from(metrics.side).clamp(1.0, 2.0)) as f32,
             baseline as f32,
             px,
             colour,

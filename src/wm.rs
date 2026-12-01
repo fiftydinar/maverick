@@ -275,7 +275,7 @@ impl Wm {
             .set_cardinals(self.x11.root, atoms.net_number_of_desktops, &[count])
             .ok();
 
-        let names: Vec<&str> = (1..=count).map(|n| workspace_name(n)).collect();
+        let names: Vec<&str> = (1..=count).map(workspace_name).collect();
         let joined = names.join("\0") + "\0";
         self.x11
             .conn
@@ -536,7 +536,7 @@ impl Wm {
         // Cascade windows that do not ask for a position, so new windows do not
         // land exactly on top of each other.
         if client.x == 0 && client.y == 0 {
-            let step = i16::from(self.config.layouts.stacking.cascade_step.max(1));
+            let step = self.config.layouts.stacking.cascade_step.max(1);
             let offset = ((client.stack % 12) as i16) * step;
 
             client.x = work_area.x + self.config.general.outer_gap as i16 + offset;
@@ -923,20 +923,19 @@ impl Wm {
 
         let client = client.clone();
 
-        if let Err(err) = decor::draw_frame(
-            &self.x11,
-            &mut self.theme,
-            &self.text,
+        let spec = decor::FrameSpec {
             metrics,
-            &client,
+            client: &client,
             frame,
             width,
             height,
-            focus,
-            &buttons,
+            focused: focus,
+            buttons: &buttons,
             show_title,
             font_size,
-        ) {
+        };
+
+        if let Err(err) = decor::draw_frame(&self.x11, &mut self.theme, &self.text, spec) {
             tracing::warn!(%err, "cannot draw decoration");
         }
     }
@@ -1500,7 +1499,7 @@ impl Wm {
                     .clients
                     .iter()
                     .find(|client| client.window == event.window)
-                    .map_or(false, |client| client.fullscreen);
+                    .is_some_and(|client| client.fullscreen);
 
                 let want = match action {
                     0 => false,
@@ -1628,7 +1627,7 @@ fn parse_action(text: &str) -> Option<Action> {
         return Some(Action::Spawn(command.to_string()));
     }
     if let Some(index) = text.strip_prefix("workspace:") {
-        return index.parse().ok().map(|index| Action::Workspace(index));
+        return index.parse().ok().map(Action::Workspace);
     }
     if let Some(direction) = text.strip_prefix("focus:") {
         return parse_direction(direction).map(Action::FocusDir);

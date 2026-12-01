@@ -73,17 +73,15 @@ impl SizeHints {
         let mut w = width.max(self.min_width).min(self.max_width);
         let mut h = height.max(self.min_height).min(self.max_height);
 
-        if self.width_inc > 0 {
-            let base = self.base_width.max(self.min_width);
-            if w > base {
-                w = base + (w - base) / self.width_inc * self.width_inc;
-            }
+        if let Some(steps) =
+            (w.saturating_sub(self.base_width.max(self.min_width))).checked_div(self.width_inc)
+        {
+            w = self.base_width.max(self.min_width) + steps * self.width_inc;
         }
-        if self.height_inc > 0 {
-            let base = self.base_height.max(self.min_height);
-            if h > base {
-                h = base + (h - base) / self.height_inc * self.height_inc;
-            }
+        if let Some(steps) =
+            (h.saturating_sub(self.base_height.max(self.min_height))).checked_div(self.height_inc)
+        {
+            h = self.base_height.max(self.min_height) + steps * self.height_inc;
         }
 
         (w, h)

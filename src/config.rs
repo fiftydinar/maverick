@@ -69,20 +69,11 @@ pub enum ModKey {
     Alt,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Layouts {
     pub tiling: Tiling,
     pub stacking: Stacking,
-}
-
-impl Default for Layouts {
-    fn default() -> Self {
-        Self {
-            tiling: Tiling::default(),
-            stacking: Stacking::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -199,22 +190,13 @@ pub struct KeyBinding {
     pub action: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Plugins {
     /// Modules that are allowed to load. Empty means "everything the bar and
     /// the WM ship", so enabling one plugin does not silently disable others.
     pub enabled: Vec<String>,
     pub disabled: Vec<String>,
-}
-
-impl Default for Plugins {
-    fn default() -> Self {
-        Self {
-            enabled: Vec::new(),
-            disabled: Vec::new(),
-        }
-    }
 }
 
 impl Plugins {

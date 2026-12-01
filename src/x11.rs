@@ -271,6 +271,7 @@ impl X11 {
             .map_or(1.0, |o| o.scale)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_window(
         &self,
         parent: Window,
@@ -424,11 +425,11 @@ impl X11 {
 
             let unshifted = chunk.first().copied().unwrap_or(0);
             let shifted = chunk.get(1).copied().unwrap_or(unshifted);
-            code_to_syms.insert(keycode, (u32::from(unshifted), u32::from(shifted)));
+            code_to_syms.insert(keycode, (unshifted, shifted));
 
             for &keysym in chunk {
                 // First match wins: the lower group is the layout in use.
-                sym_to_code.entry(u32::from(keysym)).or_insert(keycode);
+                sym_to_code.entry(keysym).or_insert(keycode);
             }
         }
 
@@ -494,13 +495,7 @@ impl X11 {
                 32,
                 window,
                 self.atoms.wm_protocols,
-                [
-                    self.atoms.wm_delete_window,
-                    x11rb::CURRENT_TIME as u32,
-                    0,
-                    0,
-                    0,
-                ],
+                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
             );
             self.conn
                 .send_event(false, window, xproto::EventMask::NO_EVENT, event)?;
