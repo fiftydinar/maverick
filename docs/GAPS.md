@@ -93,12 +93,6 @@ resizes the window every time the pointer crosses the boundary — but it is a
 limitation, not a solution. The real fix is the one the server cannot do today:
 scale the window per monitor, which needs a compositor.
 
-### Per-monitor bars
-
-The bar and the dock are one of each, on the primary output's scale. A
-mixed-density desktop needs one bar per output so each is drawn at its own
-density. That is not implemented.
-
 ### Frame timing
 
 `_NET_WM_FRAME_DRAWN` and `_NET_WM_FRAME_TIMINGS` are not advertised, because

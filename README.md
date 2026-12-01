@@ -123,10 +123,10 @@ blurs them is whatever compositor is running underneath.
 | | |
 |---|---|
 | stacking and tiling | per workspace, `super+space` toggles |
-| top bar | start button, app menu, workspaces, status, tray, clock |
-| bottom dock | pinned and running applications, icons, click to focus or minimize |
+| top bar | one per output, at that output's own scale |
+| bottom dock | one per output; pinned and running applications, click to focus or minimize |
 | decorations | SVG titlebar, rounded corners, configurable height and buttons |
-| per-output scale | from the RandR `DPI` property, 96 = 1x |
+| per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, then 1x |
 | system tray | StatusNotifierItem over D-Bus, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
