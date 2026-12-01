@@ -102,7 +102,7 @@ echo "   bar and dock are mapped"
 # --- the work area is smaller than the screen -------------------------------
 # The bar and the dock reserve vertical space; if the work area equals the
 # screen, the struts are not being applied.
-screen_height=$(xdpyinfo | awk '/dimensions:/ {split($3, d, "x"); print d[2]}')
+screen_height=$(xdpyinfo | awk '/dimensions:/ {split($2, d, "x"); print d[2]}')
 workarea=$(xprop -root _NET_WORKAREA 2>/dev/null | sed 's/.*= //' | tr -d ',')
 work_height=$(echo "$workarea" | awk '{print $4}')
 [ -n "$work_height" ] || fail "_NET_WORKAREA is not set"

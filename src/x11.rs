@@ -324,7 +324,7 @@ impl X11 {
         // A window whose visual differs from its parent's must carry a
         // colormap; the ARGB visual always does. Merging it here keeps every
         // caller from having to remember.
-        let mut aux = aux.clone();
+        let mut aux = *aux;
         if visual != 0 {
             aux.colormap = self.argb_colormap;
         }
