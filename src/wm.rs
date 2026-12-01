@@ -478,12 +478,15 @@ impl Wm {
             ),
         )?;
 
-        self.x11.conn.map_window(frame)?;
-        self.x11.conn.map_window(window)?;
-
+        // Reparent first, while the client is still unmapped: reparenting a
+        // mapped window emits an UnmapNotify for it, which reads exactly like
+        // the client withdrawing and would make the WM undo its own work.
         if let Some(frame) = client.frame {
             self.x11.conn.reparent_window(window, frame, 0, 0)?;
         }
+
+        self.x11.conn.map_window(frame)?;
+        self.x11.conn.map_window(window)?;
 
         self.set_frame_extents(&client)?;
         self.set_wm_state(&client, 1)?;
@@ -496,10 +499,11 @@ impl Wm {
         self.arrange_current();
         if !existing {
             self.focus_window(window_id);
-        } else {
-            self.update_client_list();
         }
 
+        // Unconditional: a taskbar reads _NET_CLIENT_LIST, and a new window used
+        // to skip this because the focus path ran instead.
+        self.update_client_list();
         self.refresh_dock();
 
         self.x11.flush();

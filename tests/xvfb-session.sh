@@ -120,8 +120,9 @@ sleep 1
 client=$(xwininfo -root -tree 2>/dev/null | awk '/"xclock"/ {print $1; exit}')
 [ -n "$client" ] || fail "xclock did not create a window"
 
-state=$(xprop -id "$client" WM_STATE 2>/dev/null | sed 's/.*: //' | head -1)
-echo "$state" | grep -q "Normal" || fail "xclock does not have WM_STATE Normal (got '$state')"
+# ICCCM: WM_STATE value 1 is Normal.
+state=$(xprop -id "$client" -notype WM_STATE 2>/dev/null || true)
+echo "$state" | grep -qE "= 1\b"     || fail "xclock does not have WM_STATE 1 (Normal). xprop said: $state"
 echo "   client $client has WM_STATE Normal"
 
 root_line=$(xwininfo -root 2>/dev/null | awk '/Window id:/ {print $4; exit}')
