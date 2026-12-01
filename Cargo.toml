@@ -13,11 +13,14 @@ name = "maverick"
 path = "src/main.rs"
 
 [features]
-# The system tray speaks D-Bus (StatusNotifierItem). zbus is a pure-Rust
-# implementation, so enabling this pulls in no C library, and disabling it
-# removes the dependency from the build entirely.
-default = ["tray"]
+# Two optional D-Bus clients, each behind its own feature so that a build with
+# neither leaves zbus out of the dependency graph entirely.
+#
+# `tray`       system tray: StatusNotifierWatcher.
+# `appmenu`    the focused application's own menu bar, over org.gtk.Menus.
+default = ["tray", "appmenu"]
 tray = ["dep:zbus"]
+appmenu = ["dep:zbus"]
 
 [dependencies]
 # The only X11 binding. No xcb, no xlib, no toolkit underneath.
@@ -41,7 +44,8 @@ fontdue = "0.9"
 # Locating the user's font file by family name.
 fontdb = "0.24"
 
-# Only with the `tray` feature; see [features].
+# Only with the `tray` or `appmenu` features; see [features]. Pure Rust: no
+# libdbus, no C.
 zbus = { version = "6", optional = true }
 
 anyhow = "1"

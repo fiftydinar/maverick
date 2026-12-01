@@ -5,6 +5,7 @@
 //! rasterised at the output's own scale factor, so a 1.5x or 2x output gets
 //! sharp edges instead of a stretched 1x bitmap.
 
+mod appmenu;
 mod bar;
 mod client;
 mod config;
@@ -14,6 +15,7 @@ mod dock;
 mod icons;
 mod layout;
 mod plugins;
+mod popup;
 mod scale;
 mod sync;
 mod text;

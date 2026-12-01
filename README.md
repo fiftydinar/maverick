@@ -23,18 +23,29 @@ and Qt builds read, so the desktop chrome and the applications agree.
 size; text is rasterised the same way. Nothing is a stretched bitmap, which is
 what makes fractional scales look right instead of fuzzy.
 
-**The system tray speaks D-Bus, and that dependency is optional.** Tray icons
-come from `org.kde.StatusNotifierItem`, which is what GTK3, Qt and Electron all
-publish. `zbus` is pulled in only by the `tray` feature:
+**The system tray and the global menu bar speak D-Bus, and that dependency is
+optional.** Tray icons come from `org.kde.StatusNotifierItem`, which is what GTK3,
+Qt and Electron all publish. The menu bar comes from `org.gtk.Menus`, which is
+what any `GtkApplication` publishes when it sets a menubar. Both are pure protocol:
+no GTK, Qt or other toolkit is linked, and `zbus` is pulled in only by the two
+features that need it:
 
 ```toml
 [features]
-default = ["tray"]
+default = ["tray", "appmenu"]
 tray = ["dep:zbus"]
+appmenu = ["dep:zbus"]
 ```
 
 Build with `--no-default-features` and the binary has no D-Bus dependency at
-all; the tray module reports no items and nothing else changes.
+all; the tray reports no items, the menu bar stays empty, and nothing else
+changes.
+
+**The global menu bar is real, not a mock.** The focused application's own
+File / Edit / View hierarchy is read over `org.gtk.Menus` — the same path GNOME
+Shell and Unity use — and its entries are invoked through `org.gtk.Actions`.
+Nothing is guessed and no application is patched. `docs/GAPS.md` says exactly
+which applications publish a menubar and which do not.
 
 ## Build
 
@@ -128,6 +139,7 @@ blurs them is whatever compositor is running underneath.
 | decorations | SVG titlebar, rounded corners, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, then 1x |
 | system tray | StatusNotifierItem over D-Bus, optional |
+| global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
 

@@ -1501,6 +1501,36 @@ impl Wm {
     fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
         let mods = state & 0x00ff;
 
+        // Escape closes the application menu. The launcher already consumes it
+        // through its own input handler, so this only runs when the cascade is
+        // what is open.
+        if keycode == 9 && self.bars.iter().any(|bar| bar.popup_open()) {
+            let mut bars = std::mem::take(&mut self.bars);
+
+            for bar in &mut bars {
+                bar.close_popup(&self.x11);
+            }
+
+            let repaint = {
+                let mut failure = None;
+                for bar in &mut bars {
+                    if let Err(err) = bar.paint(self) {
+                        failure = Some(err);
+                    }
+                }
+                failure
+            };
+
+            self.bars = bars;
+
+            if let Some(err) = repaint {
+                tracing::warn!(%err, "cannot redraw the bar");
+            }
+
+            self.x11.flush();
+            return;
+        }
+
         // An open launcher owns the keyboard: typing filters the list, Escape
         // closes, Return runs. The WM bindings are not consulted.
         if self.bars.iter().any(|bar| bar.launcher_open()) {
@@ -1774,7 +1804,13 @@ impl Wm {
             };
 
             let mut bar = self.bars.remove(bar_index);
-            let result = bar.click(self, event.event, i32::from(event.event_x), button);
+            let result = bar.click(
+                self,
+                event.event,
+                i32::from(event.event_x),
+                i32::from(event.event_y),
+                button,
+            );
             self.bars.insert(bar_index, bar);
 
             if let Err(err) = result {
@@ -1782,6 +1818,32 @@ impl Wm {
             }
             self.x11.flush();
             return;
+        }
+
+        // A click on a client, the desktop or anything else dismisses an open
+        // application menu: the menu is modal to the pointer by convention.
+        if self.bars.iter().any(|bar| bar.popup_open()) {
+            let mut bars = std::mem::take(&mut self.bars);
+
+            for bar in &mut bars {
+                bar.close_popup(&self.x11);
+            }
+
+            let repaint = {
+                let mut failure = None;
+                for bar in &mut bars {
+                    if let Err(err) = bar.paint(self) {
+                        failure = Some(err);
+                    }
+                }
+                failure
+            };
+
+            self.bars = bars;
+
+            if let Some(err) = repaint {
+                tracing::warn!(%err, "cannot redraw the bar");
+            }
         }
 
         let window = self
@@ -2013,8 +2075,9 @@ pub struct BarContext {
     pub layout: LayoutMode,
 }
 
-/// The focused client, for the app menu module. Nothing reads it yet because
-/// there is no menu provider; see `docs/GAPS.md`.
+/// The focused client. Kept on the bar's context so a module can name the
+/// application it is drawing for; the menu bar itself reads its model from
+/// `ModuleCtx::appmenu`.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct FocusInfo {

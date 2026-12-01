@@ -3,22 +3,53 @@
 What this build does not do, why, and what it would take. Written down so that
 "not implemented" is a known state rather than a surprise.
 
-## Requested, not yet implemented
+## Implemented: the global application menu
 
-### Global application menu (File / New / …)
+The `appmenu` module shows the focused application's own menu bar — File, Edit,
+View and their submenus — and invokes its entries. This was previously listed
+here as unimplementable; that was wrong, and the correction matters.
 
-There is no X11 protocol for a window manager to read another application's menu
-bar. The options that exist:
+GTK has published a menu bar over D-Bus since 2.32, and GTK 3 and GTK 4 both
+still do. An application that calls `gtk_application_set_menubar()` exports its
+`GMenuModel` as an `org.gtk.Menus` object and stamps the bus name and object
+paths onto every one of its toplevel windows:
 
-| route | who supports it | state |
-|---|---|---|
-| D-Bus `com.canonical.AppMenu.Registrar` | GTK3 apps built with appmenu support, some Qt | not implemented |
-| `_GTK_MENUBAR_OBJECT_PATH` X property | a subset of GTK3 apps | not implemented |
-| GTK4 / Qt6 native menus | nothing exported | impossible without app cooperation |
+| property | meaning |
+|---|---|
+| `_GTK_UNIQUE_BUS_NAME` | the `:1.N` name to call |
+| `_GTK_APPLICATION_OBJECT_PATH` | the `org.gtk.Actions` object |
+| `_GTK_MENUBAR_OBJECT_PATH` | the `org.gtk.Menus` object for the menubar |
+| `_GTK_APP_MENU_OBJECT_PATH` | the same for the app menu, when there is one |
 
-So the `appmenu` module renders an entry list that is currently always empty. A
-D-Bus provider is the only real path, and even then most modern applications
-will not populate it. This is a property of the ecosystem, not of this WM.
+Source: `gtk/gtkapplication-x11.c`, `gtk_application_impl_x11_handle_window_realize`,
+identical in the `gtk-3-24` and `main` branches. The WM reads those properties off
+the focused window, calls `org.gtk.Menus.Start(au)`, walks the returned link
+graph, and invokes entries through `org.gtk.Actions.Activate(s, av, a{sv})`.
+See `src/appmenu.rs` and `src/appmenu/dbus.rs`.
+
+**No toolkit is involved.** `org.gtk.Menus` is a name on the bus, not a library:
+the model is read as D-Bus variants by the pure-Rust `zbus`, and the properties
+are read by `x11rb`. Nothing links `libgtk`, `libQt` or any other toolkit.
+
+### What still does not work
+
+- **Applications that never set a menubar.** Many GNOME applications put nothing
+  in `set_menubar()` and rely on GNOME Shell's `AppMenu` instead, which is a flat
+  list built from the `.desktop` file's `Actions=` key. Those get an empty bar.
+  A `.desktop` fallback is not implemented.
+- **Applications with only an in-window menubar** (most Qt applications, GTK
+  applications that do not use `GtkApplication`). There is no protocol for those
+  and none is possible without application cooperation.
+- **Qt.** `QGuiApplication` has `set_desktop_file_name` but publishes no menu
+  model; Qt's global menu support went through the dead Unity registrar.
+- **The dead route.** `com.canonical.AppMenu.Registrar` is not implemented and
+  will not be: it needed patched toolkits and never had real adoption.
+- **Keyboard navigation of the cascade.** Clicking works; arrow keys, mnemonics
+  and hover-to-open are not wired up. The mnemonic markers are parsed
+  (`label_and_mnemonic`), so underlines in the bar are the next step.
+- **The app menu as a separate button.** When an application publishes
+  `_GTK_APP_MENU_OBJECT_PATH` the menubar path is preferred; the flat app menu is
+  only used when there is no menubar.
 
 ### System tray: XEmbed
 

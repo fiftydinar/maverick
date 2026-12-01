@@ -64,6 +64,13 @@ pub trait Module {
 pub enum ClickAction {
     ToggleLauncher,
     FocusWorkspace(usize),
+    /// Open the focused application's menu at one of its top-level entries.
+    /// `offset` is that button's left edge inside the module, in device pixels,
+    /// so the popup can be hung under the button that was clicked.
+    OpenAppMenu {
+        entry: usize,
+        offset: i32,
+    },
 }
 
 pub struct ModuleCtx<'a> {
@@ -80,6 +87,9 @@ pub struct ModuleCtx<'a> {
     /// can still draw them. Rasterising needs `&mut Theme` and happens once in
     /// [`Bar::paint`].
     pub glyphs: &'a HashMap<String, Raster>,
+    /// Top-level entries of the focused application's menu bar, ready to draw.
+    /// Empty when the application publishes none.
+    pub appmenu: &'a [crate::appmenu::MenuEntry],
 }
 
 pub struct Bar {
@@ -94,8 +104,46 @@ pub struct Bar {
     /// agree even for content-sized modules.
     widths: Vec<u16>,
     menu: Option<Menu>,
+    /// The focused application's menu bar, and the model behind it.
+    appmenu: AppMenuState,
+    /// The open cascade for one of that menu bar's entries.
+    popup: Option<crate::popup::Popup>,
+    /// Which top-level entry the open cascade belongs to, so a second click on
+    /// the same button closes it instead of reopening it.
+    popup_entry: Option<usize>,
     last_paint: Option<SystemTime>,
     geometry: (i16, i16, u16, u16),
+}
+
+/// The focused application's menu, and where it comes from.
+///
+/// The bar owns this rather than the `appmenu` module: a module is a renderer
+/// that reads a snapshot out of [`ModuleCtx`], and the popup needs the same tree
+/// the module draws. Keeping the provider here is what lets both see one model.
+struct AppMenuState {
+    host: crate::appmenu::AppMenuHost,
+    /// The application whose menu is loaded, read off the focused window.
+    target: Option<crate::appmenu::Target>,
+    /// The window `target` was read from, so it is only re-read on focus change.
+    window: Option<Window>,
+    entries: Vec<crate::appmenu::MenuEntry>,
+    /// The provider's generation at the last read, so a repaint only happens on
+    /// a real change.
+    generation: u64,
+}
+
+impl AppMenuState {
+    fn new() -> Self {
+        Self {
+            // Starting never fails: an unavailable bus leaves an empty menu.
+            host: crate::appmenu::AppMenuHost::start()
+                .expect("AppMenuHost::start is infallible by construction"),
+            target: None,
+            window: None,
+            entries: Vec::new(),
+            generation: 0,
+        }
+    }
 }
 
 impl Bar {
@@ -143,6 +191,9 @@ impl Bar {
             modules,
             widths: vec![0; count],
             menu: None,
+            appmenu: AppMenuState::new(),
+            popup: None,
+            popup_entry: None,
             last_paint: None,
             geometry: (0, 0, wm.x11.width, height_px),
         };
@@ -224,6 +275,7 @@ impl Bar {
     /// Destroy the bar's windows. Called when its output goes away.
     pub fn destroy(&mut self, x11: &X11) {
         self.close_launcher(x11);
+        self.close_appmenu(x11);
         let _ = x11.conn.destroy_window(self.window);
         x11.flush();
     }
@@ -234,7 +286,12 @@ impl Bar {
     }
 
     pub fn contains(&self, window: Window) -> bool {
-        window == self.window || self.menu.as_ref().is_some_and(|menu| menu.window == window)
+        window == self.window
+            || self.menu.as_ref().is_some_and(|menu| menu.window == window)
+            || self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.contains(window))
     }
 
     /// Height the bar reserves at the top, in device pixels.
@@ -250,6 +307,10 @@ impl Bar {
     /// Open or close the launcher. The desktop index is built here, on request,
     /// never in the background.
     pub fn toggle_launcher(&mut self, x11: &X11) {
+        // The launcher and the application menu are two popups over the same
+        // bar; only one of them may be open.
+        self.close_appmenu(x11);
+
         if self.menu.is_some() {
             self.close_launcher(x11);
             return;
@@ -274,6 +335,152 @@ impl Bar {
             let _ = x11.conn.destroy_window(menu.window);
             x11.flush();
         }
+    }
+
+    fn close_appmenu(&mut self, x11: &X11) {
+        self.popup_entry = None;
+        if let Some(mut popup) = self.popup.take() {
+            popup.close(x11);
+        }
+    }
+
+    /// True when the application menu cascade is open.
+    pub fn popup_open(&self) -> bool {
+        self.popup.is_some()
+    }
+
+    /// Close the cascade, if one is open. A click outside the bar does this.
+    pub fn close_popup(&mut self, x11: &X11) {
+        if self.popup.is_some() {
+            self.close_appmenu(x11);
+        }
+    }
+
+    /// Re-read which application is focused and what it publishes.
+    ///
+    /// The target costs three property reads on the focused window, so it is
+    /// only re-read when focus actually moves. The model itself is refreshed by
+    /// the provider's own thread, and its generation counter says when the
+    /// result is different from what is on screen.
+    ///
+    /// Returns true when the model changed, which means an open cascade is
+    /// showing a tree that no longer exists.
+    fn refresh_appmenu(&mut self, wm: &Wm) -> bool {
+        let focused = wm.focus;
+        let mut changed = false;
+
+        if focused != self.appmenu.window {
+            self.appmenu.window = focused;
+
+            let target = focused.and_then(|window| crate::appmenu::Target::read(&wm.x11, window));
+
+            if target != self.appmenu.target {
+                self.appmenu.host.set_target(target.clone());
+                self.appmenu.target = target;
+                changed = true;
+            }
+        }
+
+        let generation = self.appmenu.host.generation();
+        if generation != self.appmenu.generation {
+            self.appmenu.generation = generation;
+            self.appmenu.entries = self.appmenu.host.entries();
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Open the popup for one top-level entry of the application's menu bar,
+    /// hung under the button that was clicked.
+    fn open_appmenu(&mut self, wm: &mut Wm, entry: usize, anchor: (i16, i16)) -> Result<()> {
+        // Only one popup may hang off the bar at a time.
+        self.close_launcher(&wm.x11);
+
+        // Clicking the same button again closes the menu, which is what every
+        // menu bar does.
+        if self.popup.is_some() && self.popup_entry == Some(entry) {
+            self.close_appmenu(&wm.x11);
+            return Ok(());
+        }
+
+        self.close_appmenu(&wm.x11);
+
+        let Some(item) = self.appmenu.entries.get(entry) else {
+            return Ok(());
+        };
+
+        let entries = item.submenu().to_vec();
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        match crate::popup::Popup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            anchor,
+            entries,
+            self.scale,
+        ) {
+            Ok(popup) => {
+                self.popup = Some(popup);
+                self.popup_entry = Some(entry);
+            }
+            Err(err) => tracing::warn!(%err, "cannot open the application menu"),
+        }
+
+        Ok(())
+    }
+
+    /// Render the open cascade. Called on every bar paint, and after a click
+    /// opened another level.
+    fn paint_popup(&self, wm: &mut Wm) -> Result<()> {
+        let Some(popup) = self.popup.as_ref() else {
+            return Ok(());
+        };
+
+        for (window, width, height, canvas) in popup.render(&mut wm.theme, &wm.text) {
+            wm.x11
+                .put_rgba(window, wm.x11.frame_depth(), width, height, &canvas.data)?;
+        }
+
+        Ok(())
+    }
+
+    /// A click inside the cascade.
+    fn click_popup(&mut self, wm: &mut Wm, window: Window, y: i32) -> Result<()> {
+        let Some(mut popup) = self.popup.take() else {
+            return Ok(());
+        };
+
+        let outcome = popup.click(&wm.x11, &mut wm.theme, &wm.text, window, y);
+
+        match outcome {
+            Ok(crate::popup::Outcome::Activate { action, target }) => {
+                // The application runs its own action. Nothing here knows what
+                // "New Window" means, which is the point of the protocol.
+                tracing::debug!(action, "menu action");
+                self.appmenu.host.activate(&action, target);
+                self.popup_entry = None;
+                popup.close(&wm.x11);
+            }
+            Ok(crate::popup::Outcome::Changed) => {
+                self.popup = Some(popup);
+                self.paint_popup(wm)?;
+                wm.x11.flush();
+            }
+            Ok(crate::popup::Outcome::Ignored) => {
+                self.popup = Some(popup);
+            }
+            Err(err) => {
+                self.popup_entry = None;
+                popup.close(&wm.x11);
+                return Err(err);
+            }
+        }
+
+        Ok(())
     }
 
     /// Feed a key to the launcher. `ch` is the printable character the key
@@ -313,6 +520,14 @@ impl Bar {
             }
         }
 
+        // A different application is focused, or the focused one changed its own
+        // menu: either way the bar shows something stale, and an open cascade is
+        // showing a tree that no longer exists.
+        if self.refresh_appmenu(wm) {
+            self.close_appmenu(&wm.x11);
+            dirty = true;
+        }
+
         let stale = self
             .last_paint
             .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(5))
@@ -330,8 +545,18 @@ impl Bar {
         wm: &mut Wm,
         window: Window,
         x: i32,
+        y: i32,
         button: crate::tray::TrayClick,
     ) -> Result<()> {
+        // A click on the cascade belongs to it, not to the bar behind it.
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.contains(window))
+        {
+            return self.click_popup(wm, window, y);
+        }
+
         if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
             let command = self.menu.as_mut().and_then(|menu| menu.click(x));
             if let Some(command) = command {
@@ -345,6 +570,9 @@ impl Bar {
         }
 
         let Some((index, offset, width)) = self.hit_test(x) else {
+            // A click on the bar but outside every module: dismiss the menu,
+            // the same as a click anywhere else on the desktop.
+            self.close_appmenu(&wm.x11);
             return Ok(());
         };
 
@@ -361,6 +589,7 @@ impl Bar {
             clock,
             tray_button: button,
             glyphs: &glyphs,
+            appmenu: &self.appmenu.entries,
         };
 
         let action = self.modules[index].click(offset, width, &ctx);
@@ -373,7 +602,25 @@ impl Bar {
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
             }
-            None => {}
+            Some(ClickAction::OpenAppMenu { entry, offset }) => {
+                // The button's left edge on the screen: everything to its left
+                // in the bar, plus its offset inside the module.
+                let before: i32 = self.widths[..index]
+                    .iter()
+                    .map(|width| i32::from(*width))
+                    .sum();
+
+                let anchor = (
+                    i32::from(self.geometry.0) + before + offset,
+                    i32::from(self.geometry.1) + i32::from(self.height_px),
+                );
+
+                self.open_appmenu(wm, entry, (anchor.0 as i16, anchor.1 as i16))?;
+            }
+            None => {
+                // Any other click on the bar dismisses an open menu.
+                self.close_appmenu(&wm.x11);
+            }
         }
 
         Ok(())
@@ -448,6 +695,7 @@ impl Bar {
             clock,
             tray_button: crate::tray::TrayClick::Activate,
             glyphs: &glyphs,
+            appmenu: &self.appmenu.entries,
         };
 
         let mut cursor = 0i32;
@@ -480,6 +728,8 @@ impl Bar {
             )?;
         }
 
+        self.paint_popup(wm)?;
+
         self.last_paint = Some(SystemTime::now());
         wm.x11.flush();
         Ok(())
@@ -511,7 +761,7 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
 
         let module: Option<Box<dyn Module>> = match name.as_str() {
             "start" => Some(Box::new(StartModule)),
-            "appmenu" => Some(Box::new(AppMenuModule::new())),
+            "appmenu" => Some(Box::new(AppMenuModule)),
             "launcher" => Some(Box::new(LauncherModule)),
             "workspaces" => Some(Box::new(WorkspacesModule)),
             "spacer" => Some(Box::new(SpacerModule)),
@@ -595,20 +845,37 @@ impl Module for StartModule {
 
 /// The focused application's menu bar.
 ///
-/// X11 has no protocol for this. Applications that expose one do it over D-Bus
-/// (`com.canonical.AppMenu.Registrar`), and most modern toolkits expose nothing
-/// at all. This module is the rendering half and stays empty until a provider
-/// fills it; see `docs/GAPS.md`.
-struct AppMenuModule {
-    entries: Vec<String>,
-}
+/// The entries come from `org.gtk.Menus` — see `src/appmenu.rs` for where they
+/// are read, and why that needs no toolkit anywhere in the loop. This module is
+/// only the renderer: it draws the top-level entries as buttons, and a click on
+/// one asks the bar to hang that entry's popup beneath it.
+struct AppMenuModule;
 
-impl AppMenuModule {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
+/// Each top-level button as `(entry index, width)`, in device pixels.
+///
+/// `measure`, `draw` and `click` all go through this, so the three agree by
+/// construction instead of by three copies of the same arithmetic. Group breaks
+/// are skipped but their indices are kept, because a click has to name the entry
+/// it opened.
+fn appmenu_buttons(
+    entries: &[crate::appmenu::MenuEntry],
+    scale: f64,
+    text: &TextEngine,
+) -> Vec<(usize, i32)> {
+    let px = 10.0 * scale as f32;
+    let padding = (PADDING * scale).round() as i32;
+
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            crate::appmenu::MenuEntry::Separator => None,
+            crate::appmenu::MenuEntry::Item { label, .. } => Some((
+                index,
+                text.measure(label, px).0.round() as i32 + padding * 2,
+            )),
+        })
+        .collect()
 }
 
 impl Module for AppMenuModule {
@@ -617,37 +884,51 @@ impl Module for AppMenuModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        if self.entries.is_empty() {
-            return 0;
-        }
-        let px = 10.0 * ctx.scale as f32;
-        let mut width = 0.0f32;
-        for entry in &self.entries {
-            width += ctx.text.measure(entry, px).0 + (PADDING * ctx.scale) as f32;
-        }
-        width as u16
+        let width: i32 = appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text)
+            .iter()
+            .map(|(_, width)| *width)
+            .sum();
+        width.max(0) as u16
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        if width == 0 {
-            return;
-        }
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let px = 10.0 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
-        let padding = (PADDING * ctx.scale) as i32;
-        let mut cursor = x + padding;
+        let padding = (PADDING * ctx.scale).round() as i32;
+        let mut cursor = x;
 
-        for entry in &self.entries {
+        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text) {
+            let Some(entry) = ctx.appmenu.get(index) else {
+                continue;
+            };
+
             ctx.text.draw(
                 canvas,
-                entry,
-                cursor as f32,
+                entry.label(),
+                (cursor + padding) as f32,
                 baseline,
                 px,
                 ctx.theme.bar_foreground,
             );
-            cursor += ctx.text.measure(entry, px).0 as i32 + padding;
+
+            cursor += width;
         }
+    }
+
+    fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        let mut cursor = 0i32;
+
+        for (index, width) in appmenu_buttons(ctx.appmenu, ctx.scale, ctx.text) {
+            if offset >= cursor && offset < cursor + width {
+                return Some(ClickAction::OpenAppMenu {
+                    entry: index,
+                    offset: cursor,
+                });
+            }
+            cursor += width;
+        }
+
+        None
     }
 }
 

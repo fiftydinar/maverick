@@ -111,6 +111,12 @@ atoms! {
     net_request_frame_extents => "_NET_REQUEST_FRAME_EXTENTS",
     motif_wm_hints => "_MOTIF_WM_HINTS",
     gtk_frame_extents => "_GTK_FRAME_EXTENTS",
+    // Set by GTK on every toplevel window of a GtkApplication: the bus name and
+    // the object paths its menus are published under. See `src/appmenu.rs`.
+    gtk_unique_bus_name => "_GTK_UNIQUE_BUS_NAME",
+    gtk_application_object_path => "_GTK_APPLICATION_OBJECT_PATH",
+    gtk_menubar_object_path => "_GTK_MENUBAR_OBJECT_PATH",
+    gtk_app_menu_object_path => "_GTK_APP_MENU_OBJECT_PATH",
     net_wm_icon => "_NET_WM_ICON",
     net_wm_pid => "_NET_WM_PID",
     net_wm_user_time => "_NET_WM_USER_TIME",
