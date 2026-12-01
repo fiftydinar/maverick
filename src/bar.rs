@@ -49,6 +49,15 @@ pub trait Module {
     fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         None
     }
+
+    /// Images this module needs drawn, keyed by name, rasterised at `size`.
+    ///
+    /// A module cannot rasterise by itself: the theme needs `&mut`, and the
+    /// tray needs its own icon cache. Collecting them once per paint keeps both
+    /// out of the draw path.
+    fn glyphs(&self, _size: u16) -> Vec<(String, Raster)> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,6 +363,12 @@ impl Bar {
         let size = (GLYPH * self.scale).round() as u16;
         if size == 0 {
             return glyphs;
+        }
+
+        for module in &self.modules {
+            for (name, raster) in module.glyphs(size) {
+                glyphs.insert(name, raster);
+            }
         }
 
         let logo = (GLYPH * 1.4 * self.scale).round() as u16;
@@ -810,18 +825,30 @@ impl Module for StatusModule {
     }
 }
 
-/// System tray, XEmbed.
+/// System tray, StatusNotifierItem over D-Bus.
 ///
-/// Tray clients are reparented into slots and draw themselves, so there is
-/// nothing to paint here. StatusNotifierItem, which is what modern applications
-/// use, is not implemented; see `docs/GAPS.md`.
+/// Items are not windows: the host asks each item for its icon and draws it
+/// here, then calls back into the item when it is clicked. That is why this
+/// draws rather than hosting foreign windows, and why the icons scale with the
+/// output like everything else in the bar.
 struct TrayModule {
-    slots: Vec<u32>,
+    host: crate::tray::TrayHost,
+    count: usize,
+    generation: u64,
+    /// Icon rectangles from the last paint, for hit testing.
+    slots: Vec<(i32, i32, usize)>,
 }
 
 impl TrayModule {
     fn new() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            // Starting never fails: an unavailable bus leaves an empty tray.
+            host: crate::tray::TrayHost::start()
+                .expect("TrayHost::start is infallible by construction"),
+            count: 0,
+            generation: 0,
+            slots: Vec::new(),
+        }
     }
 }
 
@@ -831,10 +858,67 @@ impl Module for TrayModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        (self.slots.len() as u16).saturating_mul((GLYPH * ctx.scale) as u16)
+        let cell = (GLYPH * ctx.scale).round() as u16;
+        cell.saturating_mul(self.count as u16)
     }
 
-    fn draw(&self, _ctx: &ModuleCtx<'_>, _canvas: &mut Raster, _x: i32, _width: u16) {}
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        let _ = width;
+        let cell = (GLYPH * ctx.scale).round() as u16;
+        let y = (i32::from(canvas.height) - i32::from(cell)) / 2;
+
+        for (index, _) in self.slots.iter().enumerate() {
+            let px = x + index as i32 * i32::from(cell);
+            if let Some(image) = ctx.glyphs.get(&format!("tray-{index}")) {
+                blit(canvas, image, px, y, 1.0);
+            }
+        }
+    }
+
+    fn update(&mut self, _now: SystemTime) -> bool {
+        let generation = self.host.generation();
+        if generation == self.generation {
+            return false;
+        }
+
+        self.generation = generation;
+        self.count = self.host.snapshot().len();
+        true
+    }
+
+    fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        let cell = (GLYPH * ctx.scale) as i32;
+        let index = (offset / cell.max(1)).max(0) as usize;
+
+        if index >= self.count {
+            return None;
+        }
+
+        self.host.click(index, crate::tray::TrayClick::Activate);
+        None
+    }
+
+    fn glyphs(&self, size: u16) -> Vec<(String, Raster)> {
+        let items = self.host.snapshot();
+        let mut cache = crate::icons::IconCache::new();
+        let mut out = Vec::with_capacity(items.len());
+
+        for (index, item) in items.iter().enumerate() {
+            let raster = item
+                .icon_pixels
+                .as_ref()
+                .and_then(|(width, height, pixels)| {
+                    crate::icons::from_rgba(pixels, *width, *height, size)
+                })
+                .or_else(|| cache.themed(&item.icon_name, size));
+
+            if let Some(raster) = raster {
+                out.push((format!("tray-{index}"), raster));
+            }
+        }
+
+        out
+    }
 }
 
 struct ClockModule {

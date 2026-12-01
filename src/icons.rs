@@ -194,6 +194,22 @@ fn best_icon(values: &[u32], limit: u32) -> Option<(u32, u32, &[u32])> {
 }
 
 /// Build a premultiplied RGBA raster from `_NET_WM_ICON` data, scaled to `size`.
+/// Premultiplied RGBA, scaled to a square. Public because the tray hands over
+/// pixels in exactly this form.
+pub fn from_rgba(pixels: &[u8], width: u32, height: u32, size: u16) -> Option<Raster> {
+    if width == 0 || height == 0 || size == 0 {
+        return None;
+    }
+    let needed = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() < needed {
+        return None;
+    }
+
+    Some(scale_rgba(pixels, width, height, size))
+}
+
 fn raster_from_argb(pixels: &[u32], width: u32, height: u32, size: u16) -> Raster {
     let mut source = Vec::with_capacity(pixels.len() * 4);
 

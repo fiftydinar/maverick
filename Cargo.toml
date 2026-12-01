@@ -12,6 +12,13 @@ repository = "https://github.com/fiftydinar/maverick"
 name = "maverick"
 path = "src/main.rs"
 
+[features]
+# The system tray speaks D-Bus (StatusNotifierItem). zbus is a pure-Rust
+# implementation, so enabling this pulls in no C library, and disabling it
+# removes the dependency from the build entirely.
+default = ["tray"]
+tray = ["dep:zbus"]
+
 [dependencies]
 # The only X11 binding. No xcb, no xlib, no toolkit underneath.
 x11rb = { version = "0.14", features = [
@@ -33,6 +40,9 @@ resvg = "0.50"
 fontdue = "0.9"
 # Locating the user's font file by family name.
 fontdb = "0.24"
+
+# Only with the `tray` feature; see [features].
+zbus = { version = "6", optional = true }
 
 anyhow = "1"
 # localtime_r for the clock, and nothing else.

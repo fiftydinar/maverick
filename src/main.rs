@@ -16,6 +16,7 @@ mod layout;
 mod plugins;
 mod text;
 mod theme;
+mod tray;
 mod wm;
 mod x11;
 
