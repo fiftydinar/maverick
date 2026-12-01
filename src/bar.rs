@@ -1743,7 +1743,11 @@ impl Menu {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| query.is_empty() || entry.name.to_lowercase().contains(&query))
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || entry.name.to_lowercase().contains(&query)
+                    || entry.id.to_lowercase().contains(&query)
+            })
             .map(|(index, _)| index)
             .collect();
         self.scroll = 0;

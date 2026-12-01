@@ -223,12 +223,13 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         return ParsedDesktop::Skip;
     }
 
-    let Some(args) = parse_exec(exec_raw, &name, &icon, path) else {
+    let Some(mut args) = parse_exec(exec_raw, &name, &icon, path) else {
         return ParsedDesktop::Skip;
     };
     let Some(executable) = args.first().cloned() else {
         return ParsedDesktop::Skip;
     };
+    pin_flatpak_to_x11(&mut args);
     let exec = args
         .iter()
         .map(|arg| shell_quote(arg))
@@ -341,6 +342,11 @@ fn locale_candidates_for(locale: &str) -> Vec<String> {
         // in desktop files, while the system locale is often `sr_RS@latin`.
         if modifier.eq_ignore_ascii_case("latin") && without_encoding.starts_with("sr") {
             candidates.push("sr_Latn".to_string());
+        }
+        if let Some(language) = without_encoding.split('_').next()
+            && language != without_encoding
+        {
+            candidates.push(format!("{language}@{modifier}"));
         }
     }
     candidates.push(without_encoding.to_string());
@@ -462,6 +468,109 @@ fn parse_exec(exec: &str, name: &str, icon: &str, path: &Path) -> Option<Vec<Str
     (!args.is_empty()).then_some(args)
 }
 
+/// A Flatpak sandbox can re-introduce the host's Wayland socket even though
+/// the launcher child was pinned to X11. Put explicit backend overrides in
+/// `flatpak run` itself so the sandbox uses the display the WM owns.
+fn pin_flatpak_to_x11(args: &mut Vec<String>) {
+    let Some(program) = args.first() else {
+        return;
+    };
+    let is_flatpak = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("flatpak");
+    let is_distrobox_shim = is_flatpak && flatpak_is_distrobox_shim(program);
+    if !is_flatpak || args.get(1).map(String::as_str) != Some("run") {
+        return;
+    }
+
+    let Some(app_index) = (2..args.len()).find(|&index| {
+        let arg = &args[index];
+        !arg.starts_with('-') && !arg.starts_with('@') && arg.contains('.') && !arg.contains('/')
+    }) else {
+        return;
+    };
+
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+    let overrides = [
+        "--socket=x11".to_string(),
+        format!("--env=DISPLAY={display}"),
+        "--unset-env=WAYLAND_DISPLAY".to_string(),
+        "--unset-env=WAYLAND_SOCKET".to_string(),
+        "--env=GDK_BACKEND=x11".to_string(),
+        "--env=QT_QPA_PLATFORM=xcb".to_string(),
+        "--env=XDG_SESSION_TYPE=x11".to_string(),
+        "--env=MOZ_ENABLE_WAYLAND=0".to_string(),
+    ];
+    args.splice(app_index..app_index, overrides);
+
+    // Inside Distrobox, /usr/bin/flatpak is commonly a symlink to
+    // `distrobox-host-exec`. The wrapper restores the host DISPLAY and
+    // Wayland environment, so explicitly re-apply the WM's X display to the
+    // host Flatpak CLI as well as to the sandbox. Nested sessions may have a
+    // private D-Bus address that host-exec cannot reach; point the wrapper at
+    // the original host session bus before it crosses the container boundary.
+    if std::env::var_os("CONTAINER_ID").is_some() && is_distrobox_shim {
+        let Some(host_bus) = host_session_bus_address() else {
+            return;
+        };
+        let mut wrapped = vec![
+            "env".to_string(),
+            format!("DBUS_SESSION_BUS_ADDRESS={host_bus}"),
+            "/usr/bin/distrobox-host-exec".to_string(),
+            "env".to_string(),
+            "-u".to_string(),
+            "WAYLAND_DISPLAY".to_string(),
+            "-u".to_string(),
+            "WAYLAND_SOCKET".to_string(),
+            format!("DISPLAY={display}"),
+            "GDK_BACKEND=x11".to_string(),
+            "QT_QPA_PLATFORM=xcb".to_string(),
+            "XDG_SESSION_TYPE=x11".to_string(),
+            "MOZ_ENABLE_WAYLAND=0".to_string(),
+            "ELECTRON_OZONE_PLATFORM_HINT=x11".to_string(),
+        ];
+
+        for name in ["QT_SCALE_FACTOR", "QT_FONT_DPI", "XCURSOR_SIZE"] {
+            if let Ok(value) = std::env::var(name) {
+                wrapped.push(format!("{name}={value}"));
+            }
+        }
+
+        wrapped.push("/usr/bin/flatpak".to_string());
+        wrapped.extend(args.drain(1..));
+        *args = wrapped;
+    }
+}
+
+fn host_session_bus_address() -> Option<String> {
+    if let Ok(address) = std::env::var("MAVERICK_HOST_DBUS_SESSION_BUS_ADDRESS")
+        && !address.is_empty()
+    {
+        return Some(address);
+    }
+
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let bus = PathBuf::from(runtime_dir).join("bus");
+    bus.exists()
+        .then(|| format!("unix:path={}", bus.to_string_lossy()))
+}
+
+fn flatpak_is_distrobox_shim(program: &str) -> bool {
+    if Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some("flatpak")
+    {
+        return false;
+    }
+
+    std::fs::read_link("/usr/bin/flatpak")
+        .ok()
+        .and_then(|target| target.file_name().map(|name| name.to_os_string()))
+        .is_some_and(|target| target == "distrobox-host-exec")
+}
+
 /// Quote one parsed Exec argument for `sh -c`. Desktop Exec is not shell code;
 /// quoting here preserves its argument boundaries and prevents shell operators
 /// or metacharacters in a desktop file from being executed.
@@ -539,6 +648,24 @@ mod tests {
     }
 
     #[test]
+    fn flatpak_exec_is_pinned_to_the_managed_x11_display() {
+        let parsed = parse_text(
+            Path::new("/tmp/org.example.App.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Example\nExec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=example --file-forwarding org.example.App @@u %U @@\n",
+        );
+
+        let ParsedDesktop::Entry(entry) = parsed else {
+            panic!("Flatpak app should parse");
+        };
+        assert!(entry.exec.contains("--socket=x11"));
+        assert!(entry.exec.contains("--env=DISPLAY="));
+        assert!(entry.exec.contains("--unset-env=WAYLAND_DISPLAY"));
+        assert!(entry.exec.contains("--env=GDK_BACKEND=x11"));
+        assert!(entry.exec.contains("--env=QT_QPA_PLATFORM=xcb"));
+        assert!(entry.exec.contains("org.example.App"));
+    }
+
+    #[test]
     fn hidden_entries_mask_lower_priority_copies() {
         let parsed = parse_text(
             Path::new("/tmp/example.desktop"),
@@ -576,7 +703,24 @@ mod tests {
     fn serbian_latin_locale_matches_standard_desktop_locale_tags() {
         assert_eq!(
             locale_candidates_for("sr_RS.UTF-8@latin"),
-            vec!["sr_RS@latin", "sr_Latn", "sr_RS", "sr"]
+            vec!["sr_RS@latin", "sr_Latn", "sr@latin", "sr_RS", "sr"]
+        );
+    }
+
+    #[test]
+    fn serbian_latin_locale_prefers_language_modifier_name() {
+        let mut fields = HashMap::new();
+        fields.insert("Name".into(), "Calculator".into());
+        let mut localized = HashMap::new();
+        localized.insert("sr@latin".into(), "Kalkulator".into());
+
+        assert_eq!(
+            local_name_for(
+                &fields,
+                &localized,
+                &locale_candidates_for("sr_RS.UTF-8@latin")
+            ),
+            Some("Kalkulator".into())
         );
     }
 }
