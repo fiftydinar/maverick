@@ -721,6 +721,9 @@ impl Wm {
     // ----------------------------------------------------------------- stacking
 
     fn raise(&mut self, window: Window) {
+        // Read before the client borrow: `next_stack` needs the whole WM.
+        let stack = self.next_stack();
+
         let Some(client) = self
             .clients
             .iter_mut()
@@ -728,7 +731,6 @@ impl Wm {
         else {
             return;
         };
-        let stack = self.next_stack();
         client.stack = stack;
         let outer = client.outer();
 
