@@ -85,9 +85,12 @@ window being moved can end up below the one it was dragged across. Release
 re-focuses and raises the moved window.
 
 A client-side-decorated window has no frame to press, so the same grab is
-available through `_NET_WM_MOVERESIZE` (direction 8, move). Size requests are
-clamped to the work area, so a HiDPI-aware client that multiplies a stale saved
-geometry by its scale cannot create a window larger than the screen.
+available through `_NET_WM_MOVERESIZE`: direction 8 moves, directions 0–7
+resize. A modifier + right button is also grabbed on the root, which is the only
+way to reach an edge when the press lands on a client's child window; the drag
+resizes from the corner nearest the pointer. Size requests are clamped to the
+work area, so a HiDPI-aware client that multiplies a stale saved geometry by its
+scale cannot create a window larger than the screen.
 
 Starting or ending a grab also makes the server emit enter and leave events with
 a `NotifyGrab`/`NotifyUngrab` mode. Those are not the user moving the pointer,

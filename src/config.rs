@@ -371,6 +371,10 @@ pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
         ("shift+l", "move:right"),
         ("shift+j", "move:down"),
         ("shift+k", "move:up"),
+        ("ctrl+h", "resize:left"),
+        ("ctrl+l", "resize:right"),
+        ("ctrl+j", "resize:down"),
+        ("ctrl+k", "resize:up"),
         ("f", "fullscreen:toggle"),
         ("r", "reload"),
     ];

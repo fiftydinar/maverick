@@ -17,7 +17,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::bar::Bar;
 use crate::client::{Client, Kind};
-use crate::config::{Button, Config, KeyBinding, LayoutMode};
+use crate::config::{Button, Config, KeyBinding, LayoutMode, ModKey};
 use crate::decor::{self, DecorMetrics};
 use crate::dock::Dock;
 use crate::layout::{self, Placement, Rect};
@@ -75,6 +75,76 @@ struct Drag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragMode {
     Move,
+    Resize(ResizeEdges),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResizeEdges {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl ResizeEdges {
+    fn any(self) -> bool {
+        self.left || self.right || self.top || self.bottom
+    }
+
+    fn from_direction(direction: u32) -> Option<Self> {
+        let edges = match direction {
+            0 => Self {
+                left: true,
+                right: false,
+                top: true,
+                bottom: false,
+            },
+            1 => Self {
+                left: false,
+                right: false,
+                top: true,
+                bottom: false,
+            },
+            2 => Self {
+                left: false,
+                right: true,
+                top: true,
+                bottom: false,
+            },
+            3 => Self {
+                left: false,
+                right: true,
+                top: false,
+                bottom: false,
+            },
+            4 => Self {
+                left: false,
+                right: true,
+                top: false,
+                bottom: true,
+            },
+            5 => Self {
+                left: false,
+                right: false,
+                top: false,
+                bottom: true,
+            },
+            6 => Self {
+                left: true,
+                right: false,
+                top: false,
+                bottom: true,
+            },
+            7 => Self {
+                left: true,
+                right: false,
+                top: false,
+                bottom: false,
+            },
+            _ => return None,
+        };
+        Some(edges)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +157,7 @@ pub enum Action {
     Workspace(usize),
     FocusDir(Direction),
     MoveDir(Direction),
+    ResizeDir(Direction),
     ToggleFullscreen,
     Reload,
     Quit,
@@ -171,6 +242,7 @@ impl Wm {
 
         wm.announce();
         wm.grab_keys()?;
+        wm.grab_buttons()?;
         wm.select_randr()?;
 
         // One surface per output: a bar drawn at one density across two
@@ -405,6 +477,35 @@ impl Wm {
         Ok(())
     }
 
+    /// Grab the modifier + right button for pointer resizing.
+    ///
+    /// A passive button grab on the root delivers the press even when it lands
+    /// on a client's child window, which selecting `ButtonPress` on the
+    /// toplevel cannot do. `Alt + right drag` resizes from the nearest corner.
+    fn grab_buttons(&self) -> Result<()> {
+        let modifier = match self.config.general.mod_key {
+            ModKey::Super => ModMask::M4,
+            ModKey::Alt => ModMask::M1,
+        };
+
+        for extra in [0u16, u16::from(ModMask::LOCK), u16::from(ModMask::M2)] {
+            let _ = self.x11.conn.grab_button(
+                false,
+                self.x11.root,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                3.into(),
+                ModMask::from(u16::from(modifier) | extra),
+            );
+        }
+
+        self.x11.flush();
+        Ok(())
+    }
+
     fn parse_binding(&self, text: &str) -> Option<(u16, Keycode)> {
         let mut mods = 0u16;
         let mut key = None;
@@ -495,7 +596,10 @@ impl Wm {
                 EventMask::PROPERTY_CHANGE
                     | EventMask::STRUCTURE_NOTIFY
                     | EventMask::ENTER_WINDOW
-                    | EventMask::FOCUS_CHANGE,
+                    | EventMask::FOCUS_CHANGE
+                    // Also the client window, so click-to-focus works on the
+                    // content and a press on a client edge can start a resize.
+                    | EventMask::BUTTON_PRESS,
             ),
         )?;
 
@@ -900,6 +1004,30 @@ impl Wm {
 
     fn metrics(&self) -> DecorMetrics {
         DecorMetrics::from_config(&self.config.decorations)
+    }
+
+    /// Topmost managed client whose frame contains a root point.
+    fn client_at(&self, x: i16, y: i16) -> Option<usize> {
+        self.clients
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| !client.hidden)
+            .filter(|(_, client)| client.kind != Kind::Dock && client.kind != Kind::Desktop)
+            .filter_map(|(index, client)| {
+                let metrics = self.metrics().scaled(client.decoration_scale);
+                let (width, height) = metrics.frame_size(client.width, client.height);
+                let left = i32::from(client.x);
+                let top = i32::from(client.y);
+                let right = left + i32::from(width);
+                let bottom = top + i32::from(height);
+                (i32::from(x) >= left
+                    && i32::from(x) < right
+                    && i32::from(y) >= top
+                    && i32::from(y) < bottom)
+                    .then_some((index, client.stack))
+            })
+            .max_by_key(|(_, stack)| *stack)
+            .map(|(index, _)| index)
     }
 
     /// Work area of the output a point falls on, minus reserved struts.
@@ -1951,11 +2079,13 @@ impl Wm {
             }
             Action::FocusDir(direction) => self.focus_direction(direction),
             Action::MoveDir(direction) => self.move_focused(direction),
+            Action::ResizeDir(direction) => self.resize_focused(direction),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
             Action::Reload => {
                 if let Ok(config) = Config::load(None) {
                     self.config = config;
                     let _ = self.grab_keys();
+                    let _ = self.grab_buttons();
                     self.arrange_current();
                 }
             }
@@ -2004,6 +2134,7 @@ impl Wm {
 
         self.arrange_current();
         self.focus_next();
+        let _ = self.redraw_bar();
         self.x11.flush();
     }
 
@@ -2086,7 +2217,94 @@ impl Wm {
         }
     }
 
+    /// Keyboard resize of the focused window, in stacking mode.
+    fn resize_focused(&mut self, direction: Direction) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+
+        let client = &self.clients[index];
+        if client.fullscreen || (client.maximized_horz && client.maximized_vert) {
+            return;
+        }
+
+        let step = (24.0 * client.decoration_scale).round().max(1.0) as i32;
+        let mut width = i32::from(client.width);
+        let mut height = i32::from(client.height);
+
+        match direction {
+            Direction::Left => width -= step,
+            Direction::Right => width += step,
+            Direction::Up => height -= step,
+            Direction::Down => height += step,
+        }
+
+        let hints = client.hints;
+        let area = self.work_area_for(client.x, client.y);
+        let metrics = self.metrics().scaled(client.decoration_scale);
+        let min_width = hints.min_width.max(1) as i32;
+        let min_height = hints.min_height.max(1) as i32;
+        let max_width = (i32::from(area.width) - 2 * i32::from(metrics.side)).max(min_width);
+        let max_height =
+            (i32::from(area.height) - i32::from(metrics.title_height) - i32::from(metrics.bottom))
+                .max(min_height);
+
+        self.clients[index].width = width.clamp(min_width, max_width).max(1) as u16;
+        self.clients[index].height = height.clamp(min_height, max_height).max(1) as u16;
+
+        self.arrange_current();
+        self.redraw_decoration(window);
+        self.x11.flush();
+    }
+
     fn handle_button_press(&mut self, event: x11rb::protocol::xproto::ButtonPressEvent) {
+        // Modifier + right button is grabbed on the root, so it arrives here
+        // even when the press landed on a client's child window. Resize from
+        // the corner nearest the pointer.
+        if event.event == self.x11.root && event.detail == 3 {
+            let modifier = match self.config.general.mod_key {
+                ModKey::Super => ModMask::M4,
+                ModKey::Alt => ModMask::M1,
+            };
+
+            if u16::from(event.state) & u16::from(modifier) != 0 {
+                if let Some(index) = self.client_at(event.root_x, event.root_y) {
+                    let client = &self.clients[index];
+                    let movable =
+                        !(client.fullscreen || (client.maximized_horz && client.maximized_vert));
+                    if movable {
+                        let window = client.window;
+                        let (start_x, start_y, width, height) =
+                            (client.x, client.y, client.width, client.height);
+                        let metrics = self.metrics().scaled(client.decoration_scale);
+                        let (frame_width, frame_height) = metrics.frame_size(width, height);
+                        let left = i32::from(event.root_x)
+                            < i32::from(start_x) + i32::from(frame_width) / 2;
+                        let top = i32::from(event.root_y)
+                            < i32::from(start_y) + i32::from(frame_height) / 2;
+                        let edges = ResizeEdges {
+                            left,
+                            right: !left,
+                            top,
+                            bottom: !top,
+                        };
+
+                        self.focus_window(window);
+                        self.drag = Some(Drag {
+                            window,
+                            start_pointer: (event.root_x, event.root_y),
+                            start_geometry: (start_x, start_y, width, height),
+                            mode: DragMode::Resize(edges),
+                        });
+                        tracing::debug!(window, "modifier+right resize start");
+                        self.x11.flush();
+                    }
+                }
+            }
+            return;
+        }
+
         // A click on a bar or its launcher belongs to it, not to a client.
         let bar_index = self.bars.iter().position(|bar| bar.contains(event.event));
 
@@ -2111,6 +2329,19 @@ impl Wm {
         }
 
         if let Some(bar_index) = bar_index {
+            // Wheel clicks over the bar scroll the launcher when it is open.
+            if event.detail == 4 || event.detail == 5 {
+                let mut bar = self.bars.remove(bar_index);
+                let result = bar.scroll(self, if event.detail == 4 { -3 } else { 3 });
+                self.bars.insert(bar_index, bar);
+
+                if let Err(err) = result {
+                    tracing::warn!(%err, "launcher scroll failed");
+                }
+                self.x11.flush();
+                return;
+            }
+
             // Buttons 1, 2 and 3 map onto the three SNI actions: activate,
             // secondary activate, and the item's own context menu.
             let button = match event.detail {
@@ -2162,111 +2393,15 @@ impl Wm {
             }
         }
 
-        let window = self
+        let found = self
             .clients
             .iter()
-            .find(|client| client.frame == Some(event.event))
-            .map(|client| client.window);
+            .find(|client| client.frame == Some(event.event) || client.window == event.event)
+            .map(|client| (client.window, client.frame == Some(event.event)));
 
-        if let Some(window) = window {
-            let Some(index) = self
-                .clients
-                .iter()
-                .position(|client| client.window == window)
-            else {
-                return;
-            };
-            let scale = self.clients[index].decoration_scale;
-            let metrics = self.metrics().scaled(scale);
-
-            if self.clients[index].frame == Some(event.event)
-                && event.detail == 1
-                && self.config.decorations.enabled
-            {
-                let (frame_width, _) =
-                    metrics.frame_size(self.clients[index].width, self.clients[index].height);
-                let button = decor::button_at(
-                    metrics,
-                    &self.config.decorations.buttons,
-                    frame_width,
-                    i32::from(event.event_x),
-                    i32::from(event.event_y),
-                );
-
-                if let Some(button) = button {
-                    self.focus_window(window);
-                    match button {
-                        Button::Close => {
-                            let _ = self.x11.ask_close(window);
-                        }
-                        Button::Minimize => self.minimize_window(window),
-                        Button::Maximize => self.toggle_maximize(window),
-                    }
-                    self.x11.flush();
-                    return;
-                }
-            }
-
-            self.focus_window(window);
-
-            if event.detail == 1 {
-                // A press in the title bar starts a move, unless it was a
-                // button: that case returned above.
-                if i32::from(event.event_y) < i32::from(metrics.title_height) {
-                    let client = &self.clients[index];
-                    let ok =
-                        !(client.fullscreen || (client.maximized_horz && client.maximized_vert));
-                    if ok {
-                        // Grab the pointer for the duration of the drag. Without
-                        // it, a fast movement lets the cursor outrun the frame,
-                        // motion goes to whatever window is under it, and the
-                        // release can be delivered to a different client — which
-                        // left the dragged window below the one it crossed.
-                        let grabbed = self
-                            .x11
-                            .conn
-                            .grab_pointer(
-                                false,
-                                event.event,
-                                EventMask::POINTER_MOTION
-                                    | EventMask::BUTTON_RELEASE
-                                    | EventMask::BUTTON_PRESS,
-                                x11rb::protocol::xproto::GrabMode::ASYNC,
-                                x11rb::protocol::xproto::GrabMode::ASYNC,
-                                x11rb::NONE,
-                                x11rb::NONE,
-                                x11rb::CURRENT_TIME,
-                            )
-                            .ok()
-                            .and_then(|cookie| cookie.reply().ok())
-                            .is_some_and(|reply| {
-                                reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS
-                            });
-
-                        if grabbed {
-                            tracing::debug!(window, frame = event.event, "drag start");
-                            self.drag = Some(Drag {
-                                window,
-                                start_pointer: (event.root_x, event.root_y),
-                                start_geometry: (client.x, client.y, client.width, client.height),
-                                mode: DragMode::Move,
-                            });
-                        } else {
-                            tracing::warn!(window, "cannot grab the pointer for a drag");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Start a move for a client that asked with `_NET_WM_MOVERESIZE`.
-    ///
-    /// CSD clients draw their own title bar, so the WM never sees a button
-    /// press on a frame. They send the root coordinates of the press and the
-    /// move direction instead; the WM takes the same pointer grab a frame
-    /// title-bar drag would.
-    fn begin_move(&mut self, window: Window, x_root: i32, y_root: i32) {
+        let Some((window, on_frame)) = found else {
+            return;
+        };
         let Some(index) = self
             .clients
             .iter()
@@ -2275,18 +2410,96 @@ impl Wm {
             return;
         };
 
-        let client = &self.clients[index];
-        if client.fullscreen || (client.maximized_horz && client.maximized_vert) {
-            return;
+        let scale = self.clients[index].decoration_scale;
+        let metrics = self.metrics().scaled(scale);
+        let framed = self.clients[index].frame.is_some();
+
+        if on_frame && event.detail == 1 && self.config.decorations.enabled {
+            let (frame_width, _) =
+                metrics.frame_size(self.clients[index].width, self.clients[index].height);
+            let button = decor::button_at(
+                metrics,
+                &self.config.decorations.buttons,
+                frame_width,
+                i32::from(event.event_x),
+                i32::from(event.event_y),
+            );
+
+            if let Some(button) = button {
+                self.focus_window(window);
+                match button {
+                    Button::Close => {
+                        let _ = self.x11.ask_close(window);
+                    }
+                    Button::Minimize => self.minimize_window(window),
+                    Button::Maximize => self.toggle_maximize(window),
+                }
+                self.x11.flush();
+                return;
+            }
         }
 
-        let outer = client.outer();
+        self.focus_window(window);
+
+        let movable = !(self.clients[index].fullscreen
+            || (self.clients[index].maximized_horz && self.clients[index].maximized_vert));
+
+        if event.detail == 1 && framed && movable {
+            let (frame_width, frame_height) =
+                metrics.frame_size(self.clients[index].width, self.clients[index].height);
+            let grip = (6.0 * scale).round().max(4.0) as i32;
+            let (offset_x, offset_y) = metrics.client_offset();
+            let x = i32::from(event.event_x) + if on_frame { 0 } else { i32::from(offset_x) };
+            let y = i32::from(event.event_y) + if on_frame { 0 } else { i32::from(offset_y) };
+            let edges = ResizeEdges {
+                left: x < grip,
+                right: x >= i32::from(frame_width) - grip,
+                top: y < grip,
+                bottom: y >= i32::from(frame_height) - grip,
+            };
+
+            if edges.any() {
+                let grab_window = self.clients[index].frame.unwrap_or(event.event);
+                self.start_drag(
+                    window,
+                    grab_window,
+                    (event.root_x, event.root_y),
+                    DragMode::Resize(edges),
+                );
+                return;
+            }
+        }
+
+        // A click on the title bar of a framed window starts a move. A client
+        // press above the client area cannot happen: the frame owns that part.
+        if on_frame
+            && event.detail == 1
+            && movable
+            && i32::from(event.event_y) < i32::from(metrics.title_height)
+        {
+            self.start_drag(
+                window,
+                event.event,
+                (event.root_x, event.root_y),
+                DragMode::Move,
+            );
+        }
+    }
+
+    /// Take the pointer grab and begin a move or resize.
+    fn start_drag(
+        &mut self,
+        window: Window,
+        grab_window: Window,
+        start_pointer: (i16, i16),
+        mode: DragMode,
+    ) -> bool {
         let grabbed = self
             .x11
             .conn
             .grab_pointer(
                 false,
-                outer,
+                grab_window,
                 EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
                 x11rb::protocol::xproto::GrabMode::ASYNC,
                 x11rb::protocol::xproto::GrabMode::ASYNC,
@@ -2299,21 +2512,183 @@ impl Wm {
             .is_some_and(|reply| reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS);
 
         if !grabbed {
-            tracing::warn!(window, "cannot grab the pointer for moveresize");
+            tracing::warn!(window, "cannot grab the pointer for a drag");
+            return false;
+        }
+
+        let Some(client) = self.clients.iter().find(|client| client.window == window) else {
+            return false;
+        };
+        self.drag = Some(Drag {
+            window,
+            start_pointer,
+            start_geometry: (client.x, client.y, client.width, client.height),
+            mode,
+        });
+        tracing::debug!(window, ?mode, "drag start");
+        self.x11.flush();
+        true
+    }
+
+    /// Start a move for a client that asked with `_NET_WM_MOVERESIZE`.
+    ///
+    /// CSD clients draw their own title bar, so the WM never sees a button
+    /// press on a frame. They send the root coordinates of the press and the
+    /// move direction instead; the WM takes the same pointer grab a frame
+    /// title-bar drag would.
+    fn begin_moveresize(&mut self, window: Window, x_root: i32, y_root: i32, direction: u32) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+
+        let (outer, fullscreen_or_maximized) = {
+            let client = &self.clients[index];
+            (
+                client.outer(),
+                client.fullscreen || (client.maximized_horz && client.maximized_vert),
+            )
+        };
+        if fullscreen_or_maximized {
             return;
         }
 
+        let mode = if direction == 8 {
+            DragMode::Move
+        } else if let Some(edges) = ResizeEdges::from_direction(direction) {
+            DragMode::Resize(edges)
+        } else {
+            return;
+        };
+
         self.focus_window(window);
+        self.start_drag(window, outer, (x_root as i16, y_root as i16), mode);
+    }
 
-        let client = &self.clients[index];
-        tracing::debug!(window, "moveresize move");
-        self.drag = Some(Drag {
-            window,
-            start_pointer: (x_root as i16, y_root as i16),
-            start_geometry: (client.x, client.y, client.width, client.height),
-            mode: DragMode::Move,
-        });
+    /// Apply one resize step from a pointer drag.
+    fn resize_drag(
+        &mut self,
+        index: usize,
+        start_geometry: (i16, i16, u16, u16),
+        edges: ResizeEdges,
+        dx: i32,
+        dy: i32,
+    ) {
+        let window = self.clients[index].window;
+        let framed = self.clients[index].frame.is_some();
+        let scale = self.clients[index].decoration_scale;
+        let hints = self.clients[index].hints;
+        let metrics = if framed {
+            self.metrics().scaled(scale)
+        } else {
+            DecorMetrics {
+                title_height: 0,
+                side: 0,
+                bottom: 0,
+                radius: 0,
+            }
+        };
 
+        let (start_x, start_y, start_width, start_height) = start_geometry;
+        let frame_width = i32::from(start_width) + 2 * i32::from(metrics.side);
+        let frame_height =
+            i32::from(start_height) + i32::from(metrics.title_height) + i32::from(metrics.bottom);
+
+        let mut left = i32::from(start_x);
+        let mut top = i32::from(start_y);
+        let mut right = left + frame_width;
+        let mut bottom = top + frame_height;
+
+        if edges.left {
+            left += dx;
+        }
+        if edges.right {
+            right += dx;
+        }
+        if edges.top {
+            top += dy;
+        }
+        if edges.bottom {
+            bottom += dy;
+        }
+
+        let min_client_width = (hints.min_width.max(1).min(i32::MAX as u32)) as i32;
+        let min_client_height = (hints.min_height.max(1).min(i32::MAX as u32)) as i32;
+        let min_frame_width = min_client_width + 2 * i32::from(metrics.side);
+        let min_frame_height =
+            min_client_height + i32::from(metrics.title_height) + i32::from(metrics.bottom);
+
+        let area = self.work_area_for(start_x, start_y);
+        let max_frame_width = i32::from(area.width).max(min_frame_width);
+        let max_frame_height = i32::from(area.height).max(min_frame_height);
+
+        if right - left < min_frame_width {
+            if edges.left {
+                left = right - min_frame_width;
+            } else {
+                right = left + min_frame_width;
+            }
+        }
+        if bottom - top < min_frame_height {
+            if edges.top {
+                top = bottom - min_frame_height;
+            } else {
+                bottom = top + min_frame_height;
+            }
+        }
+        if right - left > max_frame_width {
+            if edges.left {
+                left = right - max_frame_width;
+            } else {
+                right = left + max_frame_width;
+            }
+        }
+        if bottom - top > max_frame_height {
+            if edges.top {
+                top = bottom - max_frame_height;
+            } else {
+                bottom = top + max_frame_height;
+            }
+        }
+
+        let frame_width = right - left;
+        let frame_height = bottom - top;
+        let client_width = (frame_width - 2 * i32::from(metrics.side)).max(1) as u16;
+        let client_height =
+            (frame_height - i32::from(metrics.title_height) - i32::from(metrics.bottom)).max(1)
+                as u16;
+        let (offset_x, offset_y) = metrics.client_offset();
+
+        let outer = self.clients[index].outer();
+        let _ = self.x11.conn.configure_window(
+            outer,
+            &ConfigureWindowAux::new()
+                .x(left)
+                .y(top)
+                .width(frame_width as u32)
+                .height(frame_height as u32),
+        );
+
+        if framed {
+            let _ = self.x11.conn.configure_window(
+                window,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(offset_x))
+                    .y(i32::from(offset_y))
+                    .width(u32::from(client_width))
+                    .height(u32::from(client_height)),
+            );
+        }
+
+        self.clients[index].x = left as i16;
+        self.clients[index].y = top as i16;
+        self.clients[index].width = client_width;
+        self.clients[index].height = client_height;
+
+        self.redraw_decoration(window);
         self.x11.flush();
     }
 
@@ -2343,6 +2718,15 @@ impl Wm {
                     &ConfigureWindowAux::new()
                         .x(i32::from(start_x + dx))
                         .y(i32::from(start_y + dy)),
+                );
+            }
+            DragMode::Resize(edges) => {
+                self.resize_drag(
+                    index,
+                    drag.start_geometry,
+                    edges,
+                    i32::from(dx),
+                    i32::from(dy),
                 );
             }
         }
@@ -2406,8 +2790,8 @@ impl Wm {
             // here; without this branch they cannot be moved at all.
             let data = event.data.as_data32();
             let direction = data.get(2).copied().unwrap_or(u32::MAX);
-            if direction == 8 {
-                self.begin_move(event.window, data[0] as i32, data[1] as i32);
+            if direction == 8 || (0..=7).contains(&direction) {
+                self.begin_moveresize(event.window, data[0] as i32, data[1] as i32, direction);
             }
         } else if event.type_ == atoms.net_wm_state {
             let data = event.data.as_data32();
@@ -2608,13 +2992,22 @@ fn parse_action(text: &str) -> Option<Action> {
         return Some(Action::Spawn(command.to_string()));
     }
     if let Some(index) = text.strip_prefix("workspace:") {
-        return index.parse().ok().map(Action::Workspace);
+        // The bar and the config write workspaces 1..N; the internal index is
+        // 0-based. Without the subtraction `super+1` selected the second one.
+        return index
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| index.checked_sub(1))
+            .map(Action::Workspace);
     }
     if let Some(direction) = text.strip_prefix("focus:") {
         return parse_direction(direction).map(Action::FocusDir);
     }
     if let Some(direction) = text.strip_prefix("move:") {
         return parse_direction(direction).map(Action::MoveDir);
+    }
+    if let Some(direction) = text.strip_prefix("resize:") {
+        return parse_direction(direction).map(Action::ResizeDir);
     }
 
     match text {

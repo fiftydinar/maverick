@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use resvg::tiny_skia;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
 };
@@ -67,6 +68,8 @@ pub trait Module {
 pub enum ClickAction {
     ToggleLauncher,
     FocusWorkspace(usize),
+    /// Run a shell command (a status icon that controls hardware).
+    Run(String),
     /// Open the focused application's menu at one of its top-level entries.
     /// `offset` is that button's left edge inside the module, in device pixels,
     /// so the popup can be hung under the button that was clicked.
@@ -328,6 +331,20 @@ impl Bar {
         };
 
         if menu.window != window || !menu.hover(y) {
+            return Ok(false);
+        }
+
+        self.paint(wm)?;
+        Ok(true)
+    }
+
+    /// Scroll the launcher result list by wheel clicks.
+    pub fn scroll(&mut self, wm: &mut Wm, delta: isize) -> Result<bool> {
+        let Some(menu) = self.menu.as_mut() else {
+            return Ok(false);
+        };
+
+        if !menu.scroll_by(delta) {
             return Ok(false);
         }
 
@@ -640,6 +657,9 @@ impl Bar {
             }
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
+            }
+            Some(ClickAction::Run(command)) => {
+                crate::spawn::command(&command);
             }
             Some(ClickAction::OpenAppMenu { entry, offset }) => {
                 // The button's left edge on the screen: the module's offset in
@@ -1208,6 +1228,7 @@ impl Module for SpacerModule {
 struct StatusModule {
     wifi: bool,
     bluetooth: bool,
+    bluetooth_on: bool,
 }
 
 impl StatusModule {
@@ -1215,6 +1236,7 @@ impl StatusModule {
         Self {
             wifi: detect_wifi(),
             bluetooth: detect_bluetooth(),
+            bluetooth_on: bluetooth_enabled(),
         }
     }
 }
@@ -1231,6 +1253,33 @@ fn detect_wifi() -> bool {
 
 fn detect_bluetooth() -> bool {
     Path::new("/sys/class/bluetooth/hci0").exists()
+}
+
+/// Whether the Bluetooth radio is unblocked, from the rfkill switches.
+fn bluetooth_enabled() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/rfkill") else {
+        return true;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+        if kind.trim() != "bluetooth" {
+            continue;
+        }
+
+        let blocked = |name: &str| {
+            std::fs::read_to_string(path.join(name))
+                .map(|value| value.trim() != "0")
+                .unwrap_or(false)
+        };
+        if blocked("soft") || blocked("hard") {
+            return false;
+        }
+    }
+
+    // No rfkill node: trust the adapter's existence.
+    true
 }
 
 impl Module for StatusModule {
@@ -1257,7 +1306,12 @@ impl Module for StatusModule {
                 continue;
             }
             if let Some(image) = ctx.glyphs.get(name) {
-                blit(canvas, image, cursor, y, 1.0);
+                let opacity = if name == "status-bluetooth" && !self.bluetooth_on {
+                    0.4
+                } else {
+                    1.0
+                };
+                blit(canvas, image, cursor, y, opacity);
             }
             cursor += i32::from(size);
         }
@@ -1266,13 +1320,33 @@ impl Module for StatusModule {
     fn update(&mut self, _now: SystemTime) -> bool {
         let wifi = detect_wifi();
         let bluetooth = detect_bluetooth();
+        let bluetooth_on = bluetooth_enabled();
 
-        if wifi != self.wifi || bluetooth != self.bluetooth {
+        if wifi != self.wifi || bluetooth != self.bluetooth || bluetooth_on != self.bluetooth_on {
             self.wifi = wifi;
             self.bluetooth = bluetooth;
+            self.bluetooth_on = bluetooth_on;
             return true;
         }
         false
+    }
+
+    fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
+        let index = (offset / cell).max(0) as usize;
+
+        let mut present = Vec::new();
+        if self.wifi {
+            present.push("wifi");
+        }
+        if self.bluetooth {
+            present.push("bluetooth");
+        }
+
+        match present.get(index) {
+            Some(&"bluetooth") => Some(ClickAction::Run("rfkill toggle bluetooth".to_string())),
+            _ => None,
+        }
     }
 }
 
@@ -1476,9 +1550,13 @@ fn current_clock(format: &str) -> String {
 struct Menu {
     window: Window,
     entries: Vec<crate::desktop::DesktopEntry>,
+    /// Every entry matching the query, not just the visible page.
     filtered: Vec<usize>,
-    /// The highlighted row. `None` means nothing is highlighted, which is what
-    /// the menu shows until the pointer is over a row or the keyboard moves.
+    /// First visible result, in `filtered` indices.
+    scroll: usize,
+    /// The highlighted result, in `filtered` indices. `None` means nothing is
+    /// highlighted, which is what the menu shows until the pointer is over a
+    /// row or the keyboard moves.
     selected: Option<usize>,
     query: String,
     scale: f64,
@@ -1521,12 +1599,13 @@ impl Menu {
 
         // Built here: opening the menu is the request for this index.
         let entries = crate::desktop::all();
-        let filtered = (0..entries.len()).take(MENU_ROWS).collect();
+        let filtered = (0..entries.len()).collect();
 
         Ok(Self {
             window,
             entries,
             filtered,
+            scroll: 0,
             selected: None,
             query: String::new(),
             scale,
@@ -1542,9 +1621,44 @@ impl Menu {
             .enumerate()
             .filter(|(_, entry)| query.is_empty() || entry.name.to_lowercase().contains(&query))
             .map(|(index, _)| index)
-            .take(MENU_ROWS)
             .collect();
+        self.scroll = 0;
         self.selected = None;
+    }
+
+    /// Keep the selected result inside the visible window.
+    fn ensure_visible(&mut self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+
+        if selected < self.scroll {
+            self.scroll = selected;
+        } else if selected >= self.scroll + MENU_ROWS {
+            self.scroll = selected + 1 - MENU_ROWS;
+        }
+
+        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    /// Scroll the result list by `delta` rows. Returns true when it moved.
+    fn scroll_by(&mut self, delta: isize) -> bool {
+        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        if max_scroll == 0 {
+            return false;
+        }
+
+        let next = if delta < 0 {
+            self.scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.scroll.saturating_add(delta as usize)
+        }
+        .min(max_scroll);
+
+        let changed = next != self.scroll;
+        self.scroll = next;
+        changed
     }
 
     fn handle_key(&mut self, keycode: u8, ch: Option<char>) -> MenuKey {
@@ -1561,17 +1675,20 @@ impl Menu {
             }
             // Up
             111 => {
-                self.selected = Some(self.selected.map_or(0, |row| row.saturating_sub(1)));
+                if !self.filtered.is_empty() {
+                    let current = self.selected.unwrap_or(self.scroll);
+                    self.selected = Some(current.saturating_sub(1));
+                    self.ensure_visible();
+                }
                 MenuKey::Changed
             }
             // Down
             116 => {
                 if !self.filtered.is_empty() {
-                    let next = match self.selected {
-                        None => 0,
-                        Some(row) => (row + 1).min(self.filtered.len() - 1),
-                    };
+                    let current = self.selected.unwrap_or(self.scroll);
+                    let next = (current + 1).min(self.filtered.len() - 1);
                     self.selected = Some(next);
+                    self.ensure_visible();
                 }
                 MenuKey::Changed
             }
@@ -1589,7 +1706,7 @@ impl Menu {
     }
 
     fn selected_command(&self) -> Option<String> {
-        let index = *self.filtered.get(self.selected.unwrap_or(0))?;
+        let index = *self.filtered.get(self.selected.unwrap_or(self.scroll))?;
         self.entries.get(index).map(|entry| entry.exec.clone())
     }
 
@@ -1601,7 +1718,8 @@ impl Menu {
         }
 
         let row = (y / row_height - 1).max(0) as usize;
-        (row < self.filtered.len()).then_some(row)
+        let index = self.scroll + row;
+        (index < self.filtered.len()).then_some(index)
     }
 
     /// Follow the pointer. Returns true when the highlight moved.
@@ -1654,15 +1772,56 @@ impl Menu {
 
         text.draw(&mut canvas, &query, padding as f32, baseline, px, colour);
 
-        for (row, index) in self.filtered.iter().enumerate() {
+        // The search field is always taking keys while the launcher is open;
+        // show a caret so that is visible even before the first character.
+        let (query_width, _) = text.measure(&query, px);
+        let caret_x = if self.query.is_empty() {
+            padding
+        } else {
+            padding + query_width.round() as i32 + 2
+        };
+        let caret_height = (px * 1.1).round().max(2.0) as i32;
+        let caret_width = (2.0 * self.scale).round().max(1.0) as i32;
+        fill_rect(
+            &mut canvas,
+            caret_x,
+            (row_height - caret_height) / 2,
+            caret_width,
+            caret_height,
+            theme.accent,
+        );
+
+        if !self.query.is_empty() {
+            let count = format!("{}", self.filtered.len());
+            let small = px * 0.85;
+            let (count_width, _) = text.measure(&count, small);
+            let right = width as i32 - padding - (10.0 * self.scale) as i32;
+            text.draw(
+                &mut canvas,
+                &count,
+                (right - count_width.round() as i32) as f32,
+                baseline,
+                small,
+                theme.menu_foreground.with_alpha(0x90),
+            );
+        }
+
+        for (offset, index) in self
+            .filtered
+            .iter()
+            .enumerate()
+            .skip(self.scroll)
+            .take(MENU_ROWS)
+        {
             let Some(entry) = self.entries.get(*index) else {
                 continue;
             };
 
+            let row = offset.saturating_sub(self.scroll);
             let y = (row as i32 + 1) * row_height;
             let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
 
-            let colour = if self.selected == Some(row) {
+            let colour = if self.selected == Some(*index) {
                 theme.accent
             } else {
                 theme.menu_foreground
@@ -1678,8 +1837,69 @@ impl Menu {
             );
         }
 
+        if self.filtered.len() > MENU_ROWS {
+            let margin = (6.0 * self.scale).round().max(3.0) as i32;
+            let track_width = (4.0 * self.scale).round().max(2.0) as i32;
+            let track_x = width as i32 - margin - track_width;
+            let track_y = row_height + (4.0 * self.scale) as i32;
+            let track_height = height as i32 - track_y - (4.0 * self.scale) as i32;
+            let thumb_height = ((MENU_ROWS as f32 / self.filtered.len() as f32)
+                * track_height as f32)
+                .max(16.0 * self.scale as f32) as i32;
+            let max_scroll = self.filtered.len() - MENU_ROWS;
+            let thumb_y = track_y
+                + ((track_height - thumb_height) as f32 * self.scroll as f32 / max_scroll as f32)
+                    as i32;
+
+            fill_rect(
+                &mut canvas,
+                track_x,
+                track_y,
+                track_width,
+                track_height,
+                theme.bar_foreground.with_alpha(0x28),
+            );
+            fill_rect(
+                &mut canvas,
+                track_x,
+                thumb_y,
+                track_width,
+                thumb_height,
+                theme.accent.with_alpha(0xb0),
+            );
+        }
+
         canvas
     }
+}
+
+/// Fill an axis-aligned rectangle in a canvas.
+fn fill_rect(
+    canvas: &mut Raster,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    colour: crate::theme::Rgba,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(rect) = tiny_skia::Rect::from_xywh(x as f32, y as f32, width as f32, height as f32)
+    else {
+        return;
+    };
+
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
 }
 
 #[cfg(test)]

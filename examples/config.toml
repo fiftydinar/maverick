@@ -108,6 +108,22 @@ keys = "super+4"
 action = "workspace:4"
 
 [[keys]]
+keys = "super+ctrl+h"
+action = "resize:left"
+
+[[keys]]
+keys = "super+ctrl+l"
+action = "resize:right"
+
+[[keys]]
+keys = "super+ctrl+j"
+action = "resize:down"
+
+[[keys]]
+keys = "super+ctrl+k"
+action = "resize:up"
+
+[[keys]]
 keys = "super+f"
 action = "fullscreen:toggle"
 

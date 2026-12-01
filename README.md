@@ -116,6 +116,8 @@ doing nothing.
 | `super+q` | close focused window |
 | `super+space` | toggle stacking / tiling |
 | `super+1` … `super+4` | workspace |
+| `super+ctrl+h/l/j/k` | resize the focused window |
+| `super` + right-drag | resize the window under the pointer from its nearest corner |
 | `super+f` | fullscreen |
 | `super+r` | reload config |
 
@@ -145,7 +147,8 @@ blurs them is whatever compositor is running underneath.
 | top bar | one per output, at that output's own scale |
 | bottom dock | one per output; pinned and running applications, click to focus or minimize |
 | decorations | SVG titlebar, rounded corners, configurable height and buttons |
-| per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, then 1x |
+| per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
+| status icons | Wi-Fi and Bluetooth; clicking Bluetooth toggles the rfkill switch |
 | system tray | StatusNotifierItem over D-Bus, optional |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
