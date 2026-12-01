@@ -84,6 +84,9 @@ pub struct ModuleCtx<'a> {
 
 pub struct Bar {
     window: Window,
+    /// Which output this bar belongs to. Everything it draws is scaled by that
+    /// output's own factor, so a bar on a 1x monitor is not drawn at 2x.
+    output_index: usize,
     height_px: u16,
     scale: f64,
     modules: Vec<Box<dyn Module>>,
@@ -96,8 +99,9 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(wm: &mut Wm) -> Result<Self> {
-        let scale = primary_scale(wm);
+    /// A bar for one output, placed along that output's top edge.
+    pub fn new(wm: &mut Wm, output_index: usize) -> Result<Self> {
+        let scale = output_scale(wm, output_index);
         let height_px = scaled_height(wm.config.bar.height, scale);
 
         let window = wm.x11.create_window(
@@ -133,6 +137,7 @@ impl Bar {
 
         let mut bar = Self {
             window,
+            output_index,
             height_px,
             scale,
             modules,
@@ -142,7 +147,7 @@ impl Bar {
             geometry: (0, 0, wm.x11.width, height_px),
         };
 
-        bar.place(&wm.x11, wm.config.bar.margin)?;
+        bar.place(wm, wm.config.bar.margin)?;
         bar.publish_strut(&wm.x11)?;
         bar.paint(wm)?;
 
@@ -162,7 +167,7 @@ impl Bar {
 
         self.geometry = (x, y, width, self.height_px);
 
-        x11.conn.configure_window(
+        wm.x11.conn.configure_window(
             self.window,
             &ConfigureWindowAux::new()
                 .x(i32::from(x))
@@ -199,12 +204,34 @@ impl Bar {
     }
 
     pub fn on_outputs_changed(&mut self, wm: &mut Wm) -> Result<()> {
-        self.scale = primary_scale(wm);
+        if self.output_index >= wm.outputs.len() {
+            return Ok(());
+        }
+
+        self.scale = output_scale(wm, self.output_index);
         self.height_px = scaled_height(wm.config.bar.height, self.scale);
 
-        self.place(&wm.x11, wm.config.bar.margin)?;
+        self.place(wm, wm.config.bar.margin)?;
         self.publish_strut(&wm.x11)?;
         self.paint(wm)?;
+        Ok(())
+    }
+
+    /// Destroy the bar's windows. Called when its output goes away.
+    pub fn destroy(&mut self, x11: &X11) {
+        self.close_launcher(x11);
+        let _ = x11.conn.destroy_window(self.window);
+        x11.flush();
+    }
+
+    /// Which output this bar is on.
+    pub fn output_index(&self) -> usize {
+        self.output_index
+    }
+
+    /// Move to another output after a topology change.
+    pub fn set_output(&mut self, output_index: usize) -> Result<()> {
+        self.output_index = output_index;
         Ok(())
     }
 
@@ -461,11 +488,10 @@ impl Bar {
     }
 }
 
-fn primary_scale(wm: &Wm) -> f64 {
+/// Scale of one output, or of the desktop when the table is empty.
+fn output_scale(wm: &Wm, output_index: usize) -> f64 {
     wm.outputs
-        .iter()
-        .find(|output| output.primary)
-        .or_else(|| wm.outputs.first())
+        .get(output_index)
         .map_or(1.0, |output| output.scale)
 }
 

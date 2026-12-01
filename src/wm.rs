@@ -47,8 +47,10 @@ pub struct Wm {
     pub workspaces: Vec<Workspace>,
     pub current_workspace: usize,
     pub focus: Option<Window>,
-    pub bar: Option<Bar>,
-    pub dock: Option<Dock>,
+    /// One bar per output, indexed the same way as `outputs`.
+    pub bars: Vec<Bar>,
+    /// One dock per output.
+    pub docks: Vec<Dock>,
     /// Resize handshakes, keyed by client window.
     sync: std::collections::HashMap<Window, SyncState>,
 
@@ -154,8 +156,8 @@ impl Wm {
             workspaces,
             current_workspace: 0,
             focus: None,
-            bar: None,
-            dock: None,
+            bars: Vec::new(),
+            docks: Vec::new(),
             sync: std::collections::HashMap::new(),
             keymap: crate::x11::Keymap::default(),
             bindings: Vec::new(),
@@ -169,14 +171,20 @@ impl Wm {
         wm.grab_keys()?;
         wm.select_randr()?;
 
+        // One surface per output: a bar drawn at one density across two
+        // monitors is wrong on one of them by construction.
         if wm.config.bar.enabled {
-            let bar = Bar::new(&mut wm)?;
-            wm.bar = Some(bar);
+            for index in 0..wm.outputs.len() {
+                let bar = Bar::new(&mut wm, index)?;
+                wm.bars.push(bar);
+            }
         }
 
         if wm.config.dock.enabled {
-            let dock = Dock::new(&mut wm)?;
-            wm.dock = Some(dock);
+            for index in 0..wm.outputs.len() {
+                let dock = Dock::new(&mut wm, index)?;
+                wm.docks.push(dock);
+            }
         }
 
         wm.scan_existing()?;
@@ -197,13 +205,13 @@ impl Wm {
                 }
             }
 
-            if let Some(mut bar) = self.bar.take() {
-                let result = bar.tick(self);
-                self.bar = Some(bar);
-                if let Err(err) = result {
+            let mut bars = std::mem::take(&mut self.bars);
+            for bar in &mut bars {
+                if let Err(err) = bar.tick(self) {
                     tracing::warn!(%err, "bar update failed");
                 }
             }
+            self.bars = bars;
 
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
@@ -855,14 +863,14 @@ impl Wm {
 
     /// Work area of the output a point falls on, minus reserved struts.
     fn work_area_for(&self, x: i16, y: i16) -> Rect {
-        let output = self
+        let output_index = self
             .outputs
             .iter()
-            .find(|output| output.contains(i32::from(x), i32::from(y)))
-            .or_else(|| self.outputs.iter().find(|output| output.primary))
-            .or_else(|| self.outputs.first());
+            .position(|output| output.contains(i32::from(x), i32::from(y)))
+            .or_else(|| self.outputs.iter().position(|output| output.primary))
+            .unwrap_or(0);
 
-        let Some(output) = output else {
+        let Some(output) = self.outputs.get(output_index) else {
             return Rect {
                 x: 0,
                 y: 0,
@@ -871,10 +879,11 @@ impl Wm {
             };
         };
 
-        // Own surfaces first: the bar and the dock are not clients, so their
-        // reservation is not in `_NET_WM_STRUT_PARTIAL` of anything we manage.
-        let top = self.struts.top + u32::from(self.bar_reserved_top());
-        let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom());
+        // Own surfaces first, for *this* output: the bar and dock are not
+        // clients, so their reservation is in no `_NET_WM_STRUT_PARTIAL` we
+        // manage, and each output has its own.
+        let top = self.struts.top + u32::from(self.bar_reserved_top(output_index));
+        let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom(output_index));
 
         Rect {
             x: output.x + self.struts.left as i16,
@@ -886,14 +895,101 @@ impl Wm {
         }
     }
 
-    /// Height the bar reserves at the top, in device pixels.
-    fn bar_reserved_top(&self) -> u16 {
-        self.bar.as_ref().map_or(0, |bar| bar.reserved_top())
+    /// Match the number of bars and docks to the number of outputs.
+    ///
+    /// A monitor that appears gets its own surfaces; one that disappears takes
+    /// its surfaces with it. Existing ones keep their identity, so a bar is not
+    /// torn down and rebuilt when a third monitor is plugged in.
+    fn reshape_bars_and_docks(&mut self) {
+        let count = self.outputs.len();
+
+        if self.config.bar.enabled {
+            while self.bars.len() > count {
+                if let Some(mut bar) = self.bars.pop() {
+                    bar.destroy(&self.x11);
+                }
+            }
+            while self.bars.len() < count {
+                let index = self.bars.len();
+                match Bar::new(self, index) {
+                    Ok(bar) => self.bars.push(bar),
+                    Err(err) => {
+                        tracing::warn!(%err, index, "cannot create a bar for this output");
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.config.dock.enabled {
+            while self.docks.len() > count {
+                if let Some(mut dock) = self.docks.pop() {
+                    dock.destroy(&self.x11);
+                }
+            }
+            while self.docks.len() < count {
+                let index = self.docks.len();
+                match Dock::new(self, index) {
+                    Ok(dock) => self.docks.push(dock),
+                    Err(err) => {
+                        tracing::warn!(%err, index, "cannot create a dock for this output");
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut bars = std::mem::take(&mut self.bars);
+        for bar in &mut bars {
+            if let Err(err) = bar.on_outputs_changed(self) {
+                tracing::warn!(%err, "cannot resize the bar");
+            }
+        }
+        self.bars = bars;
+
+        let mut docks = std::mem::take(&mut self.docks);
+        for dock in &mut docks {
+            if let Err(err) = dock.on_outputs_changed(self) {
+                tracing::warn!(%err, "cannot resize the dock");
+            }
+        }
+        self.docks = docks;
     }
 
-    /// Height the dock reserves at the bottom, in device pixels.
-    fn dock_reserved_bottom(&self) -> u16 {
-        self.dock.as_ref().map_or(0, |dock| dock.reserved())
+    /// Output the focused window is on, else the primary one.
+    fn focused_output_index(&self) -> usize {
+        if let Some(window) = self.focus
+            && let Some(client) = self.clients.iter().find(|client| client.window == window)
+            && let Some(index) = self.outputs.iter().position(|output| {
+                output.contains(
+                    i32::from(client.x) + i32::from(client.width) / 2,
+                    i32::from(client.y) + i32::from(client.height) / 2,
+                )
+            })
+        {
+            return index;
+        }
+
+        self.outputs
+            .iter()
+            .position(|output| output.primary)
+            .unwrap_or(0)
+    }
+
+    /// Height the bar on `output_index` reserves at the top, in device pixels.
+    fn bar_reserved_top(&self, output_index: usize) -> u16 {
+        self.bars
+            .iter()
+            .find(|bar| bar.output_index() == output_index)
+            .map_or(0, |bar| bar.reserved_top())
+    }
+
+    /// Height the dock on `output_index` reserves at the bottom.
+    fn dock_reserved_bottom(&self, output_index: usize) -> u16 {
+        self.docks
+            .iter()
+            .find(|dock| dock.output_index() == output_index)
+            .map_or(0, |dock| dock.reserved())
     }
 
     fn work_area(&self) -> Rect {
@@ -1077,28 +1173,36 @@ impl Wm {
     }
 
     /// Recompute what the dock shows and repaint it.
+    /// Recompute and repaint every dock.
     fn refresh_dock(&mut self) {
-        let mut dock = match self.dock.take() {
-            Some(dock) => dock,
-            None => return,
-        };
+        let mut docks = std::mem::take(&mut self.docks);
 
-        dock.rebuild(&self.config.dock, self);
-
-        if let Err(err) = dock.paint(self) {
-            tracing::warn!(%err, "cannot paint the dock");
+        for dock in &mut docks {
+            dock.rebuild(&self.config.dock, self);
+            if let Err(err) = dock.paint(self) {
+                tracing::warn!(%err, "cannot paint the dock");
+            }
         }
 
-        self.dock = Some(dock);
+        self.docks = docks;
     }
 
+    /// Repaint every bar.
     fn redraw_bar(&mut self) -> Result<()> {
-        if let Some(mut bar) = self.bar.take() {
-            let result = bar.paint(self);
-            self.bar = Some(bar);
-            result?;
+        let mut bars = std::mem::take(&mut self.bars);
+        let mut failure = None;
+
+        for bar in &mut bars {
+            if let Err(err) = bar.paint(self) {
+                failure = Some(err);
+            }
         }
-        Ok(())
+
+        self.bars = bars;
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn redraw_decoration(&mut self, window: Window) {
@@ -1403,21 +1507,41 @@ impl Wm {
 
         // An open launcher owns the keyboard: typing filters the list, Escape
         // closes, Return runs. The WM bindings are not consulted.
-        if self.bar.as_ref().is_some_and(|bar| bar.launcher_open()) {
+        if self.bars.iter().any(|bar| bar.launcher_open()) {
             let shifted = state & 1 != 0;
             let ch = self.x11.char_for(&self.keymap, keycode, shifted);
 
-            if let Some(mut bar) = self.bar.take() {
-                let consumed = bar.handle_menu_input(&self.x11, keycode, ch);
-                self.bar = Some(bar);
-                if consumed {
-                    let result = self.redraw_bar();
-                    if let Err(err) = result {
-                        tracing::warn!(%err, "cannot redraw the bar");
+            let mut bars = std::mem::take(&mut self.bars);
+            let mut consumed = false;
+            let mut repaint = false;
+
+            for bar in &mut bars {
+                if bar.launcher_open() {
+                    consumed |= bar.handle_menu_input(&self.x11, keycode, ch);
+                    repaint = true;
+                }
+            }
+
+            if repaint {
+                let repaint_result = {
+                    let mut failure = None;
+                    for bar in &mut bars {
+                        if let Err(err) = bar.paint(self) {
+                            failure = Some(err);
+                        }
                     }
+                    failure
+                };
+                self.bars = bars;
+                if let Some(err) = repaint_result {
+                    tracing::warn!(%err, "cannot redraw the bar");
+                }
+                if consumed {
                     self.x11.flush();
                     return;
                 }
+            } else {
+                self.bars = bars;
             }
         }
 
@@ -1444,13 +1568,24 @@ impl Wm {
                 }
             }
             Action::Launcher => {
-                if let Some(mut bar) = self.bar.take() {
-                    bar.toggle_launcher(&self.x11);
-                    let result = bar.paint(self);
-                    self.bar = Some(bar);
-                    if let Err(err) = result {
-                        tracing::warn!(%err, "cannot redraw the bar");
+                // Open the launcher on the output the focused window is on, so
+                // it appears where the user is looking.
+                let output_index = self.focused_output_index();
+                let mut bars = std::mem::take(&mut self.bars);
+                let mut failure = None;
+
+                for bar in &mut bars {
+                    if bar.output_index() == output_index {
+                        bar.toggle_launcher(&self.x11);
+                        if let Err(err) = bar.paint(self) {
+                            failure = Some(err);
+                        }
                     }
+                }
+
+                self.bars = bars;
+                if let Some(err) = failure {
+                    tracing::warn!(%err, "cannot redraw the bar");
                 }
             }
             Action::ToggleLayout => {
@@ -1613,16 +1748,13 @@ impl Wm {
             .as_ref()
             .is_some_and(|bar| bar.contains(event.event));
 
-        let on_dock = self
-            .dock
-            .as_ref()
-            .is_some_and(|dock| dock.contains(event.event));
+        let dock_index = self
+            .docks
+            .iter()
+            .position(|dock| dock.contains(event.event));
 
-        if on_dock {
-            let click = self
-                .dock
-                .as_mut()
-                .and_then(|dock| dock.click(i32::from(event.event_x)));
+        if let Some(dock_index) = dock_index {
+            let click = self.docks[dock_index].click(i32::from(event.event_x));
 
             match click {
                 Some(crate::dock::Click::Focus(window)) => self.focus_or_minimize(window),
@@ -1648,12 +1780,12 @@ impl Wm {
                 _ => crate::tray::TrayClick::Activate,
             };
 
-            if let Some(mut bar) = self.bar.take() {
-                let result = bar.click(self, event.event, i32::from(event.event_x), button);
-                self.bar = Some(bar);
-                if let Err(err) = result {
-                    tracing::warn!(%err, "bar click failed");
-                }
+            let mut bar = self.bars.remove(bar_index);
+            let result = bar.click(self, event.event, i32::from(event.event_x), button);
+            self.bars.insert(bar_index, bar);
+
+            if let Err(err) = result {
+                tracing::warn!(%err, "bar click failed");
             }
             self.x11.flush();
             return;
@@ -1853,19 +1985,7 @@ impl Wm {
             }
         }
 
-        if let Some(mut bar) = self.bar.take() {
-            if let Err(err) = bar.on_outputs_changed(self) {
-                tracing::warn!(%err, "cannot resize the bar");
-            }
-            self.bar = Some(bar);
-        }
-
-        if let Some(mut dock) = self.dock.take() {
-            if let Err(err) = dock.on_outputs_changed(self) {
-                tracing::warn!(%err, "cannot resize the dock");
-            }
-            self.dock = Some(dock);
-        }
+        self.reshape_bars_and_docks();
 
         self.update_struts();
         self.arrange_current();

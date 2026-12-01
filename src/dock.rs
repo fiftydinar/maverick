@@ -54,6 +54,8 @@ impl Item {
 
 pub struct Dock {
     window: Window,
+    /// Which output this dock belongs to: its scale, its bottom edge, its strut.
+    output_index: usize,
     height_px: u16,
     icon_px: u16,
     scale: f64,
@@ -65,9 +67,10 @@ pub struct Dock {
 }
 
 impl Dock {
-    pub fn new(wm: &mut Wm) -> Result<Self> {
+    /// A dock for one output, placed along that output's bottom edge.
+    pub fn new(wm: &mut Wm, output_index: usize) -> Result<Self> {
         let config = wm.config.dock.clone();
-        let scale = primary_scale(wm);
+        let scale = output_scale(wm, output_index);
         let height_px = scaled(config.height, scale);
         let icon_px = scaled(config.icon_size, scale);
 
@@ -104,6 +107,7 @@ impl Dock {
 
         let mut dock = Self {
             window,
+            output_index,
             height_px,
             icon_px,
             scale,
@@ -114,7 +118,7 @@ impl Dock {
         };
 
         dock.rebuild(&wm.config.dock, wm);
-        dock.place(&wm.x11)?;
+        dock.place(wm)?;
         dock.publish_strut(&wm.x11)?;
         dock.paint(wm)?;
 
@@ -143,7 +147,7 @@ impl Dock {
     }
 
     fn publish_strut(&self, x11: &X11) -> Result<()> {
-        let (_, y, _, height) = self.geometry;
+        let (x, y, width, _) = self.geometry;
         let bottom = u32::from(x11.height) - u32::from(y.max(0) as u16);
 
         let strut = [
@@ -155,12 +159,11 @@ impl Dock {
             0,
             0,
             0,
-            u32::from(self.geometry.0.max(0) as u16),
-            u32::from(self.geometry.0.max(0) as u16) + u32::from(self.geometry.2),
+            u32::from(x.max(0) as u16),
+            u32::from(x.max(0) as u16) + u32::from(width),
             0,
             0,
         ];
-        let _ = height;
 
         x11.set_cardinals(self.window, x11.atoms.net_wm_strut_partial, &strut)?;
         Ok(())
@@ -175,12 +178,32 @@ impl Dock {
         self.height_px
     }
 
+    /// Destroy the dock's window. Called when its output goes away.
+    pub fn destroy(&mut self, x11: &X11) {
+        let _ = x11.conn.destroy_window(self.window);
+        x11.flush();
+    }
+
+    /// Which output this dock is on.
+    pub fn output_index(&self) -> usize {
+        self.output_index
+    }
+
+    /// Move to another output after a topology change.
+    pub fn set_output(&mut self, output_index: usize) {
+        self.output_index = output_index;
+    }
+
     pub fn on_outputs_changed(&mut self, wm: &mut Wm) -> Result<()> {
-        self.scale = primary_scale(wm);
+        if self.output_index >= wm.outputs.len() {
+            return Ok(());
+        }
+
+        self.scale = output_scale(wm, self.output_index);
         self.height_px = scaled(wm.config.dock.height, self.scale);
         self.icon_px = scaled(wm.config.dock.icon_size, self.scale);
 
-        self.place(&wm.x11)?;
+        self.place(wm)?;
         self.publish_strut(&wm.x11)?;
         self.paint(wm)?;
         Ok(())
@@ -386,11 +409,10 @@ pub enum Click {
     Spawn(String),
 }
 
-fn primary_scale(wm: &Wm) -> f64 {
+/// Scale of one output, or of the desktop when the table is empty.
+fn output_scale(wm: &Wm, output_index: usize) -> f64 {
     wm.outputs
-        .iter()
-        .find(|output| output.primary)
-        .or_else(|| wm.outputs.first())
+        .get(output_index)
         .map_or(1.0, |output| output.scale)
 }
 
