@@ -14,6 +14,7 @@ mod dock;
 mod icons;
 mod layout;
 mod plugins;
+mod sync;
 mod text;
 mod theme;
 mod tray;

@@ -19,6 +19,7 @@ use crate::config::{Config, KeyBinding, LayoutMode};
 use crate::decor::{self, DecorMetrics};
 use crate::dock::Dock;
 use crate::layout::{self, Placement, Rect};
+use crate::sync::SyncState;
 use crate::text::TextEngine;
 use crate::theme::Theme;
 use crate::x11::{Output, X11};
@@ -48,6 +49,8 @@ pub struct Wm {
     pub focus: Option<Window>,
     pub bar: Option<Bar>,
     pub dock: Option<Dock>,
+    /// Resize handshakes, keyed by client window.
+    sync: std::collections::HashMap<Window, SyncState>,
 
     keymap: crate::x11::Keymap,
     bindings: Vec<(Keycode, u16, Action)>,
@@ -153,6 +156,7 @@ impl Wm {
             focus: None,
             bar: None,
             dock: None,
+            sync: std::collections::HashMap::new(),
             keymap: crate::x11::Keymap::default(),
             bindings: Vec::new(),
             wm_check,
@@ -595,6 +599,10 @@ impl Wm {
 
         let client = self.clients.remove(index);
 
+        if let Some(mut state) = self.sync.remove(&window) {
+            state.destroy(&self.x11);
+        }
+
         let _ = self
             .x11
             .conn
@@ -867,6 +875,38 @@ impl Wm {
         let (frame_width, frame_height) = metrics.frame_size(width, height);
 
         let outer = self.clients[index].outer();
+        let client = self.clients[index].window;
+
+        // Ask the client to finish drawing before the resize lands. The frame is
+        // moved first so the client's own configure arrives at the new position,
+        // then the client is told the size it should reach, then the resize is
+        // applied when it answers.
+        let supports_sync = self
+            .x11
+            .get_cardinals(client, self.x11.atoms.net_wm_sync_request_counter)
+            .is_some();
+
+        if supports_sync {
+            let state = self.sync.entry(client).or_default();
+            let requested = crate::sync::Geometry {
+                x: offset_x,
+                y: offset_y,
+                width,
+                height,
+            };
+
+            if state.request(&self.x11, client, requested) {
+                let _ = self.x11.conn.configure_window(
+                    outer,
+                    &ConfigureWindowAux::new()
+                        .x(i32::from(rect.x))
+                        .y(i32::from(rect.y))
+                        .width(u32::from(frame_width))
+                        .height(u32::from(frame_height)),
+                );
+                return;
+            }
+        }
 
         let _ = self.x11.conn.configure_window(
             outer,
@@ -879,7 +919,7 @@ impl Wm {
 
         if self.clients[index].frame.is_some() {
             let _ = self.x11.conn.configure_window(
-                self.clients[index].window,
+                client,
                 &ConfigureWindowAux::new()
                     .x(i32::from(offset_x))
                     .y(i32::from(offset_y))
@@ -1176,6 +1216,9 @@ impl Wm {
             Event::ClientMessage(event) => {
                 self.handle_client_message(event);
             }
+            Event::SyncAlarmNotify(event) => {
+                self.handle_sync_alarm(event.alarm);
+            }
             Event::MappingNotify(_) => {
                 // Keyboard layout changed: the keycode for a keysym is no
                 // longer what the bindings were grabbed with.
@@ -1216,6 +1259,47 @@ impl Wm {
         }
 
         Ok(())
+    }
+
+    /// The client finished drawing the frame it was asked for: apply the resize
+    /// it was waiting on.
+    fn handle_sync_alarm(&mut self, alarm: x11rb::protocol::sync::Alarm) {
+        let Some(window) = self
+            .sync
+            .iter()
+            .find(|(_, state)| state.matches(alarm))
+            .map(|(window, _)| *window)
+        else {
+            return;
+        };
+
+        let Some(state) = self.sync.get_mut(&window) else {
+            return;
+        };
+        let Some(geometry) = state.take_pending() else {
+            return;
+        };
+
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+
+        if self.clients[index].frame.is_some() {
+            let _ = self.x11.conn.configure_window(
+                window,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(geometry.x))
+                    .y(i32::from(geometry.y))
+                    .width(u32::from(geometry.width))
+                    .height(u32::from(geometry.height)),
+            );
+        }
+
+        self.clients[index].width = geometry.width;
+        self.clients[index].height = geometry.height;
+
+        self.redraw_decoration(window);
+        self.x11.flush();
     }
 
     fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
