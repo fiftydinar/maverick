@@ -282,33 +282,37 @@ impl Plugins {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// Directory containing `theme.toml` and the SVG assets, or a name that is
-    /// looked up under `/usr/share/maverick/themes` and
-    /// `$XDG_CONFIG_HOME/maverick/themes`.
+    /// Directory containing `theme.toml` and SVG assets, or a name looked up
+    /// under the XDG and system theme directories.
     pub name: String,
-    /// Background colours, as `#rrggbb` or `#rrggbbaa`. Transparency is
-    /// honoured when a compositor is running; without one the WM falls back to
-    /// the opaque part so the bar is never transparent garbage.
-    pub bar_background: String,
-    pub bar_foreground: String,
-    pub menu_background: String,
-    pub menu_foreground: String,
-    pub accent: String,
-    /// Opacity of the bar background, 0.0 to 1.0. Values below 1.0 are what a
-    /// compositor blurs; the WM only makes the pixels translucent.
-    pub background_opacity: f32,
+    /// Optional per-user overrides for the theme's `[colors]` palette. Colours
+    /// are `#rrggbb` or `#rrggbbaa`; unspecified fields come from `theme.toml`
+    /// and then the built-in palette.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_foreground: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub menu_foreground: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    /// Optional multiplier for the bar background's alpha, from 0.0 to 1.0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_opacity: Option<f32>,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             name: "maverick".into(),
-            bar_background: "#101418e6".into(),
-            bar_foreground: "#d8dee9".into(),
-            menu_background: "#101418f2".into(),
-            menu_foreground: "#d8dee9".into(),
-            accent: "#4c9aff".into(),
-            background_opacity: 0.9,
+            bar_background: None,
+            bar_foreground: None,
+            menu_background: None,
+            menu_foreground: None,
+            accent: None,
+            background_opacity: None,
         }
     }
 }

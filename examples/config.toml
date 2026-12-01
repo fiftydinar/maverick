@@ -60,15 +60,11 @@ show_title = true
 buttons = ["minimize", "maximize", "close"]
 
 [theme]
-# A directory name under /usr/share/maverick/themes, or a path.
+# A directory name under the XDG/system theme directories, or an explicit path.
 name = "maverick"
-bar_background = "#101418e6"
-bar_foreground = "#d8dee9"
-menu_background = "#101418f2"
-menu_foreground = "#d8dee9"
-accent = "#4c9aff"
-# Below 1.0 needs a compositor; without one the WM flattens it to opaque.
-background_opacity = 0.9
+# Optional color overrides; omitted values come from themes/maverick/theme.toml.
+# accent = "#4c9aff"
+# background_opacity = 0.9
 
 [plugins]
 # Empty `enabled` means "everything that exists". Listing names there narrows it.

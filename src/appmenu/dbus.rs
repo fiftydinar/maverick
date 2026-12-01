@@ -145,6 +145,7 @@ fn run(shared: Arc<Mutex<Shared>>, commands: Receiver<Command>) -> Result<()> {
         // `None` until the first read, so the opening read always happens.
         let mut signature: Option<String> = None;
         let mut last = Instant::now();
+        let mut needs_read = true;
 
         loop {
             loop {
@@ -153,6 +154,7 @@ fn run(shared: Arc<Mutex<Shared>>, commands: Receiver<Command>) -> Result<()> {
                         if next != target {
                             target = next;
                             signature = None;
+                            needs_read = true;
                         }
                     }
                     Ok(Command::Activate {
@@ -166,15 +168,27 @@ fn run(shared: Arc<Mutex<Shared>>, commands: Receiver<Command>) -> Result<()> {
                         }
                         // An action usually changes the menu it came from.
                         signature = None;
+                        needs_read = true;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                 }
             }
 
-            if signature.is_none() || last.elapsed() >= REFRESH {
+            if needs_read || last.elapsed() >= REFRESH {
                 let entries = match &target {
-                    Some(target) => fetch(&connection, target).await.ok(),
+                    Some(target) => match fetch(&connection, target).await {
+                        Ok(entries) => Some(entries),
+                        Err(err) => {
+                            tracing::debug!(
+                                %err,
+                                bus = %target.bus_name,
+                                path = %target.menubar_path,
+                                "cannot fetch the focused application's global menu"
+                            );
+                            None
+                        }
+                    },
                     None => Some(Vec::new()),
                 };
 
@@ -185,6 +199,7 @@ fn run(shared: Arc<Mutex<Shared>>, commands: Receiver<Command>) -> Result<()> {
                 }
 
                 last = Instant::now();
+                needs_read = false;
             }
 
             std::thread::sleep(TICK);

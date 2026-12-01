@@ -14,8 +14,37 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use resvg::tiny_skia;
+use serde::Deserialize;
 
 use crate::config::ThemeConfig;
+
+const DEFAULT_BAR_BACKGROUND: &str = "#101418ff";
+const DEFAULT_BAR_FOREGROUND: &str = "#d8dee9";
+const DEFAULT_MENU_BACKGROUND: &str = "#101418f2";
+const DEFAULT_MENU_FOREGROUND: &str = "#d8dee9";
+const DEFAULT_ACCENT: &str = "#4c9aff";
+const DEFAULT_BAR_OPACITY: f32 = 0.9;
+
+/// Optional palette shipped with a theme directory. User config values take
+/// precedence over these, and both take precedence over the built-in palette.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ThemeManifest {
+    name: Option<String>,
+    author: Option<String>,
+    colors: ThemeColors,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ThemeColors {
+    bar_background: Option<String>,
+    bar_foreground: Option<String>,
+    menu_background: Option<String>,
+    menu_foreground: Option<String>,
+    accent: Option<String>,
+    background_opacity: Option<f32>,
+}
 
 /// A rasterised image, premultiplied RGBA8, ready for `put_image`.
 #[derive(Debug, Clone)]
@@ -99,6 +128,8 @@ pub struct Theme {
     pub menu_foreground: Rgba,
     pub accent: Rgba,
     pub corner_radius: u16,
+    /// Opacity applied to the bar and title background SVGs.
+    pub background_opacity: f32,
 }
 
 impl Theme {
@@ -111,20 +142,58 @@ impl Theme {
             );
         }
 
+        let manifest = dir.as_deref().and_then(load_manifest);
+        if let Some(manifest) = &manifest {
+            tracing::info!(
+                theme = %manifest.name.as_deref().unwrap_or(&config.name),
+                author = %manifest.author.as_deref().unwrap_or("unknown"),
+                "loaded theme manifest"
+            );
+        }
+        let colors = manifest.map(|manifest| manifest.colors).unwrap_or_default();
+        let opacity = config
+            .background_opacity
+            .or(colors.background_opacity)
+            .unwrap_or(DEFAULT_BAR_OPACITY)
+            .clamp(0.0, 1.0);
+        let bar_background = Rgba::parse(palette_value(
+            config.bar_background.as_ref(),
+            colors.bar_background.as_ref(),
+            DEFAULT_BAR_BACKGROUND,
+        ))?;
+
         let mut theme = Self {
             dir,
             cache: HashMap::new(),
-            bar_background: Rgba::parse(&config.bar_background)?,
-            bar_foreground: Rgba::parse(&config.bar_foreground)?,
-            menu_background: Rgba::parse(&config.menu_background)?,
-            menu_foreground: Rgba::parse(&config.menu_foreground)?,
-            accent: Rgba::parse(&config.accent)?,
+            bar_background,
+            bar_foreground: Rgba::parse(palette_value(
+                config.bar_foreground.as_ref(),
+                colors.bar_foreground.as_ref(),
+                DEFAULT_BAR_FOREGROUND,
+            ))?,
+            menu_background: Rgba::parse(palette_value(
+                config.menu_background.as_ref(),
+                colors.menu_background.as_ref(),
+                DEFAULT_MENU_BACKGROUND,
+            ))?,
+            menu_foreground: Rgba::parse(palette_value(
+                config.menu_foreground.as_ref(),
+                colors.menu_foreground.as_ref(),
+                DEFAULT_MENU_FOREGROUND,
+            ))?,
+            accent: Rgba::parse(palette_value(
+                config.accent.as_ref(),
+                colors.accent.as_ref(),
+                DEFAULT_ACCENT,
+            ))?,
             corner_radius,
+            background_opacity: opacity,
         };
 
         if !composited {
             theme.bar_background = theme.bar_background.with_alpha(0xff);
             theme.menu_background = theme.menu_background.with_alpha(0xff);
+            theme.background_opacity = 1.0;
         }
 
         Ok(theme)
@@ -318,6 +387,26 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     builder.finish()
 }
 
+fn load_manifest(dir: &Path) -> Option<ThemeManifest> {
+    let path = dir.join("theme.toml");
+    let text = std::fs::read_to_string(&path).ok()?;
+    match toml::from_str(&text) {
+        Ok(manifest) => Some(manifest),
+        Err(err) => {
+            tracing::warn!(path = %path.display(), %err, "cannot parse theme manifest");
+            None
+        }
+    }
+}
+
+fn palette_value<'a>(
+    user: Option<&'a String>,
+    theme: Option<&'a String>,
+    default: &'a str,
+) -> &'a str {
+    user.or(theme).map(String::as_str).unwrap_or(default)
+}
+
 fn resolve_theme_dir(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.is_dir() {
@@ -358,4 +447,40 @@ fn resolve_theme_dir(name: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_palette_is_used_and_user_colors_override_it() {
+        let dir = std::env::temp_dir().join(format!("maverick-theme-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("theme.toml"),
+            "name = \"Test\"\n\n[colors]\nbar_background = \"#112233\"\nbar_foreground = \"#445566\"\nmenu_background = \"#778899\"\nmenu_foreground = \"#aabbcc\"\naccent = \"#010203\"\nbackground_opacity = 0.5\n",
+        )
+        .unwrap();
+
+        let config = ThemeConfig {
+            name: dir.to_string_lossy().into_owned(),
+            ..ThemeConfig::default()
+        };
+        let theme = Theme::load(&config, 8, true).unwrap();
+        assert_eq!(theme.bar_foreground, Rgba::parse("#445566").unwrap());
+        assert_eq!(theme.menu_background, Rgba::parse("#778899").unwrap());
+        assert_eq!(theme.accent, Rgba::parse("#010203").unwrap());
+        assert_eq!(theme.bar_background.a, 255);
+        assert_eq!(theme.background_opacity, 0.5);
+
+        let override_config = ThemeConfig {
+            accent: Some("#abcdef".into()),
+            ..config
+        };
+        let theme = Theme::load(&override_config, 8, true).unwrap();
+        assert_eq!(theme.accent, Rgba::parse("#abcdef").unwrap());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

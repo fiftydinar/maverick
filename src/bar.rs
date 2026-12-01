@@ -454,6 +454,19 @@ impl Bar {
             let target = focused.and_then(|window| crate::appmenu::Target::read(&wm.x11, window));
 
             if target != self.appmenu.target {
+                if let Some(target) = &target {
+                    tracing::debug!(
+                        window = ?focused,
+                        bus = %target.bus_name,
+                        path = %target.menubar_path,
+                        "focused application publishes a global GTK menu"
+                    );
+                } else if let Some(window) = focused {
+                    tracing::debug!(
+                        window,
+                        "focused application has no org.gtk.Menus menu properties"
+                    );
+                }
                 self.appmenu.host.set_target(target.clone());
                 self.appmenu.target = target;
                 changed = true;
@@ -468,6 +481,22 @@ impl Bar {
         }
 
         changed
+    }
+
+    /// GTK may set its menu properties after the window has already gained
+    /// focus. Force a fresh read when one of those properties changes.
+    pub fn appmenu_properties_changed(&mut self, wm: &Wm, window: Window) -> bool {
+        if self.appmenu.window != Some(window) {
+            return false;
+        }
+
+        self.appmenu.window = None;
+        self.appmenu.target = None;
+        self.appmenu.host.set_target(None);
+        self.appmenu.entries.clear();
+        self.appmenu.generation = self.appmenu.host.generation();
+        let _ = self.refresh_appmenu(wm);
+        true
     }
 
     /// Open the popup for one top-level entry of the application's menu bar,
@@ -779,10 +808,10 @@ impl Bar {
             return Ok(());
         }
 
-        let mut canvas = match wm.theme.image("bar", width, height) {
-            Some(background) => background,
-            None => Raster::new(width, height),
-        };
+        let mut canvas = Raster::new(width, height);
+        if let Some(background) = wm.theme.image("bar", width, height) {
+            blit(&mut canvas, &background, 0, 0, wm.theme.background_opacity);
+        }
 
         let context = wm.bar_context();
         let glyphs = self.rasterise_glyphs(&mut wm.theme);

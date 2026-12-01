@@ -152,7 +152,7 @@ pub fn draw_frame(
     // Background. The asset is stretched to the frame size, which is what a
     // vector title bar is for: one SVG, any width, no tiling seam.
     if let Some(background) = theme.image("title", width, height) {
-        blit(&mut canvas, &background, 0, 0, 1.0);
+        blit(&mut canvas, &background, 0, 0, theme.background_opacity);
     }
 
     // Button strip on the right, right to left, in the order the config lists.

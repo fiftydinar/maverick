@@ -123,9 +123,17 @@ doing nothing.
 
 ## Theme
 
-Vector only. `themes/maverick` holds the default SVGs; point `[theme] name` at a
-directory with the same file names to replace it. Colours are `#rrggbb` or
+Vector only. Each theme directory contains SVG assets and an optional
+`theme.toml` palette. The selected theme's palette supplies the colors by
+default; explicit `[theme]` color values override it. Point `[theme] name` at a
+directory with the same asset names to replace it. Colors are `#rrggbb` or
 `#rrggbbaa`.
+
+The palette keys are `bar_background`, `bar_foreground`, `menu_background`,
+`menu_foreground`, `accent`, and `background_opacity` under `[colors]`; see
+[`themes/maverick/theme.toml`](themes/maverick/theme.toml) for the shipped
+palette. Individual SVG assets still control their own vector shapes and
+colors.
 
 Translucency is drawn by the WM only when a compositor owns `_NET_WM_CM_S0`.
 Without one, translucent colours are flattened to opaque: an alpha channel with

@@ -2840,6 +2840,30 @@ impl Wm {
     fn handle_property(&mut self, event: x11rb::protocol::xproto::PropertyNotifyEvent) {
         let atoms = self.x11.atoms;
 
+        if [
+            atoms.gtk_unique_bus_name,
+            atoms.gtk_application_object_path,
+            atoms.gtk_menubar_object_path,
+            atoms.gtk_app_menu_object_path,
+        ]
+        .contains(&event.atom)
+        {
+            if self.focus == Some(event.window) {
+                let mut bars = std::mem::take(&mut self.bars);
+                let mut changed = false;
+                for bar in &mut bars {
+                    changed |= bar.appmenu_properties_changed(self, event.window);
+                }
+                self.bars = bars;
+
+                if changed && let Err(err) = self.redraw_bar() {
+                    tracing::warn!(%err, "cannot redraw the bar after an app menu change");
+                }
+            }
+            self.x11.flush();
+            return;
+        }
+
         if event.atom == atoms.net_wm_window_type
             || event.atom == atoms.net_wm_name
             || event.atom == AtomEnum::WM_NAME.into()
