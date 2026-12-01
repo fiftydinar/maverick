@@ -84,6 +84,12 @@ can outrun the frame, motion and release land on the window underneath, and the
 window being moved can end up below the one it was dragged across. Release
 re-focuses and raises the moved window.
 
+Starting or ending a grab also makes the server emit enter and leave events with
+a `NotifyGrab`/`NotifyUngrab` mode. Those are not the user moving the pointer,
+so focus-follows-mouse ignores them. Otherwise an ungrab with the cursor over
+the window underneath hands focus back to it and raises it over the window that
+was just moved.
+
 ### Layout
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through

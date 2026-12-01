@@ -1625,6 +1625,15 @@ impl Wm {
                 }
             }
             Event::EnterNotify(event) => {
+                // Enter events caused by a pointer grab starting or ending are
+                // not the user moving the mouse. When a drag ends with the
+                // cursor over another window, the ungrab makes the server
+                // report that window as entered; raising it then would put it
+                // back over the window the user just moved.
+                if event.mode != x11rb::protocol::xproto::NotifyMode::NORMAL {
+                    return Ok(());
+                }
+
                 // A drag owns focus until the button is released; following the
                 // pointer across the windows underneath would raise one of them
                 // over the window being moved.
