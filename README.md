@@ -130,10 +130,16 @@ directory with the same asset names to replace it. Colors are `#rrggbb` or
 `#rrggbbaa`.
 
 The palette keys are `bar_background`, `bar_foreground`, `menu_background`,
-`menu_foreground`, `accent`, and `background_opacity` under `[colors]`; see
-[`themes/maverick/theme.toml`](themes/maverick/theme.toml) for the shipped
-palette. Individual SVG assets still control their own vector shapes and
-colors.
+`menu_foreground`, `accent`, `border`, and `background_opacity` under
+`[colors]`; see [`themes/maverick/theme.toml`](themes/maverick/theme.toml) for
+the shipped palette.
+
+Shapes and geometry belong to the SVGs; colours a user may want to change belong
+to the palette. An asset refers to a palette colour with a token such as
+`fill="{{accent}}"` or `stroke="{{bar_foreground}}"`; `{{bar_alpha}}` and
+`{{menu_alpha}}` expand to the alpha of those backgrounds. A theme that wants
+its own artwork can use any SVG, and a palette override still recolours every
+token without editing the artwork.
 
 Translucency is drawn by the WM only when a compositor owns `_NET_WM_CM_S0`.
 Without one, translucent colours are flattened to opaque: an alpha channel with

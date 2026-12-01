@@ -116,6 +116,19 @@ work_height=$(echo "$workarea" | awk '{print $4}')
     || fail "_NET_WORKAREA height $work_height equals the screen height $screen_height; the bar and dock reserve nothing"
 echo "   work area height $work_height < screen height $screen_height"
 
+# --- the work area ends exactly at the dock's top edge ----------------------
+# Reserving one height but placing the dock at another leaves maximized windows
+# a few pixels under the dock. Both numbers come from the live windows, so this
+# catches a mismatch between the strut and the reserved inset.
+work_y=$(echo "$workarea" | awk '{print $2}')
+dock_geometry=$(xwininfo -root -tree 2>/dev/null | awk '/"maverick dock"/ {print $NF; exit}')
+dock_y=$(echo "$dock_geometry" | awk -F'+' '{print $3}')
+[ -n "$dock_y" ] || fail "cannot read the dock's y coordinate from: $dock_geometry"
+work_bottom=$((work_y + work_height))
+[ "$work_bottom" = "$dock_y" ] \
+    || fail "work area bottom ($work_y + $work_height = $work_bottom) does not meet the dock top ($dock_y)"
+echo "   work area bottom $work_bottom meets the dock top $dock_y"
+
 # --- it manages a client ----------------------------------------------------
 echo "== mapping a client"
 xclock -update 1 >/dev/null 2>&1 &

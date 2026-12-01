@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="8" height="32" viewBox="0 0 8 32">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b2026" stop-opacity="0.94"/>
-      <stop offset="1" stop-color="#12161a" stop-opacity="0.96"/>
+      <stop offset="0" stop-color="{{bar_background}}" stop-opacity="0.94"/>
+      <stop offset="1" stop-color="{{bar_background}}" stop-opacity="0.96"/>
     </linearGradient>
   </defs>
   <rect width="8" height="32" fill="url(#g)"/>
-  <rect y="31" width="8" height="1" fill="#0a0d10"/>
+  <rect y="31" width="8" height="1" fill="{{border}}"/>
 </svg>

@@ -298,6 +298,8 @@ pub struct ThemeConfig {
     pub menu_foreground: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<String>,
     /// Optional multiplier for the bar background's alpha, from 0.0 to 1.0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_opacity: Option<f32>,
@@ -312,6 +314,7 @@ impl Default for ThemeConfig {
             menu_background: None,
             menu_foreground: None,
             accent: None,
+            border: None,
             background_opacity: None,
         }
     }
@@ -336,19 +339,63 @@ impl Config {
             },
         };
 
-        if !path.exists() {
+        let mut config = if !path.exists() {
             tracing::info!(path = %path.display(), "no config file, using defaults");
-            return Ok(Self::default());
-        }
+            Self::default()
+        } else {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
 
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+            toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?
+        };
 
-        let config: Self =
-            toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
-
+        config.apply_dock_state();
         Ok(config)
     }
+
+    /// Pins changed at runtime live in their own file, so rewriting the user's
+    /// hand-written `config.toml` cannot drop comments or formatting.
+    fn dock_state_path() -> Option<PathBuf> {
+        Self::default_path().map(|path| path.with_file_name("dock.toml"))
+    }
+
+    fn apply_dock_state(&mut self) {
+        let Some(path) = Self::dock_state_path() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        match toml::from_str::<DockState>(&text) {
+            Ok(state) if !state.pinned.is_empty() => self.dock.pinned = state.pinned,
+            Ok(_) => {}
+            Err(err) => tracing::warn!(path = %path.display(), %err, "cannot parse dock state"),
+        }
+    }
+
+    /// Persist the current pinned list. Called after a dock pin changes.
+    pub fn save_dock_pins(&self) -> Result<()> {
+        let Some(path) = Self::dock_state_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+
+        let state = DockState {
+            pinned: self.dock.pinned.clone(),
+        };
+        let text = toml::to_string(&state).context("cannot serialise dock state")?;
+        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DockState {
+    pinned: Vec<String>,
 }
 
 /// The default key bindings, used when the config file does not define `keys`.

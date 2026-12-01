@@ -64,6 +64,7 @@ buttons = ["minimize", "maximize", "close"]
 name = "maverick"
 # Optional color overrides; omitted values come from themes/maverick/theme.toml.
 # accent = "#4c9aff"
+# border = "#0a0d10"
 # background_opacity = 0.9
 
 [plugins]

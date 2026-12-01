@@ -23,6 +23,7 @@ const DEFAULT_BAR_FOREGROUND: &str = "#d8dee9";
 const DEFAULT_MENU_BACKGROUND: &str = "#101418f2";
 const DEFAULT_MENU_FOREGROUND: &str = "#d8dee9";
 const DEFAULT_ACCENT: &str = "#4c9aff";
+const DEFAULT_BORDER: &str = "#0a0d10";
 const DEFAULT_BAR_OPACITY: f32 = 0.9;
 
 /// Optional palette shipped with a theme directory. User config values take
@@ -43,6 +44,7 @@ struct ThemeColors {
     menu_background: Option<String>,
     menu_foreground: Option<String>,
     accent: Option<String>,
+    border: Option<String>,
     background_opacity: Option<f32>,
 }
 
@@ -113,6 +115,15 @@ impl Rgba {
         Self { a, ..self }
     }
 
+    /// `#rrggbb`, for substituting a palette colour into an SVG asset.
+    fn hex6(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+
+    fn alpha(self) -> String {
+        format!("{:.3}", f32::from(self.a) / 255.0)
+    }
+
     fn to_tiny(self) -> tiny_skia::Color {
         tiny_skia::Color::from_rgba8(self.r, self.g, self.b, self.a)
     }
@@ -127,6 +138,7 @@ pub struct Theme {
     pub menu_background: Rgba,
     pub menu_foreground: Rgba,
     pub accent: Rgba,
+    pub border: Rgba,
     pub corner_radius: u16,
     /// Opacity applied to the bar and title background SVGs.
     pub background_opacity: f32,
@@ -186,6 +198,11 @@ impl Theme {
                 colors.accent.as_ref(),
                 DEFAULT_ACCENT,
             ))?,
+            border: Rgba::parse(palette_value(
+                config.border.as_ref(),
+                colors.border.as_ref(),
+                DEFAULT_BORDER,
+            ))?,
             corner_radius,
             background_opacity: opacity,
         };
@@ -238,9 +255,10 @@ impl Theme {
 
     fn render_svg(&self, bytes: &[u8], raster: &mut Raster) -> Result<()> {
         let text = std::str::from_utf8(bytes).context("theme asset is not UTF-8")?;
+        let text = self.expand_tokens(text);
         let options = resvg::usvg::Options::default();
         let tree =
-            resvg::usvg::Tree::from_str(text, &options).context("cannot parse theme asset")?;
+            resvg::usvg::Tree::from_str(&text, &options).context("cannot parse theme asset")?;
 
         let size = tree.size();
         if size.width() <= 0.0 || size.height() <= 0.0 {
@@ -254,6 +272,26 @@ impl Theme {
         let mut pixmap = raster.pixmap().context("cannot map raster")?;
         resvg::render(&tree, transform, &mut pixmap);
         Ok(())
+    }
+
+    /// Substitute palette colours into an SVG. Shape, geometry and any
+    /// per-surface opacity belong to the asset; every colour a theme owner may
+    /// want to change comes from `[colors]` through these tokens.
+    fn expand_tokens(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (name, colour) in [
+            ("bar_background", self.bar_background),
+            ("bar_foreground", self.bar_foreground),
+            ("menu_background", self.menu_background),
+            ("menu_foreground", self.menu_foreground),
+            ("accent", self.accent),
+            ("border", self.border),
+        ] {
+            out = out.replace(&format!("{{{{{name}}}}}"), &colour.hex6());
+        }
+
+        out.replace("{{bar_alpha}}", &self.bar_background.alpha())
+            .replace("{{menu_alpha}}", &self.menu_background.alpha())
     }
 
     /// Shapes drawn in code, used when the theme has no SVG for something.
@@ -480,6 +518,14 @@ mod tests {
         };
         let theme = Theme::load(&override_config, 8, true).unwrap();
         assert_eq!(theme.accent, Rgba::parse("#abcdef").unwrap());
+
+        let rendered = theme.expand_tokens(
+            "<rect fill=\"{{bar_background}}\" stroke=\"{{accent}}\"/>\
+             <stop stop-opacity=\"{{bar_alpha}}\"/>",
+        );
+        assert!(rendered.contains("fill=\"#112233\""));
+        assert!(rendered.contains("stroke=\"#abcdef\""));
+        assert!(rendered.contains("stop-opacity=\"1.000\""));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

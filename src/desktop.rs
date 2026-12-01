@@ -22,6 +22,24 @@ pub struct DesktopEntry {
     pub icon: String,
     /// `StartupWMClass`, when the application publishes one.
     pub wm_class: Option<String>,
+    /// `[Desktop Action ...]` entries listed by `Actions=`, in their declared
+    /// order and with localized names. These are shortcuts of this application,
+    /// not applications themselves.
+    pub actions: Vec<DesktopAction>,
+}
+
+/// The fields and localized names of one `[Desktop Action ...]` group.
+type ActionGroup = (HashMap<String, String>, HashMap<String, String>);
+
+/// One `[Desktop Action ...]` shortcut from a desktop file.
+#[derive(Debug, Clone)]
+pub struct DesktopAction {
+    /// The action id from the group header, such as `new-window`.
+    pub id: String,
+    /// Localized `Name`, or the id when the file has no name.
+    pub name: String,
+    /// A shell-quoted command ready to spawn.
+    pub exec: String,
 }
 
 enum ParsedDesktop {
@@ -103,6 +121,28 @@ pub fn resolve(query: &str) -> Option<DesktopEntry> {
         .cloned()
 }
 
+/// The desktop entry a running window belongs to, matched the way docks and
+/// taskbars match windows: `StartupWMClass`, then the desktop id against the
+/// class and instance. This gives an application its real icon and name even
+/// when the window publishes no `_NET_WM_ICON`.
+pub fn for_window<'a>(
+    entries: &'a [DesktopEntry],
+    class: &str,
+    instance: &str,
+) -> Option<&'a DesktopEntry> {
+    let class = class.to_lowercase();
+    let instance = instance.to_lowercase();
+
+    entries.iter().find(|entry| {
+        entry
+            .wm_class
+            .as_deref()
+            .is_some_and(|wm_class| wm_class.to_lowercase() == class)
+            || entry.id.to_lowercase() == class
+            || (!instance.is_empty() && entry.id.to_lowercase() == instance)
+    })
+}
+
 fn roots() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let data_home = std::env::var_os("XDG_DATA_HOME")
@@ -117,7 +157,33 @@ fn roots() -> Vec<PathBuf> {
             ]
         });
 
-    roots_for(home.as_deref(), data_home.as_deref(), &data_dirs)
+    let mut roots = roots_for(home.as_deref(), data_home.as_deref(), &data_dirs);
+    roots.extend(host_roots());
+
+    let mut unique = HashSet::new();
+    roots.retain(|root| unique.insert(root.clone()));
+    roots
+}
+
+/// Host desktop files visible through the container's `/run/host` mount. Inside
+/// a distrobox, the container has its own `/usr/share`, so an application
+/// installed on the host (Trivalent, for example) is otherwise invisible even
+/// though the WM and the user are on the host desktop.
+fn host_roots() -> Vec<PathBuf> {
+    if std::env::var_os("CONTAINER_ID").is_none() || !Path::new("/run/host").is_dir() {
+        return Vec::new();
+    }
+
+    vec![
+        PathBuf::from("/run/host/usr/local/share/applications"),
+        PathBuf::from("/run/host/usr/share/applications"),
+        PathBuf::from("/run/host/var/lib/flatpak/exports/share/applications"),
+        PathBuf::from("/run/host/var/lib/snapd/desktop/applications"),
+    ]
+}
+
+fn is_host_path(path: &Path) -> bool {
+    path.starts_with("/run/host")
 }
 
 fn roots_for(home: Option<&Path>, data_home: Option<&Path>, data_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -158,11 +224,13 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         .and_then(|stem| stem.to_str())
         .unwrap_or_default()
         .to_string();
+    let host_entry = is_host_path(path);
 
     let mut group = String::new();
     let mut fields = HashMap::<String, String>::new();
     let mut localized_names = HashMap::<String, String>::new();
     let mut found_entry_group = false;
+    let mut action_groups = HashMap::<String, ActionGroup>::new();
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -174,22 +242,38 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
             found_entry_group |= group == "Desktop Entry";
             continue;
         }
-        if group != "Desktop Entry" {
-            continue;
-        }
 
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
         let key = key.trim();
         let value = unescape_value(value.trim());
+
+        if group == "Desktop Entry" {
+            if let Some(locale) = key
+                .strip_prefix("Name[")
+                .and_then(|key| key.strip_suffix(']'))
+            {
+                localized_names.insert(locale.to_string(), value);
+            } else {
+                fields.insert(key.to_string(), value);
+            }
+            continue;
+        }
+
+        let Some(action_id) = group.strip_prefix("Desktop Action ") else {
+            continue;
+        };
+        let (action_fields, action_names) = action_groups
+            .entry(action_id.to_string())
+            .or_insert_with(|| (HashMap::new(), HashMap::new()));
         if let Some(locale) = key
             .strip_prefix("Name[")
             .and_then(|key| key.strip_suffix(']'))
         {
-            localized_names.insert(locale.to_string(), value);
+            action_names.insert(locale.to_string(), value);
         } else {
-            fields.insert(key.to_string(), value);
+            action_fields.insert(key.to_string(), value);
         }
     }
 
@@ -218,7 +302,7 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
     };
     if fields
         .get("TryExec")
-        .is_some_and(|try_exec| !command_exists(try_exec))
+        .is_some_and(|try_exec| !command_exists_for(try_exec, host_entry))
     {
         return ParsedDesktop::Skip;
     }
@@ -230,6 +314,7 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         return ParsedDesktop::Skip;
     };
     pin_flatpak_to_x11(&mut args);
+    wrap_host_command(&mut args, host_entry);
     let exec = args
         .iter()
         .map(|arg| shell_quote(arg))
@@ -239,6 +324,7 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         .get("StartupWMClass")
         .filter(|value| !value.is_empty())
         .cloned();
+    let actions = parse_actions(&fields, &action_groups, &name, &icon, path, host_entry);
 
     ParsedDesktop::Entry(DesktopEntry {
         id,
@@ -247,7 +333,53 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         executable,
         icon,
         wm_class,
+        actions,
     })
+}
+
+/// Read the `[Desktop Action ...]` groups named by `Actions=`, in declared
+/// order. A group that is not listed is a shortcut the application disabled; a
+/// listed group with no `Exec` is malformed and is skipped.
+fn parse_actions(
+    entry_fields: &HashMap<String, String>,
+    groups: &HashMap<String, ActionGroup>,
+    entry_name: &str,
+    entry_icon: &str,
+    path: &Path,
+    host_entry: bool,
+) -> Vec<DesktopAction> {
+    let Some(list) = entry_fields.get("Actions") else {
+        return Vec::new();
+    };
+
+    list.split(';')
+        .filter(|id| !id.is_empty())
+        .filter_map(|id| {
+            let (action_fields, action_names) = groups.get(id)?;
+            let name = local_name(action_fields, action_names).unwrap_or_else(|| id.to_string());
+            let exec_raw = action_fields.get("Exec")?;
+            let icon = action_fields
+                .get("Icon")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .unwrap_or_else(|| entry_icon.to_string());
+
+            let mut args = parse_exec(exec_raw, entry_name, &icon, path)?;
+            pin_flatpak_to_x11(&mut args);
+            wrap_host_command(&mut args, host_entry);
+            let exec = args
+                .iter()
+                .map(|arg| shell_quote(arg))
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            Some(DesktopAction {
+                id: id.to_string(),
+                name,
+                exec,
+            })
+        })
+        .collect()
 }
 
 fn bool_field(fields: &HashMap<String, String>, key: &str) -> bool {
@@ -356,6 +488,22 @@ fn locale_candidates_for(locale: &str) -> Vec<String> {
         }
     }
     candidates
+}
+
+fn command_exists_for(command: &str, host_entry: bool) -> bool {
+    if !host_entry {
+        return command_exists(command);
+    }
+
+    let path = Path::new(command);
+    if !path.is_absolute() {
+        // A bare command would be resolved on the host, which is not visible
+        // here; accept it rather than hiding a working entry.
+        return true;
+    }
+
+    let relative = path.strip_prefix("/").unwrap_or(path);
+    Path::new("/run/host").join(relative).is_file()
 }
 
 fn command_exists(command: &str) -> bool {
@@ -543,6 +691,60 @@ fn pin_flatpak_to_x11(args: &mut Vec<String>) {
     }
 }
 
+/// A desktop file that came from the host cannot run its `/usr/...` executable
+/// inside the container. Run the whole command through `distrobox-host-exec`
+/// and pin the display variables again, the same way a Flatpak is pinned.
+fn wrap_host_command(args: &mut Vec<String>, host_entry: bool) {
+    if !host_entry || std::env::var_os("CONTAINER_ID").is_none() {
+        return;
+    }
+
+    // Flatpak entries already go through the host wrapper in
+    // `pin_flatpak_to_x11`; wrapping them twice would nest host-exec.
+    if args.first().is_some_and(|program| {
+        Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str())
+            == Some("flatpak")
+    }) {
+        return;
+    }
+
+    if !Path::new("/usr/bin/distrobox-host-exec").is_file() {
+        return;
+    }
+
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+    let mut wrapped = Vec::new();
+    if let Some(host_bus) = host_session_bus_address() {
+        wrapped.push("env".to_string());
+        wrapped.push(format!("DBUS_SESSION_BUS_ADDRESS={host_bus}"));
+    }
+    wrapped.extend([
+        "/usr/bin/distrobox-host-exec".to_string(),
+        "env".to_string(),
+        "-u".to_string(),
+        "WAYLAND_DISPLAY".to_string(),
+        "-u".to_string(),
+        "WAYLAND_SOCKET".to_string(),
+        format!("DISPLAY={display}"),
+        "GDK_BACKEND=x11".to_string(),
+        "QT_QPA_PLATFORM=xcb".to_string(),
+        "XDG_SESSION_TYPE=x11".to_string(),
+        "MOZ_ENABLE_WAYLAND=0".to_string(),
+        "ELECTRON_OZONE_PLATFORM_HINT=x11".to_string(),
+    ]);
+
+    for name in ["QT_SCALE_FACTOR", "QT_FONT_DPI", "XCURSOR_SIZE"] {
+        if let Ok(value) = std::env::var(name) {
+            wrapped.push(format!("{name}={value}"));
+        }
+    }
+
+    wrapped.append(args);
+    *args = wrapped;
+}
+
 fn host_session_bus_address() -> Option<String> {
     if let Ok(address) = std::env::var("MAVERICK_HOST_DBUS_SESSION_BUS_ADDRESS")
         && !address.is_empty()
@@ -629,6 +831,32 @@ mod tests {
         assert_eq!(entry.name, "Main App");
         assert_eq!(entry.executable, "/usr/bin/example");
         assert_eq!(entry.exec, "/usr/bin/example");
+        assert_eq!(entry.actions.len(), 1);
+        assert_eq!(entry.actions[0].id, "About");
+        assert_eq!(entry.actions[0].name, "About");
+        assert_eq!(entry.actions[0].exec, "/usr/bin/example --about");
+    }
+
+    #[test]
+    fn desktop_actions_use_their_own_localized_names_and_follow_declared_order() {
+        let parsed = parse_text(
+            Path::new("/tmp/example.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Example\nExec=example\nActions=new-window;private;\n\n[Desktop Action new-window]\nName=New Window\nExec=example --new-window\n\n[Desktop Action private]\nName=Private Window\nExec=example --private\n",
+        );
+
+        let ParsedDesktop::Entry(entry) = parsed else {
+            panic!("entry should parse");
+        };
+        assert_eq!(
+            entry
+                .actions
+                .iter()
+                .map(|action| action.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new-window", "private"]
+        );
+        assert_eq!(entry.actions[0].name, "New Window");
+        assert_eq!(entry.actions[1].name, "Private Window");
     }
 
     #[test]
@@ -663,6 +891,24 @@ mod tests {
         assert!(entry.exec.contains("--env=GDK_BACKEND=x11"));
         assert!(entry.exec.contains("--env=QT_QPA_PLATFORM=xcb"));
         assert!(entry.exec.contains("org.example.App"));
+    }
+
+    #[test]
+    fn a_window_class_matches_an_entry_by_startup_wm_class() {
+        let entry = DesktopEntry {
+            id: "adobe-flash-player-AM".into(),
+            name: "Adobe Flash Player Standalone".into(),
+            exec: "flashplayer".into(),
+            executable: "flashplayer".into(),
+            icon: "/opt/icons/adobe-flash-player".into(),
+            wm_class: Some("flashplayer".into()),
+            actions: Vec::new(),
+        };
+
+        let entries = [entry];
+        let found = for_window(&entries, "flashplayer", "adobe-flash-player")
+            .expect("the window class should match");
+        assert_eq!(found.id, "adobe-flash-player-AM");
     }
 
     #[test]
@@ -722,5 +968,52 @@ mod tests {
             ),
             Some("Kalkulator".into())
         );
+    }
+
+    #[test]
+    fn a_host_desktop_file_is_listed_when_it_exists() {
+        if std::env::var_os("CONTAINER_ID").is_none() {
+            return;
+        }
+
+        let host_file = Path::new("/run/host/usr/share/applications/trivalent.desktop");
+        if !host_file.is_file() {
+            return;
+        }
+
+        let entry = all()
+            .into_iter()
+            .find(|entry| entry.id == "trivalent")
+            .expect("a desktop file under /run/host must appear in the launcher index");
+        assert!(entry.exec.contains("/usr/bin/distrobox-host-exec"));
+        assert!(entry.exec.contains("/usr/bin/trivalent"));
+    }
+
+    #[test]
+    fn host_commands_are_run_through_the_container_helper() {
+        if std::env::var_os("CONTAINER_ID").is_none()
+            || !Path::new("/usr/bin/distrobox-host-exec").is_file()
+        {
+            return;
+        }
+
+        let mut args = vec!["/usr/bin/trivalent".to_string(), "%U".to_string()];
+        wrap_host_command(&mut args, true);
+
+        assert!(args.iter().any(|arg| arg == "/usr/bin/distrobox-host-exec"));
+        assert_eq!(args.last().map(String::as_str), Some("%U"));
+        assert!(args.iter().any(|arg| arg == "/usr/bin/trivalent"));
+    }
+
+    #[test]
+    fn a_distrobox_searches_host_desktop_files() {
+        if std::env::var_os("CONTAINER_ID").is_none()
+            || !Path::new("/run/host/usr/share/applications").is_dir()
+        {
+            return;
+        }
+
+        let roots = roots();
+        assert!(roots.contains(&PathBuf::from("/run/host/usr/share/applications")));
     }
 }

@@ -106,6 +106,8 @@ pub struct Bar {
     /// output's own factor, so a bar on a 1x monitor is not drawn at 2x.
     output_index: usize,
     height_px: u16,
+    /// Margin between the output's top edge and the bar, in device pixels.
+    margin_px: u16,
     scale: f64,
     modules: Vec<Box<dyn Module>>,
     /// Width each module got in the last layout, so hit testing and drawing
@@ -122,12 +124,22 @@ pub struct Bar {
     appmenu: AppMenuState,
     /// The open cascade for one of that menu bar's entries.
     popup: Option<crate::popup::Popup>,
-    /// Which top-level entry the open cascade belongs to, so a second click on
-    /// the same button closes it instead of reopening it.
-    popup_entry: Option<usize>,
+    /// What opened the cascade, so a second click on the same app-menu button
+    /// closes it, and a launcher context click knows which desktop entry it is
+    /// acting on.
+    popup_source: Option<PopupSource>,
     last_paint: Option<SystemTime>,
     click_flash: Option<ClickFlash>,
     geometry: (i16, i16, u16, u16),
+}
+
+/// What an open popup belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupSource {
+    /// A top-level entry of the focused application's menu bar.
+    AppMenu(usize),
+    /// A launcher row's context menu, holding an index into `Menu::entries`.
+    Launcher(usize),
 }
 
 /// A short pulse at the last activated position in the bar.
@@ -209,6 +221,7 @@ impl Bar {
             window,
             output_index,
             height_px,
+            margin_px: 0,
             scale,
             modules,
             widths: vec![0; count],
@@ -217,7 +230,7 @@ impl Bar {
             menu: None,
             appmenu: AppMenuState::new(),
             popup: None,
-            popup_entry: None,
+            popup_source: None,
             last_paint: None,
             click_flash: None,
             geometry: (0, 0, wm.x11.width, height_px),
@@ -245,6 +258,7 @@ impl Bar {
         let y = oy + margin;
         let width = ow.saturating_sub((margin * 2) as u16);
 
+        self.margin_px = margin.max(0) as u16;
         self.geometry = (x, y, width, self.height_px);
 
         wm.x11.conn.configure_window(
@@ -319,10 +333,11 @@ impl Bar {
                 .is_some_and(|popup| popup.contains(window))
     }
 
-    /// Height the bar reserves at the top, in device pixels.
+    /// Height the bar reserves from its output's top edge, in device pixels.
+    /// This is relative to the output, not a root coordinate: adding the
+    /// output's own y again would push windows far down on a second monitor.
     pub fn reserved_top(&self) -> u16 {
-        u16::try_from(i32::from(self.geometry.1.max(0)) + i32::from(self.height_px))
-            .unwrap_or(self.height_px)
+        self.height_px.saturating_add(self.margin_px)
     }
 
     pub fn launcher_open(&self) -> bool {
@@ -417,7 +432,7 @@ impl Bar {
     }
 
     fn close_appmenu(&mut self, x11: &X11) {
-        self.popup_entry = None;
+        self.popup_source = None;
         if let Some(mut popup) = self.popup.take() {
             popup.close(x11);
         }
@@ -507,7 +522,7 @@ impl Bar {
 
         // Clicking the same button again closes the menu, which is what every
         // menu bar does.
-        if self.popup.is_some() && self.popup_entry == Some(entry) {
+        if self.popup.is_some() && self.popup_source == Some(PopupSource::AppMenu(entry)) {
             self.close_appmenu(&wm.x11);
             return Ok(());
         }
@@ -533,7 +548,7 @@ impl Bar {
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
-                self.popup_entry = Some(entry);
+                self.popup_source = Some(PopupSource::AppMenu(entry));
             }
             Err(err) => tracing::warn!(%err, "cannot open the application menu"),
         }
@@ -556,8 +571,86 @@ impl Bar {
         Ok(())
     }
 
+    /// Open the context menu for one launcher row: open it, run one of its
+    /// desktop actions, or pin it to the dock.
+    fn open_launcher_context(&mut self, wm: &mut Wm, y: i32, anchor: (i16, i16)) -> Result<()> {
+        let Some((index, entry, pinned)) = self.menu.as_ref().and_then(|menu| {
+            let index = menu.entry_index_at(y)?;
+            let entry = menu.entries.get(index)?.clone();
+            let pinned = wm.is_pinned(&entry.id);
+            Some((index, entry, pinned))
+        }) else {
+            return Ok(());
+        };
+
+        let mut entries = vec![popup_item("Open", "launcher.open")];
+        for action in &entry.actions {
+            entries.push(popup_item(
+                action.name.clone(),
+                format!("launcher.action.{}", action.id),
+            ));
+        }
+        entries.push(crate::appmenu::MenuEntry::Separator);
+        entries.push(if pinned {
+            popup_item("Remove from Dock", "launcher.unpin")
+        } else {
+            popup_item("Add to Dock", "launcher.pin")
+        });
+
+        self.close_appmenu(&wm.x11);
+        match crate::popup::Popup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            anchor,
+            entries,
+            self.scale,
+        ) {
+            Ok(popup) => {
+                self.popup = Some(popup);
+                self.popup_source = Some(PopupSource::Launcher(index));
+            }
+            Err(err) => tracing::warn!(%err, "cannot open the launcher context menu"),
+        }
+
+        Ok(())
+    }
+
+    fn activate_launcher_context(&mut self, wm: &mut Wm, index: usize, action: &str) {
+        let Some(entry) = self
+            .menu
+            .as_ref()
+            .and_then(|menu| menu.entries.get(index))
+            .cloned()
+        else {
+            return;
+        };
+
+        if action == "launcher.open" {
+            crate::spawn::command(&entry.exec);
+        } else if action == "launcher.pin" {
+            if let Err(err) = wm.set_pinned(&entry.id, true) {
+                tracing::warn!(%err, id = %entry.id, "cannot pin the application");
+            }
+        } else if action == "launcher.unpin" {
+            if let Err(err) = wm.set_pinned(&entry.id, false) {
+                tracing::warn!(%err, id = %entry.id, "cannot unpin the application");
+            }
+        } else if let Some(id) = action.strip_prefix("launcher.action.")
+            && let Some(action) = entry.actions.iter().find(|action| action.id == id)
+        {
+            crate::spawn::command(&action.exec);
+        }
+    }
+
     /// A click inside the cascade.
-    fn click_popup(&mut self, wm: &mut Wm, window: Window, y: i32) -> Result<()> {
+    fn click_popup(
+        &mut self,
+        wm: &mut Wm,
+        window: Window,
+        y: i32,
+        _button: crate::tray::TrayClick,
+    ) -> Result<()> {
         let Some(mut popup) = self.popup.take() else {
             return Ok(());
         };
@@ -566,11 +659,20 @@ impl Bar {
 
         match outcome {
             Ok(crate::popup::Outcome::Activate { action, target }) => {
-                // The application runs its own action. Nothing here knows what
-                // "New Window" means, which is the point of the protocol.
-                tracing::debug!(action, "menu action");
-                self.appmenu.host.activate(&action, target);
-                self.popup_entry = None;
+                match self.popup_source {
+                    Some(PopupSource::Launcher(index)) => {
+                        self.activate_launcher_context(wm, index, &action);
+                    }
+                    Some(PopupSource::AppMenu(_)) => {
+                        // The application runs its own action. Nothing here
+                        // knows what "New Window" means, which is the point of
+                        // the protocol.
+                        tracing::debug!(action, "menu action");
+                        self.appmenu.host.activate(&action, target);
+                    }
+                    None => {}
+                }
+                self.popup_source = None;
                 popup.close(&wm.x11);
             }
             Ok(crate::popup::Outcome::Changed) => {
@@ -582,7 +684,7 @@ impl Bar {
                 self.popup = Some(popup);
             }
             Err(err) => {
-                self.popup_entry = None;
+                self.popup_source = None;
                 popup.close(&wm.x11);
                 return Err(err);
             }
@@ -666,16 +768,21 @@ impl Bar {
             .as_ref()
             .is_some_and(|popup| popup.contains(window))
         {
-            return self.click_popup(wm, window, y);
+            return self.click_popup(wm, window, y, button);
         }
 
-        if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
-            // Only the primary button activates a launcher row. The other
-            // buttons are reserved for a context menu.
+        if let Some(anchor) = self
+            .menu
+            .as_ref()
+            .filter(|menu| menu.window == window)
+            .map(|menu| (menu.geometry.0 + x as i16, menu.geometry.1 + y as i16))
+        {
             if button != crate::tray::TrayClick::Activate {
+                self.open_launcher_context(wm, y, anchor)?;
                 return Ok(());
             }
 
+            self.close_appmenu(&wm.x11);
             let command = self.menu.as_mut().and_then(|menu| menu.click(y));
             if let Some(command) = command {
                 self.close_launcher(&wm.x11);
@@ -791,7 +898,10 @@ impl Bar {
             glyphs.insert("start".to_string(), image);
         }
 
-        for name in ["start", "status-wifi", "status-bluetooth"] {
+        // Only the status glyphs render at the plain glyph size. The start
+        // logo has its own, larger box above; overwriting it here made it draw
+        // off-centre inside that box.
+        for name in ["status-wifi", "status-bluetooth"] {
             if let Some(image) = theme.image(name, size, size) {
                 glyphs.insert(name.to_string(), image);
             }
@@ -1671,6 +1781,16 @@ fn current_clock(format: &str) -> String {
 
 // ------------------------------------------------------------------ launcher
 
+/// One leaf of a popup built by the bar rather than by the application.
+fn popup_item(label: impl Into<String>, action: impl Into<String>) -> crate::appmenu::MenuEntry {
+    crate::appmenu::MenuEntry::Item {
+        label: label.into(),
+        action: Some(action.into()),
+        target: None,
+        submenu: Vec::new(),
+    }
+}
+
 struct Menu {
     window: Window,
     entries: Vec<crate::desktop::DesktopEntry>,
@@ -1869,6 +1989,12 @@ impl Menu {
         let row = self.row_at(y)?;
         self.selected = Some(row);
         self.selected_command()
+    }
+
+    /// Index into `entries` of the row under `y`, for opening its context menu.
+    fn entry_index_at(&self, y: i32) -> Option<usize> {
+        let row = self.row_at(y)?;
+        self.filtered.get(row).copied()
     }
 
     /// Render the menu into a buffer. The caller uploads it, because the menu

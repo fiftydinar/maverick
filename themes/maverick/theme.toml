@@ -7,4 +7,5 @@ bar_foreground = "#d8dee9"
 menu_background = "#101418f2"
 menu_foreground = "#d8dee9"
 accent = "#4c9aff"
+border = "#0a0d10"
 background_opacity = 0.9

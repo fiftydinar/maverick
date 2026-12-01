@@ -11,8 +11,10 @@
 //! or its desktop id, both lowercased.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use resvg::tiny_skia;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
 };
@@ -29,6 +31,8 @@ use crate::x11::X11;
 const ITEM_GAP: f64 = 6.0;
 /// Inset from the bottom edge of the output, in logical pixels.
 const BOTTOM_INSET: f64 = 8.0;
+/// How long a click pulse lasts, matching the bar.
+const CLICK_FLASH_DURATION: Duration = Duration::from_millis(180);
 
 /// One button in the dock.
 #[derive(Debug, Clone)]
@@ -64,6 +68,13 @@ pub struct Dock {
     slots: Vec<(i32, i32, Window, Option<String>)>,
     geometry: (i16, i16, u16, u16),
     focused_class: Option<String>,
+    click_flash: Option<ClickFlash>,
+}
+
+/// A brief expanding accent pulse at the last dock click.
+struct ClickFlash {
+    point: (i32, i32),
+    started: Instant,
 }
 
 impl Dock {
@@ -115,6 +126,7 @@ impl Dock {
             slots: Vec::new(),
             geometry: (0, 0, wm.x11.width, height_px),
             focused_class: None,
+            click_flash: None,
         };
 
         dock.rebuild(&wm.config.dock, wm);
@@ -180,9 +192,12 @@ impl Dock {
         window == self.window
     }
 
-    /// Height the dock reserves at the bottom, in device pixels.
+    /// Height the dock reserves at the bottom, in device pixels. It includes
+    /// the inset below the icons: the dock's top edge, not the icons, is what a
+    /// maximized or tiled window must stop above.
     pub fn reserved(&self) -> u16 {
-        self.height_px
+        let inset = (BOTTOM_INSET * self.scale).round().max(0.0) as u16;
+        self.height_px.saturating_add(inset)
     }
 
     /// Destroy the dock's window. Called when its output goes away.
@@ -254,21 +269,37 @@ impl Dock {
             .collect();
         running.sort_by_key(|client| client.window);
 
+        // One index for every running window that is not already a pinned app,
+        // so its desktop file can supply the real icon instead of relying on
+        // the window class being an icon name.
+        let desktop_entries = crate::desktop::all();
+
         for client in running {
+            let entry =
+                crate::desktop::for_window(&desktop_entries, &client.class, &client.instance);
+            let fallback_icon = if client.class.is_empty() {
+                client.instance.clone()
+            } else {
+                client.class.clone()
+            };
+
             items.push(Item {
-                key: client.class.to_lowercase(),
-                title: if client.title.is_empty() {
-                    client.class.clone()
-                } else {
+                key: entry
+                    .map(|entry| entry.id.to_lowercase())
+                    .unwrap_or_else(|| client.class.to_lowercase()),
+                title: if !client.title.is_empty() {
                     client.title.clone()
+                } else if let Some(entry) = entry {
+                    entry.name.clone()
+                } else {
+                    client.class.clone()
                 },
                 exec: None,
                 window: Some(client.window),
-                icon: Some(if client.class.is_empty() {
-                    client.instance.clone()
-                } else {
-                    client.class.clone()
-                }),
+                icon: entry
+                    .map(|entry| entry.icon.clone())
+                    .filter(|icon| !icon.is_empty())
+                    .or(Some(fallback_icon)),
                 focused: client.focused,
             });
         }
@@ -372,6 +403,20 @@ impl Dock {
 
         let _ = focused;
 
+        if let Some(flash) = self.click_flash.as_ref() {
+            let progress =
+                flash.started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(
+                    &mut canvas,
+                    flash.point,
+                    self.scale,
+                    progress,
+                    wm.theme.accent,
+                );
+            }
+        }
+
         wm.x11.put_rgba(
             self.window,
             wm.x11.frame_depth(),
@@ -386,11 +431,16 @@ impl Dock {
 
     /// A click inside the dock. Returns a command to spawn when a pinned entry
     /// that is not running was clicked.
-    pub fn click(&mut self, x: i32) -> Option<Click> {
+    pub fn click(&mut self, x: i32, y: i32) -> Option<Click> {
         for (left, width, window, exec) in &self.slots {
             if x < *left || x >= *left + *width {
                 continue;
             }
+
+            self.click_flash = Some(ClickFlash {
+                point: (x, y),
+                started: Instant::now(),
+            });
 
             if *window != x11rb::NONE {
                 return Some(Click::Focus(*window));
@@ -403,6 +453,55 @@ impl Dock {
 
         None
     }
+
+    pub fn animation_active(&self) -> bool {
+        self.click_flash
+            .as_ref()
+            .is_some_and(|flash| flash.started.elapsed() < CLICK_FLASH_DURATION)
+    }
+
+    /// Repaint while the pulse is running, and once more to clear it.
+    pub fn tick(&mut self, wm: &mut Wm) -> Result<()> {
+        if self.animation_active() {
+            return self.paint(wm);
+        }
+        if self.click_flash.take().is_some() {
+            return self.paint(wm);
+        }
+        Ok(())
+    }
+}
+
+fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    accent: crate::theme::Rgba,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let alpha = (72.0 * (1.0 - progress)) as u8;
+    let radius = ((3.0 + 9.0 * progress) * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        accent.r, accent.g, accent.b, alpha,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 #[derive(Debug, Clone)]

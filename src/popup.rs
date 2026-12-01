@@ -69,6 +69,18 @@ impl Popup {
         entries: Vec<MenuEntry>,
         scale: f64,
     ) -> Result<Self> {
+        // A context menu can be anchored anywhere, including the bottom of the
+        // screen. Keep its first level inside the output instead of running off
+        // it, exactly as a submenu would be flipped.
+        let (width, height) = measure(&entries, scale, text);
+        let x = i32::from(anchor.0)
+            .min(i32::from(x11.width) - i32::from(width))
+            .max(0);
+        let y = i32::from(anchor.1)
+            .min(i32::from(x11.height) - i32::from(height))
+            .max(0);
+        let anchor = (x as i16, y as i16);
+
         let level = level_at(x11, theme, text, entries, anchor, scale)?;
 
         Ok(Self {

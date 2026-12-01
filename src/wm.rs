@@ -306,6 +306,14 @@ impl Wm {
             }
             self.bars = bars;
 
+            let mut docks = std::mem::take(&mut self.docks);
+            for dock in &mut docks {
+                if let Err(err) = dock.tick(self) {
+                    tracing::warn!(%err, "dock update failed");
+                }
+            }
+            self.docks = docks;
+
             self.expire_sync();
 
             // Requests made by the handlers above have to reach the server
@@ -319,7 +327,9 @@ impl Wm {
                 revents: 0,
             };
 
-            let timeout = if self.bars.iter().any(Bar::animation_active) {
+            let timeout = if self.bars.iter().any(Bar::animation_active)
+                || self.docks.iter().any(Dock::animation_active)
+            {
                 16
             } else {
                 TICK_MS
@@ -1226,7 +1236,9 @@ impl Wm {
 
         // Fullscreen takes the whole output; maximized takes the work area, so
         // the bar and any panel stay visible. An axis that is maximised while
-        // the other is not only expands that axis.
+        // the other is not only expands that axis. The rectangle is the frame:
+        // the client inside it is smaller by the decoration metrics, otherwise
+        // the frame would grow past the work area by its title bar.
         let mut rect = if fullscreen {
             self.full_output_rect(scale)
         } else {
@@ -1245,18 +1257,41 @@ impl Wm {
             }
         }
 
-        let mut width = rect.width;
-        let mut height = rect.height;
-
-        if !fullscreen && !maximized_horz && !maximized_vert {
+        let maximized_or_fullscreen = fullscreen || maximized_horz || maximized_vert;
+        let (width, height, frame_width, frame_height) = if maximized_or_fullscreen {
+            let width = rect
+                .width
+                .saturating_sub(metrics.side.saturating_mul(2))
+                .max(1);
+            let height = rect
+                .height
+                .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
+                .max(1);
+            (width, height, rect.width, rect.height)
+        } else {
+            let mut width = rect.width;
+            let mut height = rect.height;
             (width, height) = {
                 let hints = self.clients[index].hints;
                 let (w, h) = hints.apply(u32::from(width), u32::from(height));
                 (w as u16, h as u16)
             };
-        }
+            let (frame_width, frame_height) = metrics.frame_size(width, height);
+            (width, height, frame_width, frame_height)
+        };
 
-        let (frame_width, frame_height) = metrics.frame_size(width, height);
+        if !maximized_or_fullscreen {
+            // The placement rect is a frame position; clamp it so a window that
+            // asks for a size filling the work area cannot hang below the dock
+            // by the height of its own decoration.
+            let area = self.work_area_for(rect.x, rect.y);
+            let max_x = area.right() - i32::from(frame_width);
+            let max_y = area.bottom() - i32::from(frame_height);
+            rect.x =
+                i32::from(rect.x).clamp(i32::from(area.x), max_x.max(i32::from(area.x))) as i16;
+            rect.y =
+                i32::from(rect.y).clamp(i32::from(area.y), max_y.max(i32::from(area.y))) as i16;
+        }
 
         let outer = self.clients[index].outer();
         let client = self.clients[index].window;
@@ -1494,6 +1529,37 @@ impl Wm {
 
         self.arrange_current();
         self.x11.flush();
+    }
+
+    /// Whether a desktop id is already pinned, comparing through the same
+    /// resolver the dock uses so a config entry written as a name or executable
+    /// still matches its desktop id.
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.config.dock.pinned.iter().any(|query| {
+            crate::config::DockEntry::resolve(query)
+                .id
+                .eq_ignore_ascii_case(id)
+        })
+    }
+
+    /// Pin or unpin a desktop id, persist it, and rebuild the dock.
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<()> {
+        if pinned {
+            if !self.is_pinned(id) {
+                self.config.dock.pinned.push(id.to_string());
+            }
+        } else {
+            self.config.dock.pinned.retain(|query| {
+                !crate::config::DockEntry::resolve(query)
+                    .id
+                    .eq_ignore_ascii_case(id)
+            });
+        }
+
+        self.config.save_dock_pins()?;
+        self.refresh_dock();
+        self.x11.flush();
+        Ok(())
     }
 
     /// Recompute what the dock shows and repaint it.
@@ -2369,7 +2435,8 @@ impl Wm {
             .position(|dock| dock.contains(event.event));
 
         if let Some(dock_index) = dock_index {
-            let click = self.docks[dock_index].click(i32::from(event.event_x));
+            let click =
+                self.docks[dock_index].click(i32::from(event.event_x), i32::from(event.event_y));
 
             match click {
                 Some(crate::dock::Click::Focus(window)) => self.focus_or_minimize(window),
@@ -2734,6 +2801,13 @@ impl Wm {
             }
         }
 
+        // Keep the frame itself inside the work area as well as limiting its
+        // size, so resizing an edge cannot push the window under the bar.
+        left = left.max(i32::from(area.x));
+        top = top.max(i32::from(area.y));
+        right = right.min(area.right());
+        bottom = bottom.min(area.bottom());
+
         let frame_width = right - left;
         let frame_height = bottom - top;
         let client_width = (frame_width - 2 * i32::from(metrics.side)).max(1) as u16;
@@ -2812,16 +2886,27 @@ impl Wm {
 
         match drag.mode {
             DragMode::Move => {
-                self.clients[index].x = start_x + dx;
-                self.clients[index].y = start_y + dy;
+                // Keep the whole frame inside the work area: dragging a window
+                // must not let it slip under the bar or the dock.
+                let client = &self.clients[index];
+                let metrics = self.metrics().scaled(client.decoration_scale);
+                let (frame_width, frame_height) = metrics.frame_size(client.width, client.height);
+                let area = self.work_area_for(start_x, start_y);
+                let max_x = area.right() - i32::from(frame_width);
+                let max_y = area.bottom() - i32::from(frame_height);
+                let x = (i32::from(start_x) + i32::from(dx))
+                    .clamp(i32::from(area.x), max_x.max(i32::from(area.x)));
+                let y = (i32::from(start_y) + i32::from(dy))
+                    .clamp(i32::from(area.y), max_y.max(i32::from(area.y)));
+
+                self.clients[index].x = x as i16;
+                self.clients[index].y = y as i16;
 
                 let outer = self.clients[index].outer();
-                let _ = self.x11.conn.configure_window(
-                    outer,
-                    &ConfigureWindowAux::new()
-                        .x(i32::from(start_x + dx))
-                        .y(i32::from(start_y + dy)),
-                );
+                let _ = self
+                    .x11
+                    .conn
+                    .configure_window(outer, &ConfigureWindowAux::new().x(x).y(y));
             }
             DragMode::Resize(edges) => {
                 self.resize_drag(

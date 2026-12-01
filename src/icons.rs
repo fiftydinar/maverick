@@ -53,6 +53,19 @@ impl IconCache {
 
         roots.push(PathBuf::from("/usr/share/pixmaps"));
 
+        // Host icons are needed for host desktop files seen through
+        // `/run/host`; the container's own `/usr/share/icons` does not contain
+        // them.
+        if Path::new("/run/host/usr/share/icons").is_dir() {
+            roots.push(PathBuf::from("/run/host/usr/share/icons"));
+        }
+        if Path::new("/run/host/usr/local/share/icons").is_dir() {
+            roots.push(PathBuf::from("/run/host/usr/local/share/icons"));
+        }
+        if Path::new("/run/host/usr/share/pixmaps").is_dir() {
+            roots.push(PathBuf::from("/run/host/usr/share/pixmaps"));
+        }
+
         Self {
             cache: HashMap::new(),
             roots,
@@ -84,7 +97,14 @@ impl IconCache {
         let path = self.find(name)?;
         let bytes = std::fs::read(&path).ok()?;
 
-        let raster = if path.extension().and_then(|ext| ext.to_str()) == Some("svg") {
+        // Themes and desktop files sometimes point at an icon with no
+        // extension. Sniff SVG instead of trusting the file name, so those
+        // icons are not silently dropped.
+        let svg_by_extension = path.extension().and_then(|ext| ext.to_str()) == Some("svg");
+        let svg_by_content = path.extension().is_none()
+            && std::str::from_utf8(&bytes).is_ok_and(|text| text.contains("<svg"));
+
+        let raster = if svg_by_extension || svg_by_content {
             let text = std::str::from_utf8(&bytes).ok()?;
             rasterise_svg(text, size, size)?
         } else {
@@ -102,6 +122,22 @@ impl IconCache {
     /// matches and whose extension is one of the two supported ones wins, with
     /// larger sizes preferred.
     fn find(&self, name: &str) -> Option<PathBuf> {
+        // An absolute path is already the icon file: use it directly, with or
+        // without one of the supported extensions.
+        if Path::new(name).is_absolute() {
+            let path = Path::new(name);
+            if path.is_file() {
+                return Some(path.to_path_buf());
+            }
+            for ext in ["svg", "png"] {
+                let with_extension = PathBuf::from(format!("{name}.{ext}"));
+                if with_extension.is_file() {
+                    return Some(with_extension);
+                }
+            }
+            return None;
+        }
+
         for root in &self.roots {
             // Pixmaps directory: icons live flat here.
             for ext in ["svg", "png"] {
@@ -478,6 +514,25 @@ mod tests {
 
         let (width, _, _) = best_icon(&values, 512).expect("an icon");
         assert_eq!(width, 16);
+    }
+
+    #[test]
+    fn an_absolute_svg_without_an_extension_is_an_icon() {
+        let path = std::env::temp_dir().join(format!(
+            "maverick-extensionless-icon-{}",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#4c9aff"/></svg>"##,
+        )
+        .unwrap();
+
+        let mut cache = IconCache::new();
+        let icon = cache.themed(path.to_str().unwrap(), 32).expect("an icon");
+
+        assert_eq!(icon.width, 32);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
