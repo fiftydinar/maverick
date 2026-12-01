@@ -122,8 +122,11 @@ impl Dock {
     }
 
     fn place(&mut self, x11: &X11) -> Result<()> {
-        // Bottom of the screen, full width. The items are centred when painted.
-        let y = i16::try_from(i32::from(x11.height) - i32::from(self.height_px)).unwrap_or(0);
+        // Bottom of the screen, full width, inset by BOTTOM_INSET so the icons
+        // do not sit on the very edge of the panel.
+        let inset = (BOTTOM_INSET * self.scale).round() as i32;
+        let y =
+            i16::try_from(i32::from(x11.height) - i32::from(self.height_px) - inset).unwrap_or(0);
 
         self.geometry = (0, y, x11.width, self.height_px);
 
