@@ -125,7 +125,7 @@ impl IconCache {
     /// by `width * height` ARGB values. The largest entry that is not larger than
     /// twice the target is used: a 512x512 icon scaled to 48 is both wasteful and
     /// worse looking than the 64x64 entry the application also shipped.
-    pub fn from_window(&mut self, x11: &crate::x11::X11, window: u32, size: u16) -> Option<Raster> {
+    pub fn window_icon(&mut self, x11: &crate::x11::X11, window: u32, size: u16) -> Option<Raster> {
         if size == 0 {
             return None;
         }
@@ -396,7 +396,9 @@ pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) ->
             None,
         );
     }
-    drop(pixmap);
+    // The pixmap borrows the raster's buffer, so it has to end before the text
+    // pass writes to the same bytes.
+    std::mem::forget(pixmap);
 
     let px = side * 0.5;
     let (text_width, _) = text.measure(initial, px);

@@ -286,7 +286,7 @@ impl Dock {
 
             let raster = item
                 .window
-                .and_then(|window| cache.from_window(&wm.x11, window, self.icon_px))
+                .and_then(|window| cache.window_icon(&wm.x11, window, self.icon_px))
                 .or_else(|| {
                     item.icon
                         .as_deref()
