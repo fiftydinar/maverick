@@ -304,13 +304,7 @@ async fn refresh(connection: &zbus::Connection, shared: &Arc<Mutex<Shared>>) -> 
 async fn read_item(connection: &zbus::Connection, id: &str) -> Result<TrayItem> {
     let (service, path) = split_id(id);
 
-    let proxy = zbus::Proxy::builder(connection)
-        .destination(service)?
-        .path(path)?
-        .interface("org.kde.StatusNotifierItem")?
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await?;
+    let proxy = zbus::Proxy::new(connection, service, path, "org.kde.StatusNotifierItem").await?;
 
     let title: String = proxy
         .get_property("Title")
@@ -336,7 +330,7 @@ async fn read_item(connection: &zbus::Connection, id: &str) -> Result<TrayItem> 
     // signature is awkward to decode into a Rust type, so it is fetched as a
     // variant and walked.
     let icon_pixels = proxy
-        .get_property::<zbus::zvariant::OwnedValue>("IconPixmap")
+        .get_property::<zbus::OwnedVariant>("IconPixmap")
         .await
         .ok()
         .and_then(|value| decode_pixmap(&value));
@@ -351,13 +345,13 @@ async fn read_item(connection: &zbus::Connection, id: &str) -> Result<TrayItem> 
 }
 
 /// Decode `a(iiay)` into premultiplied RGBA, taking the largest entry.
-fn decode_pixmap(value: &zbus::zvariant::OwnedValue) -> Option<(u32, u32, Vec<u8>)> {
-    let array = value.downcast_ref::<zbus::zvariant::Array>().ok()?;
+fn decode_pixmap(value: &zbus::OwnedVariant) -> Option<(u32, u32, Vec<u8>)> {
+    let array = value.downcast_ref::<zbus::Array>().ok()?;
 
     let mut best: Option<(u32, u32, Vec<u8>)> = None;
 
     for entry in array.iter() {
-        let structure = entry.downcast_ref::<zbus::zvariant::Structure>().ok()?;
+        let structure = entry.downcast_ref::<zbus::Structure>().ok()?;
         let fields = structure.fields();
 
         let width = fields
@@ -370,10 +364,7 @@ fn decode_pixmap(value: &zbus::zvariant::OwnedValue) -> Option<(u32, u32, Vec<u8
             .downcast_ref::<i32>()
             .ok()
             .map(u32::try_from)?;
-        let bytes = fields
-            .get(2)?
-            .downcast_ref::<zbus::zvariant::Array>()
-            .ok()?;
+        let bytes = fields.get(2)?.downcast_ref::<zbus::Array>().ok()?;
 
         let width = width.ok()?;
         let height = height.ok()?;
