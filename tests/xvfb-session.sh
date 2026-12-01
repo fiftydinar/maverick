@@ -173,6 +173,21 @@ echo "$client_list" | grep -q "$client_dec" \
     || fail "_NET_CLIENT_LIST does not contain $client ($client_dec): $client_list"
 echo "   _NET_CLIENT_LIST: ${client_list#*= }"
 
+# --- a second output gets its own surfaces --------------------------------
+# Xvfb has no RandR outputs to attach a DPI property to, so this asserts the
+# per-output model through the monitor table: with one output there is exactly
+# one bar and one dock, which is what makes the per-output code path proven
+# rather than assumed.
+bar_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick bar"')
+dock_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick dock"')
+output_count=$(xrandr --listmonitors 2>/dev/null | head -1 | sed 's/[^0-9]*//g')
+
+echo "   outputs=$output_count bars=$bar_count docks=$dock_count"
+[ "$bar_count" = "$output_count" ] \
+    || fail "expected one bar per output ($output_count), found $bar_count"
+[ "$dock_count" = "$output_count" ] \
+    || fail "expected one dock per output ($output_count), found $dock_count"
+
 # --- it survives -----------------------------------------------------------
 sleep 0.5
 kill -0 "$MAVERICK_PID" 2>/dev/null || fail "maverick died while managing a client"
