@@ -1,0 +1,1713 @@
+//! The window manager itself: policy, on top of [`crate::x11`].
+//!
+//! This is where a window becomes *managed*: reparented into a frame, given a
+//! place in a workspace, told about its size, and stacked and focused according
+//! to the rules. Everything EWMH-visible on the root is maintained here.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use x11rb::connection::Connection;
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, InputFocus, Keycode, ModMask, Window, WindowClass,
+};
+
+use crate::bar::Bar;
+use crate::client::{Client, Kind};
+use crate::config::{Config, KeyBinding, LayoutMode, ModKey};
+use crate::decor::{self, DecorMetrics};
+use crate::layout::{self, Placement, Rect};
+use crate::text::TextEngine;
+use crate::theme::Theme;
+use crate::x11::{Output, X11};
+
+/// Reserved space at the edges of an output, from `_NET_WM_STRUT_PARTIAL`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Struts {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+pub struct Workspace {
+    pub mode: LayoutMode,
+}
+
+pub struct Wm {
+    pub x11: X11,
+    pub config: Config,
+    pub theme: Theme,
+    pub text: TextEngine,
+    pub outputs: Vec<Output>,
+    pub clients: Vec<Client>,
+    pub workspaces: Vec<Workspace>,
+    pub current_workspace: usize,
+    pub focus: Option<Window>,
+    pub bar: Option<Bar>,
+
+    keymap: crate::x11::Keymap,
+    bindings: Vec<(Keycode, u16, Action)>,
+    wm_check: Window,
+    composited: bool,
+    stack_counter: u64,
+    struts: Struts,
+    /// Set while we are moving or resizing a window with the pointer.
+    drag: Option<Drag>,
+}
+
+struct Drag {
+    window: Window,
+    start_pointer: (i16, i16),
+    start_geometry: (i16, i16, u16, u16),
+    mode: DragMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragMode {
+    Move,
+    ResizeBottomRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Spawn(String),
+    Close,
+    Launcher,
+    ToggleLayout,
+    SetLayout(LayoutMode),
+    Workspace(usize),
+    FocusDir(Direction),
+    MoveDir(Direction),
+    ToggleFullscreen,
+    Reload,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Wm {
+    pub fn new(config: Config) -> Result<Self> {
+        let x11 = X11::connect()?;
+        x11.acquire_wm()?;
+
+        let outputs = x11.outputs();
+        let composited = compositor_running(&x11);
+
+        for output in &outputs {
+            tracing::info!(
+                output = format!("{}x{}+{}+{}", output.width, output.height, output.x, output.y),
+                scale = output.scale,
+                primary = output.primary,
+                "output"
+            );
+        }
+
+        if !composited {
+            tracing::info!(
+                "no compositor is running (_NET_WM_CM_S0 has no owner); \
+                 translucent surfaces will be drawn opaque"
+            );
+        }
+
+        let metrics = DecorMetrics::from_config(&config.decorations);
+        let theme = Theme::load(&config.theme, metrics.radius, composited)?;
+        let text = TextEngine::new(&config.bar.font)?;
+
+        let wm_check = x11.create_window(
+            x11.root,
+            x11.frame_depth(),
+            x11.frame_visual(),
+            -1,
+            -1,
+            1,
+            1,
+            &CreateWindowAux::new().override_redirect(1),
+        )?;
+
+        let workspaces = (0..config.general.workspaces.max(1))
+            .map(|_| Workspace {
+                mode: config.general.default_layout,
+            })
+            .collect();
+
+        let mut wm = Self {
+            x11,
+            config,
+            theme,
+            text,
+            outputs,
+            clients: Vec::new(),
+            workspaces,
+            current_workspace: 0,
+            focus: None,
+            bar: None,
+            keymap: crate::x11::Keymap::default(),
+            bindings: Vec::new(),
+            wm_check,
+            composited,
+            stack_counter: 0,
+            struts: Struts::default(),
+            drag: None,
+        };
+
+        wm.announce();
+        wm.grab_keys()?;
+        wm.select_randr()?;
+
+        if wm.config.bar.enabled {
+            let bar = Bar::new(&mut wm)?;
+            wm.bar = Some(bar);
+        }
+
+        wm.scan_existing()?;
+        wm.update_work_area()?;
+
+        Ok(wm)
+    }
+
+    pub fn run(&mut self) -> Result<()> {
+        loop {
+            // Drain everything pending first, then give the bar a chance to
+            // update the clock and its status modules. A timer would be nicer
+            // than a poll; x11rb exposes no deadline hook, and 5 Hz on an idle
+            // desktop costs nothing next to a repaint.
+            while let Some(event) = self.x11.conn.poll_for_event()? {
+                if let Err(err) = self.handle_event(event) {
+                    tracing::warn!(%err, "event handling failed");
+                }
+            }
+
+            if let Some(mut bar) = self.bar.take() {
+                let result = bar.tick(self);
+                self.bar = Some(bar);
+                if let Err(err) = result {
+                    tracing::warn!(%err, "bar update failed");
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    // ---------------------------------------------------------------- announce
+
+    /// Publish everything on the root that a panel, a taskbar or a client reads.
+    fn announce(&mut self) {
+        let atoms = self.x11.atoms;
+
+        self.x11.set_string(self.wm_check, atoms.net_wm_name, "maverick").ok();
+        self.x11
+            .set_atoms(
+                self.x11.root,
+                atoms.net_supporting_wm_check,
+                &[self.wm_check],
+            )
+            .ok();
+
+        let supported = [
+            atoms.net_supported,
+            atoms.net_supporting_wm_check,
+            atoms.net_wm_name,
+            atoms.net_client_list,
+            atoms.net_client_list_stacking,
+            atoms.net_active_window,
+            atoms.net_close_window,
+            atoms.net_number_of_desktops,
+            atoms.net_current_desktop,
+            atoms.net_desktop_names,
+            atoms.net_desktop_geometry,
+            atoms.net_desktop_viewport,
+            atoms.net_showing_desktop,
+            atoms.net_workarea,
+            atoms.net_wm_state,
+            atoms.net_wm_state_fullscreen,
+            atoms.net_wm_state_maximized_vert,
+            atoms.net_wm_state_maximized_horz,
+            atoms.net_wm_state_hidden,
+            atoms.net_wm_state_above,
+            atoms.net_wm_state_below,
+            atoms.net_wm_state_sticky,
+            atoms.net_wm_state_modal,
+            atoms.net_wm_state_skip_taskbar,
+            atoms.net_wm_state_skip_pager,
+            atoms.net_wm_state_demands_attention,
+            atoms.net_wm_window_type,
+            atoms.net_wm_window_type_desktop,
+            atoms.net_wm_window_type_dock,
+            atoms.net_wm_window_type_toolbar,
+            atoms.net_wm_window_type_menu,
+            atoms.net_wm_window_type_utility,
+            atoms.net_wm_window_type_splash,
+            atoms.net_wm_window_type_dialog,
+            atoms.net_wm_window_type_normal,
+            atoms.net_wm_window_type_dropdown_menu,
+            atoms.net_wm_window_type_popup_menu,
+            atoms.net_wm_window_type_tooltip,
+            atoms.net_wm_window_type_notification,
+            atoms.net_wm_strut,
+            atoms.net_wm_strut_partial,
+            atoms.net_frame_extents,
+            atoms.net_request_frame_extents,
+            atoms.net_wm_moveresize,
+            atoms.net_wm_pid,
+            atoms.net_wm_window_type_combo,
+            atoms.net_wm_window_type_dnd,
+            atoms.net_wm_sync_request,
+            atoms.net_wm_sync_request_counter,
+        ];
+
+        self.x11
+            .set_atoms(self.x11.root, atoms.net_supported, &supported)
+            .ok();
+
+        let count = self.config.general.workspaces.max(1) as u32;
+        self.x11
+            .set_cardinals(self.x11.root, atoms.net_number_of_desktops, &[count])
+            .ok();
+
+        let names: Vec<&str> = (1..=count).map(|n| workspace_name(n)).collect();
+        let joined = names.join("\0") + "\0";
+        self.x11
+            .conn
+            .change_property8(
+                x11rb::protocol::xproto::PropMode::REPLACE,
+                self.x11.root,
+                atoms.net_desktop_names,
+                atoms.utf8_string,
+                joined.as_bytes(),
+            )
+            .ok();
+
+        self.x11
+            .set_cardinals(
+                self.x11.root,
+                atoms.net_desktop_geometry,
+                &[u32::from(self.x11.width), u32::from(self.x11.height)],
+            )
+            .ok();
+
+        self.x11
+            .set_cardinals(self.x11.root, atoms.net_current_desktop, &[0])
+            .ok();
+    }
+
+    fn select_randr(&mut self) -> Result<()> {
+        use x11rb::protocol::randr::NotifyMask;
+
+        self.x11
+            .conn
+            .randr_select_input(
+                self.x11.root,
+                NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE
+                    | NotifyMask::OUTPUT_PROPERTY,
+            )?
+            .check()?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------- keys
+
+    fn grab_keys(&mut self) -> Result<()> {
+        self.keymap = self.x11.keymap()?;
+
+        let bindings = if self.config.keys.is_empty() {
+            crate::config::default_keys(self.config.general.mod_key)
+        } else {
+            self.config.keys.clone()
+        };
+
+        self.bindings.clear();
+
+        for KeyBinding { keys, action } in &bindings {
+            let Some((mods, keycode)) = self.parse_binding(keys) else {
+                tracing::warn!(keys, "binding not understood, ignoring");
+                continue;
+            };
+
+            let Some(action) = parse_action(action) else {
+                tracing::warn!(action, "action not understood, ignoring");
+                continue;
+            };
+
+            // Grab with and without the lock modifiers, so a binding keeps
+            // working with Caps Lock or Num Lock on.
+            for extra in [0u16, u16::from(ModMask::LOCK), u16::from(ModMask::M2)] {
+                let _ = self.x11.conn.grab_key(
+                    false,
+                    self.x11.root,
+                    ModMask::from(mods | extra),
+                    keycode,
+                    x11rb::protocol::xproto::GrabMode::ASYNC,
+                    x11rb::protocol::xproto::GrabMode::ASYNC,
+                );
+            }
+
+            self.bindings.push((keycode, mods, action));
+        }
+
+        self.x11.flush();
+        Ok(())
+    }
+
+    fn parse_binding(&self, text: &str) -> Option<(u16, Keycode)> {
+        let mut mods = 0u16;
+        let mut key = None;
+
+        for part in text.split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "super" | "mod4" | "win" => mods |= u16::from(ModMask::M4),
+                "alt" | "mod1" => mods |= u16::from(ModMask::M1),
+                "ctrl" | "control" => mods |= u16::from(ModMask::CONTROL),
+                "shift" => mods |= u16::from(ModMask::SHIFT),
+                other => key = Some(other.to_string()),
+            }
+        }
+
+        let keysym = keysym_from_name(&key?)?;
+        let keycode = *self.keymap.sym_to_code.get(&keysym)?;
+
+        Some((mods, keycode))
+    }
+
+    // ------------------------------------------------------------- management
+
+    fn scan_existing(&mut self) -> Result<()> {
+        let tree = self.x11.conn.query_tree(self.x11.root)?.reply()?;
+        for window in tree.children {
+            let _ = self.manage(window, true);
+        }
+        Ok(())
+    }
+
+    /// Reparent a client into a frame and start managing it.
+    fn manage(&mut self, window: Window, existing: bool) -> Result<()> {
+        if self.clients.iter().any(|client| client.window == window) {
+            return Ok(());
+        }
+
+        let attributes = self.x11.conn.get_window_attributes(window)?.reply()?;
+        if attributes.override_redirect {
+            return Ok(());
+        }
+        if attributes.class == WindowClass::INPUT_ONLY {
+            return Ok(());
+        }
+
+        let geometry = self.x11.conn.get_geometry(window)?.reply()?;
+
+        let mut client = Client::new(&self.x11, window);
+        client.x = geometry.x;
+        client.y = geometry.y;
+        client.width = geometry.width;
+        client.height = geometry.height;
+        client.workspace = self.current_workspace;
+        client.stack = self.next_stack();
+
+        let scale = self
+            .x11
+            .scale_at(&self.outputs, i32::from(client.x), i32::from(client.y));
+        client.scale = scale;
+
+        self.x11
+            .conn
+            .change_save_set(x11rb::protocol::xproto::SetMode::INSERT, window)?;
+
+        // Listen on the client: property changes drive title and hints updates,
+        // structure changes tell us when it dies.
+        self.x11.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::PROPERTY_CHANGE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::ENTER_WINDOW
+                    | EventMask::FOCUS_CHANGE,
+            ),
+        )?;
+
+        let needs_frame = self.config.decorations.enabled
+            && client.kind.is_framed()
+            && client.decorated
+            && !client.fullscreen;
+
+        if needs_frame {
+            self.create_frame(&mut client, scale)?;
+        }
+
+        let frame = client.frame.unwrap_or(client.window);
+
+        self.x11.conn.change_window_attributes(
+            frame,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::SUBSTRUCTURE_REDIRECT
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::ENTER_WINDOW,
+            ),
+        )?;
+
+        self.x11.conn.map_window(frame)?;
+        self.x11.conn.map_window(window)?;
+
+        if let Some(frame) = client.frame {
+            self.x11.conn.reparent_window(window, frame, 0, 0)?;
+        }
+
+        self.set_frame_extents(&client)?;
+        self.set_wm_state(&client, 1)?;
+
+        self.place_new(&mut client);
+
+        let window_id = client.window;
+        self.clients.push(client);
+
+        self.arrange_current();
+        if !existing {
+            self.focus_window(window_id);
+        } else {
+            self.update_client_list();
+        }
+
+        self.x11.flush();
+        Ok(())
+    }
+
+    fn create_frame(&mut self, client: &mut Client, scale: f64) -> Result<()> {
+        let metrics = self.metrics().scaled(scale);
+        let (width, height) = metrics.frame_size(client.width, client.height);
+
+        let frame = self.x11.create_window(
+            self.x11.root,
+            self.x11.frame_depth(),
+            self.x11.frame_visual(),
+            client.x,
+            client.y,
+            width,
+            height,
+            &CreateWindowAux::new().background_pixel(0),
+        )?;
+
+        client.frame = Some(frame);
+        Ok(())
+    }
+
+    fn place_new(&mut self, client: &mut Client) {
+        let kind = client.kind;
+
+        if kind.is_above() {
+            return;
+        }
+
+        let scale = client.scale;
+        let metrics = self.metrics().scaled(scale);
+        let (frame_width, frame_height) = metrics.frame_size(client.width, client.height);
+
+        // Docks and desktops position themselves.
+        if kind == Kind::Dock || kind == Kind::Desktop {
+            let outer = client.outer();
+            let _ = self.x11.conn.configure_window(
+                outer,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(client.x))
+                    .y(i32::from(client.y))
+                    .width(u32::from(frame_width))
+                    .height(u32::from(frame_height)),
+            );
+            return;
+        }
+
+        let work_area = self.work_area_for(client.x, client.y);
+
+        // Cascade windows that do not ask for a position, so new windows do not
+        // land exactly on top of each other.
+        if client.x == 0 && client.y == 0 {
+            let step = i16::from(self.config.layouts.stacking.cascade_step.max(1));
+            let offset = ((client.stack % 12) as i16) * step;
+
+            client.x = work_area.x + i16::from(self.config.general.outer_gap) + offset;
+            client.y = work_area.y + i16::from(self.config.general.outer_gap) + offset;
+        }
+
+        let outer = client.outer();
+        let _ = self.x11.conn.configure_window(
+            outer,
+            &ConfigureWindowAux::new()
+                .x(i32::from(client.x))
+                .y(i32::from(client.y))
+                .width(u32::from(frame_width))
+                .height(u32::from(frame_height)),
+        );
+    }
+
+    fn set_frame_extents(&self, client: &Client) -> Result<()> {
+        let metrics = self.metrics().scaled(client.scale);
+        let (left, top) = metrics.client_offset();
+        let extents = [
+            u32::from(metrics.side),
+            u32::from(metrics.title_height),
+            u32::from(metrics.side),
+            u32::from(metrics.bottom),
+        ];
+        let _ = (left, top);
+
+        self.x11
+            .set_cardinals(client.window, self.x11.atoms.net_frame_extents, &extents)
+    }
+
+    fn set_wm_state(&self, client: &Client, state: u32) -> Result<()> {
+        self.x11
+            .set_cardinals(client.window, self.x11.atoms.wm_state, &[state])
+    }
+
+    fn unmanage(&mut self, window: Window) {
+        let Some(index) = self.clients.iter().position(|client| client.window == window) else {
+            return;
+        };
+
+        let client = self.clients.remove(index);
+
+        let _ = self
+            .x11
+            .conn
+            .change_save_set(x11rb::protocol::xproto::SetMode::DELETE, window);
+
+        if let Some(frame) = client.frame {
+            let _ = self.x11.conn.reparent_window(window, self.x11.root, client.x, client.y);
+            let _ = self.x11.conn.destroy_window(frame);
+        }
+
+        if self.focus == Some(window) {
+            self.focus = None;
+            self.focus_next();
+        }
+
+        self.arrange_current();
+        self.update_client_list();
+        self.x11.flush();
+    }
+
+    // ------------------------------------------------------------------ focus
+
+    pub fn focus_window(&mut self, window: Window) {
+        if let Some(client) = self.clients.iter().find(|client| client.window == window) {
+            if client.hidden {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        let previous = self.focus;
+        self.focus = Some(window);
+
+        for client in &mut self.clients {
+            client.focused = client.window == window;
+        }
+
+        let _ = self.x11.conn.set_input_focus(
+            InputFocus::POINTER_ROOT,
+            window,
+            x11rb::CURRENT_TIME,
+        );
+
+        if self.config.general.raise_on_focus {
+            self.raise(window);
+        }
+
+        if let Some(previous) = previous {
+            self.redraw_decoration(previous);
+        }
+        self.redraw_decoration(window);
+
+        let _ = self.x11.set_cardinals(
+            self.x11.root,
+            self.x11.atoms.net_active_window,
+            &[window],
+        );
+
+        if let Some(bar) = self.bar.as_mut() {
+            bar.set_focused_client(
+                self.clients
+                    .iter()
+                    .find(|client| client.window == window)
+                    .map(|client| (client.class.clone(), client.title.clone())),
+            );
+            bar.request_redraw();
+        }
+
+        self.x11.flush();
+    }
+
+    fn focus_next(&mut self) {
+        let candidate = self
+            .clients
+            .iter()
+            .filter(|client| client.workspace == self.current_workspace && !client.hidden)
+            .filter(|client| client.kind != Kind::Dock)
+            .max_by_key(|client| client.stack)
+            .map(|client| client.window);
+
+        if let Some(window) = candidate {
+            self.focus_window(window);
+        } else {
+            let _ = self
+                .x11
+                .conn
+                .set_input_focus(InputFocus::POINTER_ROOT, self.x11.root, x11rb::CURRENT_TIME);
+            let _ = self.x11.set_cardinals(
+                self.x11.root,
+                self.x11.atoms.net_active_window,
+                &[0],
+            );
+        }
+    }
+
+    fn focus_direction(&mut self, direction: Direction) {
+        let Some(current) = self
+            .focus
+            .and_then(|window| self.clients.iter().find(|client| client.window == window))
+            .map(|client| (i32::from(client.x), i32::from(client.y), client.window))
+        else {
+            self.focus_next();
+            return;
+        };
+
+        let (cx, cy, _) = current;
+
+        let best = self
+            .clients
+            .iter()
+            .filter(|client| client.window != current.2)
+            .filter(|client| client.workspace == self.current_workspace && !client.hidden)
+            .filter(|client| client.kind != Kind::Dock)
+            .filter_map(|client| {
+                let (x, y) = (i32::from(client.x), i32::from(client.y));
+                let (dx, dy) = (x - cx, y - cy);
+
+                let valid = match direction {
+                    Direction::Left => dx < 0,
+                    Direction::Right => dx > 0,
+                    Direction::Up => dy < 0,
+                    Direction::Down => dy > 0,
+                };
+                if !valid {
+                    return None;
+                }
+
+                let distance = dx.abs() + dy.abs();
+                Some((distance, client.window))
+            })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(_, window)| window);
+
+        if let Some(window) = best {
+            self.focus_window(window);
+        }
+    }
+
+    // ----------------------------------------------------------------- stacking
+
+    fn raise(&mut self, window: Window) {
+        let Some(client) = self.clients.iter_mut().find(|client| client.window == window) else {
+            return;
+        };
+        client.stack = self.next_stack();
+        let outer = client.outer();
+
+        let _ = self.x11.conn.configure_window(
+            outer,
+            &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+        );
+
+        self.update_client_list();
+    }
+
+    fn next_stack(&mut self) -> u64 {
+        self.stack_counter += 1;
+        self.stack_counter
+    }
+
+    // ------------------------------------------------------------------ layout
+
+    fn metrics(&self) -> DecorMetrics {
+        DecorMetrics::from_config(&self.config.decorations)
+    }
+
+    /// Work area of the output a point falls on, minus reserved struts.
+    fn work_area_for(&self, x: i16, y: i16) -> Rect {
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.contains(i32::from(x), i32::from(y)))
+            .or_else(|| self.outputs.iter().find(|output| output.primary))
+            .or_else(|| self.outputs.first());
+
+        let Some(output) = output else {
+            return Rect {
+                x: 0,
+                y: 0,
+                width: self.x11.width,
+                height: self.x11.height,
+            };
+        };
+
+        Rect {
+            x: output.x + self.struts.left as i16,
+            y: output.y + self.struts.top as i16,
+            width: output
+                .width
+                .saturating_sub((self.struts.left + self.struts.right) as u16),
+            height: output
+                .height
+                .saturating_sub((self.struts.top + self.struts.bottom) as u16),
+        }
+    }
+
+    fn work_area(&self) -> Rect {
+        self.work_area_for(0, 0)
+    }
+
+    fn arrange_current(&mut self) {
+        let mode = self.workspaces[self.current_workspace].mode;
+        let work_area = self.work_area_for(0, 0);
+
+        let visible: Vec<&Client> = self
+            .clients
+            .iter()
+            .filter(|client| client.workspace == self.current_workspace && !client.hidden)
+            .filter(|client| client.kind != Kind::Dock && client.kind != Kind::Desktop)
+            .collect();
+
+        let placements = layout::arrange(&self.config, mode, work_area, &visible);
+
+        for placement in placements {
+            self.apply_placement(placement);
+        }
+
+        self.update_work_area().ok();
+    }
+
+    fn apply_placement(&mut self, placement: Placement) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == placement.window)
+        else {
+            return;
+        };
+
+        let scale = self.clients[index].scale;
+        let metrics = self.metrics().scaled(scale);
+        let (offset_x, offset_y) = metrics.client_offset();
+
+        let fullscreen = self.clients[index].fullscreen;
+        let maximized = self.clients[index].maximized_horz && self.clients[index].maximized_vert;
+
+        let rect = if fullscreen || maximized {
+            self.full_output_rect(scale)
+        } else {
+            placement.rect
+        };
+
+        let mut width = rect.width;
+        let mut height = rect.height;
+
+        if !fullscreen && !maximized {
+            (width, height) = {
+                let hints = self.clients[index].hints;
+                let (w, h) = hints.apply(u32::from(width), u32::from(height));
+                (w as u16, h as u16)
+            };
+        }
+
+        let (frame_width, frame_height) = metrics.frame_size(width, height);
+
+        let outer = self.clients[index].outer();
+
+        let _ = self.x11.conn.configure_window(
+            outer,
+            &ConfigureWindowAux::new()
+                .x(i32::from(rect.x))
+                .y(i32::from(rect.y))
+                .width(u32::from(frame_width))
+                .height(u32::from(frame_height)),
+        );
+
+        if self.clients[index].frame.is_some() {
+            let _ = self.x11.conn.configure_window(
+                self.clients[index].window,
+                &ConfigureWindowAux::new()
+                    .x(i32::from(offset_x))
+                    .y(i32::from(offset_y))
+                    .width(u32::from(width))
+                    .height(u32::from(height)),
+            );
+        }
+
+        self.clients[index].x = rect.x;
+        self.clients[index].y = rect.y;
+        self.clients[index].width = width;
+        self.clients[index].height = height;
+
+        self.redraw_decoration(placement.window);
+    }
+
+    fn full_output_rect(&self, _scale: f64) -> Rect {
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.primary)
+            .or_else(|| self.outputs.first());
+
+        match output {
+            Some(output) => Rect {
+                x: output.x,
+                y: output.y,
+                width: output.width,
+                height: output.height,
+            },
+            None => Rect {
+                x: 0,
+                y: 0,
+                width: self.x11.width,
+                height: self.x11.height,
+            },
+        }
+    }
+
+    fn redraw_bar(&mut self) -> Result<()> {
+        if let Some(mut bar) = self.bar.take() {
+            let result = bar.paint(self);
+            self.bar = Some(bar);
+            result?;
+        }
+        Ok(())
+    }
+
+    fn redraw_decoration(&mut self, window: Window) {
+        let focus = self.focus == Some(window);
+
+        let Some(client) = self.clients.iter().find(|client| client.window == window) else {
+            return;
+        };
+        let Some(frame) = client.frame else {
+            return;
+        };
+
+        let scale = client.scale;
+        let metrics = self.metrics().scaled(scale);
+        let (width, height) = metrics.frame_size(client.width, client.height);
+
+        let buttons = self.config.decorations.buttons.clone();
+        let show_title = self.config.decorations.show_title;
+        let font_size = (self.config.bar.font_size * 1.15).max(8.0);
+
+        let client = client.clone();
+
+        if let Err(err) = decor::draw_frame(
+            &self.x11,
+            &mut self.theme,
+            &self.text,
+            metrics,
+            &client,
+            frame,
+            width,
+            height,
+            focus,
+            &buttons,
+            show_title,
+            font_size,
+        ) {
+            tracing::warn!(%err, "cannot draw decoration");
+        }
+    }
+
+    /// Recompute `_NET_WORKAREA` and move the bar when the work area changes.
+    fn update_work_area(&mut self) -> Result<()> {
+        let area = self.work_area();
+        let count = self.config.general.workspaces.max(1) as usize;
+
+        let mut values = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            values.extend_from_slice(&[
+                u32::from(area.x.max(0) as u16),
+                u32::from(area.y.max(0) as u16),
+                u32::from(area.width),
+                u32::from(area.height),
+            ]);
+        }
+
+        self.x11
+            .set_cardinals(self.x11.root, self.x11.atoms.net_workarea, &values)?;
+        Ok(())
+    }
+
+    fn update_client_list(&mut self) {
+        let mut ordered: Vec<&Client> = self.clients.iter().collect();
+        ordered.sort_by_key(|client| client.stack);
+
+        let ids: Vec<u32> = ordered.iter().map(|client| client.window).collect();
+        let _ = self
+            .x11
+            .set_cardinals(self.x11.root, self.x11.atoms.net_client_list, &ids);
+        let _ = self
+            .x11
+            .set_cardinals(self.x11.root, self.x11.atoms.net_client_list_stacking, &ids);
+    }
+
+    // ------------------------------------------------------------------ struts
+
+    /// Read `_NET_WM_STRUT_PARTIAL` from every dock and reserve it, so tiled
+    /// windows and maximized windows do not go under the bar or a panel.
+    fn update_struts(&mut self) {
+        let mut struts = Struts::default();
+
+        for client in &self.clients {
+            let Some(values) = self
+                .x11
+                .get_cardinals(client.window, self.x11.atoms.net_wm_strut_partial)
+            else {
+                if let Some(values) = self
+                    .x11
+                    .get_cardinals(client.window, self.x11.atoms.net_wm_strut)
+                {
+                    if values.len() >= 4 {
+                        struts.left = struts.left.max(values[0]);
+                        struts.right = struts.right.max(values[1]);
+                        struts.top = struts.top.max(values[2]);
+                        struts.bottom = struts.bottom.max(values[3]);
+                    }
+                }
+                continue;
+            };
+
+            if values.len() >= 12 {
+                struts.left = struts.left.max(values[0]);
+                struts.right = struts.right.max(values[1]);
+                struts.top = struts.top.max(values[2]);
+                struts.bottom = struts.bottom.max(values[3]);
+            }
+        }
+
+        if self.struts != struts {
+            self.struts = struts;
+            self.arrange_current();
+        }
+    }
+
+    // ------------------------------------------------------------------ events
+
+    fn handle_event(&mut self, event: x11rb::protocol::Event) -> Result<()> {
+        use x11rb::protocol::Event;
+
+        match event {
+            Event::MapRequest(event) => {
+                self.manage(event.window, false)?;
+            }
+            Event::ConfigureRequest(event) => {
+                let client = self.clients.iter().find(|c| c.window == event.window);
+
+                let mut aux = ConfigureWindowAux::new()
+                    .x(i32::from(event.x))
+                    .y(i32::from(event.y))
+                    .width(u32::from(event.width))
+                    .height(u32::from(event.height));
+
+                if let Some(client) = client {
+                    if client.fullscreen || (client.maximized_horz && client.maximized_vert) {
+                        // Ignore geometry requests while fullscreen or maximized;
+                        // the layout owns the size.
+                        aux = ConfigureWindowAux::new();
+                    }
+                }
+
+                let _ = self.x11.conn.configure_window(event.window, &aux);
+            }
+            Event::UnmapNotify(event) => {
+                if !event.send_event {
+                    self.unmanage(event.window);
+                }
+            }
+            Event::DestroyNotify(event) => {
+                self.unmanage(event.window);
+            }
+            Event::KeyPress(event) => {
+                self.handle_key(event.keycode, event.state, event.time);
+            }
+            Event::ButtonPress(event) => {
+                self.handle_button_press(event);
+            }
+            Event::ButtonRelease(_event) => {
+                self.drag = None;
+            }
+            Event::MotionNotify(event) => {
+                self.handle_motion(event);
+            }
+            Event::EnterNotify(event) => {
+                if self.config.general.focus_follows_mouse {
+                    if let Some(client) = self
+                        .clients
+                        .iter()
+                        .find(|client| client.outer() == event.event || client.window == event.event)
+                    {
+                        let window = client.window;
+                        self.focus_window(window);
+                    }
+                }
+            }
+            Event::Expose(event) => {
+                if self.bar.as_ref().is_some_and(|bar| bar.contains(event.window)) {
+                    self.redraw_bar()?;
+                    return Ok(());
+                }
+
+                if let Some(client) = self
+                    .clients
+                    .iter()
+                    .find(|client| client.frame == Some(event.window))
+                {
+                    let window = client.window;
+                    self.redraw_decoration(window);
+                }
+            }
+            Event::PropertyNotify(event) => {
+                self.handle_property(event);
+            }
+            Event::ClientMessage(event) => {
+                self.handle_client_message(event);
+            }
+            Event::MappingNotify(_) => {
+                // Keyboard layout changed: the keycode for a keysym is no
+                // longer what the bindings were grabbed with.
+                self.grab_keys()?;
+            }
+            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                self.handle_randr();
+            }
+            Event::ConfigureNotify(event) => {
+                // Keep the frame the size the client says it is, for clients
+                // that resize themselves.
+                if let Some(index) = self
+                    .clients
+                    .iter()
+                    .position(|client| client.window == event.window)
+                {
+                    if self.clients[index].frame.is_some() {
+                        let scale = self.clients[index].scale;
+                        let metrics = self.metrics().scaled(scale);
+                        let (width, height) =
+                            metrics.frame_size(event.width, event.height);
+
+                        if let Some(frame) = self.clients[index].frame {
+                            let _ = self.x11.conn.configure_window(
+                                frame,
+                                &ConfigureWindowAux::new()
+                                    .width(u32::from(width))
+                                    .height(u32::from(height)),
+                            );
+                        }
+
+                        self.clients[index].width = event.width;
+                        self.clients[index].height = event.height;
+                        self.redraw_decoration(event.window);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
+        let mods = state & 0x00ff;
+
+        // An open launcher owns the keyboard: typing filters the list, Escape
+        // closes, Return runs. The WM bindings are not consulted.
+        if self.bar.as_ref().is_some_and(|bar| bar.launcher_open()) {
+            let shifted = state & 1 != 0;
+            let ch = self.x11.char_for(&self.keymap, keycode, shifted);
+
+            if let Some(mut bar) = self.bar.take() {
+                let consumed = bar.handle_menu_input(&self.x11, keycode, ch);
+                self.bar = Some(bar);
+                if consumed {
+                    let result = self.redraw_bar();
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "cannot redraw the bar");
+                    }
+                    self.x11.flush();
+                    return;
+                }
+            }
+        }
+
+        let action = self
+            .bindings
+            .iter()
+            .find(|(code, binding_mods, _)| {
+                *code == keycode && (mods & !u16::from(ModMask::LOCK)) == *binding_mods
+            })
+            .map(|(_, _, action)| action.clone());
+
+        let Some(action) = action else { return };
+
+        match action {
+            Action::Spawn(command) => {
+                let _ = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&command)
+                    .spawn();
+            }
+            Action::Close => {
+                if let Some(window) = self.focus {
+                    let _ = self.x11.ask_close(window);
+                }
+            }
+            Action::Launcher => {
+                if let Some(bar) = self.bar.as_mut() {
+                    bar.toggle_launcher();
+                }
+            }
+            Action::ToggleLayout => {
+                let workspace = &mut self.workspaces[self.current_workspace];
+                workspace.mode = match workspace.mode {
+                    LayoutMode::Stacking => LayoutMode::Tiling,
+                    LayoutMode::Tiling => LayoutMode::Stacking,
+                };
+                self.arrange_current();
+            }
+            Action::SetLayout(mode) => {
+                self.workspaces[self.current_workspace].mode = mode;
+                self.arrange_current();
+            }
+            Action::Workspace(index) => {
+                if index < self.workspaces.len() {
+                    self.switch_workspace(index);
+                }
+            }
+            Action::FocusDir(direction) => self.focus_direction(direction),
+            Action::MoveDir(direction) => self.move_focused(direction),
+            Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::Reload => {
+                if let Ok(config) = Config::load(None) {
+                    self.config = config;
+                    let _ = self.grab_keys();
+                    self.arrange_current();
+                }
+            }
+            Action::Quit => {
+                let _ = self.x11.conn.set_input_focus(
+                    InputFocus::POINTER_ROOT,
+                    self.x11.root,
+                    x11rb::CURRENT_TIME,
+                );
+                let _ = self.x11.conn.flush();
+                std::process::exit(0);
+            }
+        }
+
+        self.x11.flush();
+    }
+
+    pub fn focus_workspace(&mut self, index: usize) {
+        self.switch_workspace(index);
+    }
+
+    fn switch_workspace(&mut self, index: usize) {
+        if index == self.current_workspace {
+            return;
+        }
+        self.current_workspace = index;
+
+        for client in &mut self.clients {
+            let visible = client.workspace == index || client.kind == Kind::Dock;
+            client.hidden = !visible;
+
+            let outer = client.outer();
+            let request = if visible {
+                self.x11.conn.map_window(outer)
+            } else {
+                self.x11.conn.unmap_window(outer)
+            };
+            let _ = request;
+        }
+
+        let _ = self.x11.set_cardinals(
+            self.x11.root,
+            self.x11.atoms.net_current_desktop,
+            &[index as u32],
+        );
+
+        self.arrange_current();
+        self.focus_next();
+        self.x11.flush();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+
+        let fullscreen = !self.clients[index].fullscreen;
+        self.clients[index].fullscreen = fullscreen;
+
+        let state = if fullscreen {
+            self.clients[index].restore = Some((
+                self.clients[index].x,
+                self.clients[index].y,
+                self.clients[index].width,
+                self.clients[index].height,
+            ));
+            [1u32, self.x11.atoms.net_wm_state_fullscreen, 0, 1, 0]
+        } else {
+            if let Some((x, y, w, h)) = self.clients[index].restore.take() {
+                self.clients[index].x = x;
+                self.clients[index].y = y;
+                self.clients[index].width = w;
+                self.clients[index].height = h;
+            }
+            [0u32, self.x11.atoms.net_wm_state_fullscreen, 0, 1, 0]
+        };
+
+        let _ = self.x11.send_client_message(
+            window,
+            self.x11.atoms.net_wm_state,
+            state,
+        );
+
+        self.arrange_current();
+        self.x11.flush();
+    }
+
+    fn move_focused(&mut self, direction: Direction) {
+        let Some(window) = self.focus else { return };
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+        if !self.clients[index].tiles() {
+            return;
+        }
+
+        // Swapping is a layout concern: rotate the window's position in the
+        // client list, then re-arrange.
+        let tileable: Vec<usize> = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| {
+                client.workspace == self.current_workspace && client.tiles() && !client.hidden
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        let Some(position) = tileable.iter().position(|&i| i == index) else {
+            return;
+        };
+
+        let target = match direction {
+            Direction::Left | Direction::Up => position.checked_sub(1),
+            Direction::Right | Direction::Down => {
+                if position + 1 < tileable.len() {
+                    Some(position + 1)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(target) = target {
+            let other = tileable[target];
+            self.clients.swap(index, other);
+            self.arrange_current();
+        }
+    }
+
+    fn handle_button_press(&mut self, event: x11rb::protocol::xproto::ButtonPressEvent) {
+        // A click on the bar or its launcher belongs to them, not to a client.
+        let on_bar = self
+            .bar
+            .as_ref()
+            .is_some_and(|bar| bar.contains(event.event));
+
+        if on_bar {
+            if let Some(mut bar) = self.bar.take() {
+                let result = bar.click(self, event.event, i32::from(event.event_x));
+                self.bar = Some(bar);
+                if let Err(err) = result {
+                    tracing::warn!(%err, "bar click failed");
+                }
+            }
+            self.x11.flush();
+            return;
+        }
+
+        let window = self
+            .clients
+            .iter()
+            .find(|client| client.frame == Some(event.event))
+            .map(|client| client.window);
+
+        if let Some(window) = window {
+            self.focus_window(window);
+
+            if event.detail == 1 {
+                let scale = self
+                    .clients
+                    .iter()
+                    .find(|client| client.window == window)
+                    .map_or(1.0, |client| client.scale);
+                let metrics = self.metrics().scaled(scale);
+
+                // A press in the title bar starts a move.
+                if i32::from(event.event_y) < i32::from(metrics.title_height) {
+                    if let Some(index) = self.clients.iter().position(|c| c.window == window) {
+                        let client = &self.clients[index];
+                        let ok = !client.fullscreen
+                            && !(client.maximized_horz && client.maximized_vert);
+                        if ok {
+                            self.drag = Some(Drag {
+                                window,
+                                start_pointer: (event.root_x, event.root_y),
+                                start_geometry: (client.x, client.y, client.width, client.height),
+                                mode: DragMode::Move,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_motion(&mut self, event: x11rb::protocol::xproto::MotionNotifyEvent) {
+        let Some(drag) = self.drag.as_ref() else { return };
+
+        let dx = event.root_x - drag.start_pointer.0;
+        let dy = event.root_y - drag.start_pointer.1;
+
+        let (start_x, start_y, start_w, start_h) = drag.start_geometry;
+        let window = drag.window;
+
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+
+        match drag.mode {
+            DragMode::Move => {
+                self.clients[index].x = start_x + dx;
+                self.clients[index].y = start_y + dy;
+
+                let outer = self.clients[index].outer();
+                let _ = self.x11.conn.configure_window(
+                    outer,
+                    &ConfigureWindowAux::new()
+                        .x(i32::from(start_x + dx))
+                        .y(i32::from(start_y + dy)),
+                );
+            }
+            DragMode::ResizeBottomRight => {
+                let width = (i32::from(start_w) + i32::from(dx)).max(1) as u16;
+                let height = (i32::from(start_h) + i32::from(dy)).max(1) as u16;
+
+                self.clients[index].width = width;
+                self.clients[index].height = height;
+
+                let scale = self.clients[index].scale;
+                let metrics = self.metrics().scaled(scale);
+                let (frame_w, frame_h) = metrics.frame_size(width, height);
+
+                let outer = self.clients[index].outer();
+                let _ = self.x11.conn.configure_window(
+                    outer,
+                    &ConfigureWindowAux::new()
+                        .width(u32::from(frame_w))
+                        .height(u32::from(frame_h)),
+                );
+            }
+        }
+
+        self.x11.flush();
+    }
+
+    fn handle_property(&mut self, event: x11rb::protocol::xproto::PropertyNotifyEvent) {
+        let atoms = self.x11.atoms;
+
+        if event.atom == atoms.net_wm_window_type
+            || event.atom == atoms.net_wm_name
+            || event.atom == AtomEnum::WM_NAME.into()
+        {
+            if let Some(index) = self
+                .clients
+                .iter()
+                .position(|client| client.window == event.window)
+            {
+                let refreshed = Client::new(&self.x11, event.window);
+                self.clients[index].title = refreshed.title;
+                self.clients[index].kind = refreshed.kind;
+                self.redraw_decoration(event.window);
+            }
+        } else if event.atom == atoms.net_wm_strut_partial || event.atom == atoms.net_wm_strut {
+            self.update_struts();
+        } else if event.atom == atoms.net_wm_state {
+            // A client asked for a state change through the property instead of
+            // a ClientMessage; treat it the same way.
+            if let Some(states) = self.x11.get_cardinals(event.window, atoms.net_wm_state) {
+                if states.contains(&atoms.net_wm_state_fullscreen) {
+                    if let Some(index) =
+                        self.clients.iter().position(|c| c.window == event.window)
+                    {
+                        if !self.clients[index].fullscreen {
+                            let window = self.clients[index].window;
+                            self.focus_window(window);
+                            self.toggle_fullscreen();
+                        }
+                    }
+                }
+            }
+        }
+
+        self.x11.flush();
+    }
+
+    fn handle_client_message(&mut self, event: x11rb::protocol::xproto::ClientMessageEvent) {
+        let atoms = self.x11.atoms;
+
+        if event.type_ == atoms.net_current_desktop {
+            if let Some(index) = event.data.as_data32().first() {
+                self.switch_workspace(*index as usize);
+            }
+        } else if event.type_ == atoms.net_active_window {
+            self.focus_window(event.window);
+        } else if event.type_ == atoms.net_close_window {
+            let _ = self.x11.ask_close(event.window);
+        } else if event.type_ == atoms.net_wm_state {
+            let data = event.data.as_data32();
+            let action = data[0];
+            let first = data[1];
+            let second = data[2];
+
+            if first == atoms.net_wm_state_fullscreen || second == atoms.net_wm_state_fullscreen {
+                let currently = self
+                    .clients
+                    .iter()
+                    .find(|client| client.window == event.window)
+                    .map_or(false, |client| client.fullscreen);
+
+                let want = match action {
+                    0 => false,
+                    1 => true,
+                    // Toggle.
+                    2 => !currently,
+                    _ => currently,
+                };
+
+                if want != currently {
+                    self.focus_window(event.window);
+                    self.toggle_fullscreen();
+                }
+            }
+        }
+
+        self.x11.flush();
+    }
+
+    fn handle_randr(&mut self) {
+        let outputs = self.x11.outputs();
+        if outputs == self.outputs {
+            return;
+        }
+
+        tracing::info!("output configuration changed");
+        self.outputs = outputs;
+
+        // Scale may have changed for a window: recompute, and re-rasterise its
+        // decoration at the new scale rather than scaling the old pixels.
+        for index in 0..self.clients.len() {
+            let (x, y) = (self.clients[index].x, self.clients[index].y);
+            let scale = self.x11.scale_at(&self.outputs, i32::from(x), i32::from(y));
+            if (scale - self.clients[index].scale).abs() > 0.001 {
+                self.clients[index].scale = scale;
+                let window = self.clients[index].window;
+                self.redraw_decoration(window);
+            }
+        }
+
+        if let Some(mut bar) = self.bar.take() {
+            if let Err(err) = bar.on_outputs_changed(self) {
+                tracing::warn!(%err, "cannot resize the bar");
+            }
+            self.bar = Some(bar);
+        }
+
+        self.update_struts();
+        self.arrange_current();
+        self.x11.flush();
+    }
+
+    /// Map of everything a bar module needs to know, without borrowing the WM.
+    pub fn bar_context(&self) -> BarContext {
+        BarContext {
+            workspaces: self.workspaces.len(),
+            current_workspace: self.current_workspace,
+            focused: self.clients.iter().find(|client| client.focused).map(|client| {
+                FocusInfo {
+                    title: client.title.clone(),
+                    class: client.class.clone(),
+                }
+            }),
+            layout: self.workspaces[self.current_workspace].mode,
+        }
+    }
+
+    pub fn config_atoms(&self) -> &crate::x11::Atoms {
+        &self.x11.atoms
+    }
+}
+
+/// What the bar renders from, without giving it the whole WM.
+#[derive(Debug, Clone)]
+pub struct BarContext {
+    pub workspaces: usize,
+    pub current_workspace: usize,
+    pub focused: Option<FocusInfo>,
+    pub layout: LayoutMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusInfo {
+    pub title: String,
+    pub class: String,
+}
+
+fn workspace_name(index: u32) -> &'static str {
+    const NAMES: [&str; 8] = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
+    NAMES.get(index as usize % NAMES.len()).copied().unwrap_or("workspace")
+}
+
+/// `_NET_WM_CM_S0` is an owned selection; when nobody owns it there is no
+/// compositor and an alpha channel has nothing to blend against.
+fn compositor_running(x11: &X11) -> bool {
+    let name = format!("_NET_WM_CM_S{}", x11.screen_num);
+    let Ok(atom) = x11
+        .conn
+        .intern_atom(false, name.as_bytes())
+        .and_then(|cookie| cookie.reply())
+    else {
+        return false;
+    };
+
+    x11.conn
+        .get_selection_owner(atom.atom)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|owner| owner.owner != x11rb::NONE)
+        .unwrap_or(false)
+}
+
+fn parse_action(text: &str) -> Option<Action> {
+    let text = text.trim();
+
+    if let Some(command) = text.strip_prefix("spawn:") {
+        return Some(Action::Spawn(command.to_string()));
+    }
+    if let Some(index) = text.strip_prefix("workspace:") {
+        return index.parse().ok().map(|index| Action::Workspace(index));
+    }
+    if let Some(direction) = text.strip_prefix("focus:") {
+        return parse_direction(direction).map(Action::FocusDir);
+    }
+    if let Some(direction) = text.strip_prefix("move:") {
+        return parse_direction(direction).map(Action::MoveDir);
+    }
+
+    match text {
+        "close" | "kill" => Some(Action::Close),
+        "launcher" | "run" => Some(Action::Launcher),
+        "layout:toggle" => Some(Action::ToggleLayout),
+        "layout:tiling" => Some(Action::SetLayout(LayoutMode::Tiling)),
+        "layout:stacking" => Some(Action::SetLayout(LayoutMode::Stacking)),
+        "fullscreen:toggle" => Some(Action::ToggleFullscreen),
+        "reload" => Some(Action::Reload),
+        "quit" | "exit" => Some(Action::Quit),
+        _ => None,
+    }
+}
+
+fn parse_direction(text: &str) -> Option<Direction> {
+    match text {
+        "left" => Some(Direction::Left),
+        "right" => Some(Direction::Right),
+        "up" => Some(Direction::Up),
+        "down" => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+/// Keysym by name, for the names people write in a config file.
+///
+/// A full keysym table would be thousands of entries; these are the ones a
+/// window manager binding actually uses, plus printable ASCII which is what
+/// most bindings are.
+fn keysym_from_name(name: &str) -> Option<u32> {
+    let name = name.trim();
+
+    if name.chars().count() == 1 {
+        let ch = name.chars().next()?;
+        if ch.is_ascii() {
+            return Some(u32::from(ch as u8));
+        }
+    }
+
+    let keysym = match name {
+        "Return" | "return" => 0xff0d,
+        "Enter" => 0xff0d,
+        "Escape" | "escape" => 0xff1b,
+        "Tab" => 0xff09,
+        "space" | "Space" => 0x0020,
+        "BackSpace" => 0xff08,
+        "Delete" => 0xffff,
+        "Home" => 0xff50,
+        "End" => 0xff57,
+        "Page_Up" => 0xff55,
+        "Page_Down" => 0xff56,
+        "Left" => 0xff51,
+        "Up" => 0xff52,
+        "Right" => 0xff53,
+        "Down" => 0xff54,
+        "F1" => 0xffbe,
+        "F2" => 0xffbf,
+        "F3" => 0xffc0,
+        "F4" => 0xffc1,
+        "F5" => 0xffc2,
+        "F6" => 0xffc3,
+        "F7" => 0xffc4,
+        "F8" => 0xffc5,
+        "F9" => 0xffc6,
+        "F10" => 0xffc7,
+        "F11" => 0xffc8,
+        "F12" => 0xffc9,
+        _ => return None,
+    };
+
+    Some(keysym)
+}
+
+/// The `ModKey` in the config maps onto an X modifier mask.
+pub fn mod_mask(key: ModKey) -> u16 {
+    match key {
+        ModKey::Super => u16::from(ModMask::M4),
+        ModKey::Alt => u16::from(ModMask::M1),
+    }
+}

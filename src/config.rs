@@ -1,0 +1,332 @@
+//! Configuration.
+//!
+//! One TOML file, deserialised straight into these types. Every field has a
+//! default, so an empty file is a valid configuration and a user only writes
+//! what they want to change. Unknown keys are rejected: a typo in a config file
+//! that silently does nothing is worse than a startup error that names it.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub general: General,
+    pub bar: Bar,
+    pub decorations: Decorations,
+    pub layouts: Layouts,
+    pub keys: Vec<KeyBinding>,
+    pub plugins: Plugins,
+    pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    /// Number of workspaces. Each one remembers its own layout mode.
+    pub workspaces: u8,
+    /// Layout a new workspace starts in.
+    pub default_layout: LayoutMode,
+    /// Focus follows the pointer without a click.
+    pub focus_follows_mouse: bool,
+    /// Raise a window when it takes focus.
+    pub raise_on_focus: bool,
+    /// Gap between tiled windows and between a window and the work area.
+    pub inner_gap: u16,
+    pub outer_gap: u16,
+    /// `super` modifiers that the WM eats while a binding is active.
+    pub mod_key: ModKey,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            workspaces: 4,
+            default_layout: LayoutMode::Stacking,
+            focus_follows_mouse: true,
+            raise_on_focus: true,
+            inner_gap: 6,
+            outer_gap: 6,
+            mod_key: ModKey::Super,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutMode {
+    Stacking,
+    Tiling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModKey {
+    Super,
+    Alt,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Layouts {
+    pub tiling: Tiling,
+    pub stacking: Stacking,
+}
+
+impl Default for Layouts {
+    fn default() -> Self {
+        Self {
+            tiling: Tiling::default(),
+            stacking: Stacking::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tiling {
+    /// Share of the work area the master column takes.
+    pub master_ratio: f32,
+    /// Windows in the master column before the rest go to the stack.
+    pub master_count: u8,
+    /// New windows go to the master column instead of the stack.
+    pub insert_at_master: bool,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self {
+            master_ratio: 0.6,
+            master_count: 1,
+            insert_at_master: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stacking {
+    /// Cascade step for windows that do not place themselves.
+    pub cascade_step: i16,
+    /// Keep new windows inside the work area.
+    pub clamp_to_work_area: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bar {
+    pub enabled: bool,
+    /// Height in logical pixels. Multiplied by the output scale before drawing.
+    pub height: u16,
+    pub margin: u16,
+    /// Left to right. Modules that are not listed are not loaded, which is how
+    /// a module gets disabled without editing code.
+    pub modules: Vec<String>,
+    /// Per-module settings, keyed by module name.
+    pub module_options: BTreeMap<String, toml::Value>,
+    /// Font family for the bar and menus. Empty means the built-in default.
+    pub font: String,
+    pub font_size: f32,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height: 28,
+            margin: 0,
+            modules: vec![
+                "appmenu".into(),
+                "launcher".into(),
+                "spacer".into(),
+                "status".into(),
+                "tray".into(),
+                "clock".into(),
+            ],
+            module_options: BTreeMap::new(),
+            font: String::new(),
+            font_size: 10.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Decorations {
+    pub enabled: bool,
+    /// Title bar height in logical pixels.
+    pub title_height: u16,
+    /// Extra logical pixels on each side, for a shadow or a grip.
+    pub side: u16,
+    pub bottom: u16,
+    /// Corner radius in logical pixels, applied to the frame's alpha channel.
+    pub corner_radius: u16,
+    /// Show the title text.
+    pub show_title: bool,
+    pub buttons: Vec<Button>,
+}
+
+impl Default for Decorations {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            title_height: 30,
+            side: 1,
+            bottom: 1,
+            corner_radius: 8,
+            show_title: true,
+            buttons: vec![Button::Close, Button::Maximize, Button::Minimize],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct KeyBinding {
+    /// For example `super+Return` or `super+shift+q`.
+    pub keys: String,
+    /// For example `spawn:foot`, `close`, `layout:tiling`, `workspace:2`.
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Plugins {
+    /// Modules that are allowed to load. Empty means "everything the bar and
+    /// the WM ship", so enabling one plugin does not silently disable others.
+    pub enabled: Vec<String>,
+    pub disabled: Vec<String>,
+}
+
+impl Default for Plugins {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
+impl Plugins {
+    pub fn is_enabled(&self, name: &str) -> bool {
+        if self.disabled.iter().any(|d| d == name) {
+            return false;
+        }
+        self.enabled.is_empty() || self.enabled.iter().any(|e| e == name)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    /// Directory containing `theme.toml` and the SVG assets, or a name that is
+    /// looked up under `/usr/share/maverick/themes` and
+    /// `$XDG_CONFIG_HOME/maverick/themes`.
+    pub name: String,
+    /// Background colours, as `#rrggbb` or `#rrggbbaa`. Transparency is
+    /// honoured when a compositor is running; without one the WM falls back to
+    /// the opaque part so the bar is never transparent garbage.
+    pub bar_background: String,
+    pub bar_foreground: String,
+    pub menu_background: String,
+    pub menu_foreground: String,
+    pub accent: String,
+    /// Opacity of the bar background, 0.0 to 1.0. Values below 1.0 are what a
+    /// compositor blurs; the WM only makes the pixels translucent.
+    pub background_opacity: f32,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            name: "maverick".into(),
+            bar_background: "#101418e6".into(),
+            bar_foreground: "#d8dee9".into(),
+            menu_background: "#101418f2".into(),
+            menu_foreground: "#d8dee9".into(),
+            accent: "#4c9aff".into(),
+            background_opacity: 0.9,
+        }
+    }
+}
+
+impl Config {
+    /// `$XDG_CONFIG_HOME/maverick/config.toml`, else
+    /// `$HOME/.config/maverick/config.toml`.
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+        Some(base.join("maverick").join("config.toml"))
+    }
+
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = match path {
+            Some(path) => path.to_path_buf(),
+            None => match Self::default_path() {
+                Some(path) => path,
+                None => return Ok(Self::default()),
+            },
+        };
+
+        if !path.exists() {
+            tracing::info!(path = %path.display(), "no config file, using defaults");
+            return Ok(Self::default());
+        }
+
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+
+        let config: Self = toml::from_str(&text)
+            .with_context(|| format!("cannot parse {}", path.display()))?;
+
+        Ok(config)
+    }
+}
+
+/// The default key bindings, used when the config file does not define `keys`.
+pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
+    let m = match mod_key {
+        ModKey::Super => "super",
+        ModKey::Alt => "alt",
+    };
+
+    let bindings = [
+        ("Return", "spawn:foot"),
+        ("d", "launcher"),
+        ("q", "close"),
+        ("Space", "layout:toggle"),
+        ("1", "workspace:1"),
+        ("2", "workspace:2"),
+        ("3", "workspace:3"),
+        ("4", "workspace:4"),
+        ("h", "focus:left"),
+        ("l", "focus:right"),
+        ("j", "focus:down"),
+        ("k", "focus:up"),
+        ("shift+h", "move:left"),
+        ("shift+l", "move:right"),
+        ("shift+j", "move:down"),
+        ("shift+k", "move:up"),
+        ("f", "fullscreen:toggle"),
+        ("r", "reload"),
+    ];
+
+    bindings
+        .iter()
+        .map(|(keys, action)| KeyBinding {
+            keys: format!("{m}+{keys}"),
+            action: (*action).to_string(),
+        })
+        .collect()
+}

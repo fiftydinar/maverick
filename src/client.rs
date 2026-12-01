@@ -1,0 +1,309 @@
+//! A managed window: what we know about it, and how it is laid out.
+
+use x11rb::protocol::xproto::{AtomEnum, Window};
+
+use crate::x11::X11;
+
+/// What the window says it is. Drives whether it gets a frame, whether it
+/// tiles, and which stacking layer it lands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Normal,
+    Dialog,
+    Utility,
+    Toolbar,
+    Menu,
+    Splash,
+    Tooltip,
+    Notification,
+    Dock,
+    Desktop,
+}
+
+impl Kind {
+    /// Docks, desktops and popups are never tiled and never framed.
+    pub fn is_tileable(self) -> bool {
+        matches!(self, Kind::Normal)
+    }
+
+    pub fn is_framed(self) -> bool {
+        matches!(self, Kind::Normal | Kind::Dialog | Kind::Utility)
+    }
+
+    /// Windows above ordinary ones regardless of focus.
+    pub fn is_above(self) -> bool {
+        matches!(self, Kind::Dock | Kind::Notification | Kind::Tooltip)
+    }
+
+    pub fn is_below(self) -> bool {
+        matches!(self, Kind::Desktop)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeHints {
+    pub min_width: u32,
+    pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub width_inc: u32,
+    pub height_inc: u32,
+    pub base_width: u32,
+    pub base_height: u32,
+}
+
+impl Default for SizeHints {
+    fn default() -> Self {
+        Self {
+            min_width: 1,
+            min_height: 1,
+            max_width: u32::MAX,
+            max_height: u32::MAX,
+            width_inc: 0,
+            height_inc: 0,
+            base_width: 0,
+            base_height: 0,
+        }
+    }
+}
+
+impl SizeHints {
+    /// Round a size to the client's increments, then clamp to its limits.
+    pub fn apply(&self, width: u32, height: u32) -> (u32, u32) {
+        let mut w = width.max(self.min_width).min(self.max_width);
+        let mut h = height.max(self.min_height).min(self.max_height);
+
+        if self.width_inc > 0 {
+            let base = self.base_width.max(self.min_width);
+            if w > base {
+                w = base + (w - base) / self.width_inc * self.width_inc;
+            }
+        }
+        if self.height_inc > 0 {
+            let base = self.base_height.max(self.min_height);
+            if h > base {
+                h = base + (h - base) / self.height_inc * self.height_inc;
+            }
+        }
+
+        (w, h)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub window: Window,
+    pub frame: Option<Window>,
+    pub kind: Kind,
+    pub title: String,
+    pub class: String,
+    pub instance: String,
+
+    /// Client geometry, in root coordinates.
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+
+    /// Geometry to restore when leaving fullscreen or unmaximizing.
+    pub restore: Option<(i16, i16, u16, u16)>,
+
+    pub workspace: usize,
+    pub focused: bool,
+
+    pub fullscreen: bool,
+    pub maximized_vert: bool,
+    pub maximized_horz: bool,
+    pub hidden: bool,
+    pub sticky: bool,
+    pub above: bool,
+    pub below: bool,
+
+    pub transient_for: Option<Window>,
+    /// Set when the client draws its own decorations through `_MOTIF_WM_HINTS`.
+    pub decorated: bool,
+    pub hints: SizeHints,
+    /// Scale of the output the window is on, frozen when it was last placed.
+    pub scale: f64,
+    /// Stacking position, higher is on top. Kept because the X stacking order is
+    /// the source of truth but the layout needs a stable order too.
+    pub stack: u64,
+}
+
+impl Client {
+    pub fn new(x11: &X11, window: Window) -> Self {
+        let title = x11
+            .get_string(window, x11.atoms.net_wm_name)
+            .or_else(|| x11.get_string(window, AtomEnum::WM_NAME.into()))
+            .unwrap_or_default();
+
+        let (instance, class) = read_class(x11, window);
+
+        let kind = read_kind(x11, window);
+        let hints = read_size_hints(x11, window);
+        let decorated = !read_motif_undecorated(x11, window);
+        let transient_for = read_transient(x11, window);
+
+        Self {
+            window,
+            frame: None,
+            kind,
+            title,
+            class,
+            instance,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            restore: None,
+            workspace: 0,
+            focused: false,
+            fullscreen: false,
+            maximized_vert: false,
+            maximized_horz: false,
+            hidden: false,
+            sticky: false,
+            above: kind.is_above(),
+            below: kind.is_below(),
+            transient_for,
+            decorated,
+            hints,
+            scale: 1.0,
+            stack: 0,
+        }
+    }
+
+    /// The window that actually gets mapped and stacked: the frame when there
+    /// is one, else the client itself.
+    pub fn outer(&self) -> Window {
+        self.frame.unwrap_or(self.window)
+    }
+
+    /// Whether this window takes part in tiling.
+    pub fn tiles(&self) -> bool {
+        self.kind.is_tileable() && !self.transient_for.is_some() && !self.fullscreen
+    }
+}
+
+fn read_class(x11: &X11, window: Window) -> (String, String) {
+    let Some(reply) = x11
+        .conn
+        .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return (String::new(), String::new());
+    };
+
+    // WM_CLASS is two NUL-terminated strings: instance, then class.
+    let mut parts = reply.value.split(|&byte| byte == 0);
+    let instance = parts.next().map(|s| String::from_utf8_lossy(s).into_owned());
+    let class = parts.next().map(|s| String::from_utf8_lossy(s).into_owned());
+
+    (
+        instance.unwrap_or_default(),
+        class.unwrap_or_default(),
+    )
+}
+
+fn read_kind(x11: &X11, window: Window) -> Kind {
+    let Some(atoms) = x11.get_cardinals(window, x11.atoms.net_wm_window_type) else {
+        return Kind::Normal;
+    };
+
+    let map = [
+        (x11.atoms.net_wm_window_type_desktop, Kind::Desktop),
+        (x11.atoms.net_wm_window_type_dock, Kind::Dock),
+        (x11.atoms.net_wm_window_type_toolbar, Kind::Toolbar),
+        (x11.atoms.net_wm_window_type_menu, Kind::Menu),
+        (x11.atoms.net_wm_window_type_dropdown_menu, Kind::Menu),
+        (x11.atoms.net_wm_window_type_popup_menu, Kind::Menu),
+        (x11.atoms.net_wm_window_type_utility, Kind::Utility),
+        (x11.atoms.net_wm_window_type_splash, Kind::Splash),
+        (x11.atoms.net_wm_window_type_dialog, Kind::Dialog),
+        (x11.atoms.net_wm_window_type_tooltip, Kind::Tooltip),
+        (x11.atoms.net_wm_window_type_notification, Kind::Notification),
+        (x11.atoms.net_wm_window_type_combo, Kind::Menu),
+        (x11.atoms.net_wm_window_type_dnd, Kind::Menu),
+        (x11.atoms.net_wm_window_type_normal, Kind::Normal),
+    ];
+
+    for atom in atoms {
+        for (candidate, kind) in map {
+            if atom == candidate {
+                return kind;
+            }
+        }
+    }
+
+    Kind::Normal
+}
+
+/// `WM_NORMAL_HINTS`, the ICCCM size hint structure.
+fn read_size_hints(x11: &X11, window: Window) -> SizeHints {
+    let Some(values) = x11.get_cardinals(window, AtomEnum::WM_NORMAL_HINTS.into()) else {
+        return SizeHints::default();
+    };
+    if values.len() < 18 {
+        return SizeHints::default();
+    }
+
+    const PMIN_SIZE: u32 = 1 << 4;
+    const PMAX_SIZE: u32 = 1 << 5;
+    const PRESIZE_INC: u32 = 1 << 6;
+    const PBASE_SIZE: u32 = 1 << 8;
+
+    let flags = values[0];
+    let mut hints = SizeHints::default();
+
+    if flags & PMIN_SIZE != 0 {
+        hints.min_width = values[5].max(1);
+        hints.min_height = values[6].max(1);
+    }
+    if flags & PMAX_SIZE != 0 {
+        // Zero means "no limit" in ICCCM.
+        if values[7] > 0 {
+            hints.max_width = values[7];
+        }
+        if values[8] > 0 {
+            hints.max_height = values[8];
+        }
+    }
+    if flags & PRESIZE_INC != 0 {
+        hints.width_inc = values[9];
+        hints.height_inc = values[10];
+    }
+    if flags & PBASE_SIZE != 0 {
+        hints.base_width = values[15];
+        hints.base_height = values[16];
+    }
+
+    hints
+}
+
+/// `_MOTIF_WM_HINTS` decoration flag, which is how GTK and Qt ask for
+/// client-side decorations.
+fn read_motif_undecorated(x11: &X11, window: Window) -> bool {
+    let Some(values) = x11.get_cardinals(window, x11.atoms.motif_wm_hints) else {
+        return false;
+    };
+    if values.len() < 3 {
+        return false;
+    }
+
+    const MWM_HINTS_DECORATIONS: u32 = 1 << 1;
+    let flags = values[0];
+    let decorations = values[2];
+
+    flags & MWM_HINTS_DECORATIONS != 0 && decorations == 0
+}
+
+fn read_transient(x11: &X11, window: Window) -> Option<Window> {
+    let reply = x11
+        .conn
+        .get_property(false, window, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    reply.value32()?.next()
+}

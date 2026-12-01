@@ -1,0 +1,163 @@
+//! Text rasterised by the WM.
+//!
+//! The bar and the menus draw their own glyphs instead of asking the server for
+//! a core font, for the same reason the theme is SVG: a bar glyph has to be
+//! rendered at the output's scale factor. A core font would be one fixed pixel
+//! size for the whole display.
+//!
+//! Coverage is Latin-style left-to-right shaping. Ligatures, bidi and complex
+//! script shaping are not implemented; that is a known gap, recorded in
+//! `docs/GAPS.md`, and it is why the font size is a render-time argument rather
+//! than a cached bitmap.
+
+use anyhow::{Context, Result, anyhow};
+use fontdue::{Font, FontSettings};
+
+use crate::theme::{Raster, Rgba};
+
+pub struct TextEngine {
+    font: Font,
+    family: String,
+}
+
+impl TextEngine {
+    /// Load `family` by name, falling back to any sans-serif the system has.
+    pub fn new(family: &str) -> Result<Self> {
+        let mut database = fontdb::Database::new();
+        database.load_system_fonts();
+
+        let wanted = if family.is_empty() {
+            vec![
+                fontdb::Family::Name("Inter"),
+                fontdb::Family::Name("Cantarell"),
+                fontdb::Family::Name("DejaVu Sans"),
+                fontdb::Family::SansSerif,
+            ]
+        } else {
+            vec![
+                fontdb::Family::Name(family),
+                fontdb::Family::SansSerif,
+            ]
+        };
+
+        let query = fontdb::Query {
+            families: &wanted,
+            weight: fontdb::Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        };
+
+        let id = database
+            .query(&query)
+            .ok_or_else(|| anyhow!("no usable font found (tried {wanted:?})"))?;
+
+        let (bytes, index) = database
+            .with_face_data(id, |data, index| (data.to_vec(), index))
+            .context("cannot read font file")?;
+
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|err| anyhow!("cannot parse font: {err}"))?;
+
+        let family = database
+            .face(id)
+            .map(|face| face.families.first().map(|(name, _)| name.clone()))
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_string());
+
+        tracing::debug!(family, index, "text engine ready");
+
+        Ok(Self { font, family })
+    }
+
+    pub fn family(&self) -> &str {
+        &self.family
+    }
+
+    /// Width and height of `text` at `px`, in pixels.
+    pub fn measure(&self, text: &str, px: f32) -> (f32, f32) {
+        let mut width = 0.0f32;
+        let mut height = 0.0f32;
+
+        for ch in text.chars() {
+            let (metrics, _) = self.font.rasterize(ch, px);
+            width += metrics.advance_width;
+            height = height.max(metrics.height as f32);
+        }
+
+        let ascent = self
+            .font
+            .horizontal_line_metrics(px)
+            .map_or(px, |line| line.ascent);
+
+        (width, height.max(ascent))
+    }
+
+    /// Draw `text` with its baseline at `baseline_y`, starting at `x`.
+    ///
+    /// Blending is source-over onto a premultiplied RGBA buffer, which is the
+    /// format `put_rgba` hands to the server.
+    pub fn draw(
+        &self,
+        raster: &mut Raster,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        px: f32,
+        colour: Rgba,
+    ) {
+        let mut pen = x;
+        let width = i32::from(raster.width);
+        let height = i32::from(raster.height);
+
+        for ch in text.chars() {
+            let (metrics, coverage) = self.font.rasterize(ch, px);
+
+            let left = pen.round() as i32 + metrics.xmin;
+            let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+
+            for row in 0..metrics.height {
+                let y = top + row as i32;
+                if y < 0 || y >= height {
+                    continue;
+                }
+
+                for col in 0..metrics.width {
+                    let x = left + col as i32;
+                    if x < 0 || x >= width {
+                        continue;
+                    }
+
+                    let alpha = coverage[row * metrics.width + col];
+                    if alpha == 0 {
+                        continue;
+                    }
+
+                    let offset = ((y * width + x) * 4) as usize;
+                    blend(raster, offset, colour, alpha);
+                }
+            }
+
+            pen += metrics.advance_width;
+        }
+    }
+}
+
+/// Source-over composite of `colour` with extra `coverage`, onto premultiplied
+/// destination bytes.
+fn blend(raster: &mut Raster, offset: usize, colour: Rgba, coverage: u8) {
+    let src_a = (u32::from(colour.a) * u32::from(coverage)) / 255;
+    if src_a == 0 {
+        return;
+    }
+
+    let inv = 255 - src_a;
+    let sr = u32::from(colour.r) * src_a / 255;
+    let sg = u32::from(colour.g) * src_a / 255;
+    let sb = u32::from(colour.b) * src_a / 255;
+
+    let data = &mut raster.data;
+    data[offset] = ((sr + u32::from(data[offset]) * inv / 255).min(255)) as u8;
+    data[offset + 1] = ((sg + u32::from(data[offset + 1]) * inv / 255).min(255)) as u8;
+    data[offset + 2] = ((sb + u32::from(data[offset + 2]) * inv / 255).min(255)) as u8;
+    data[offset + 3] = ((src_a + u32::from(data[offset + 3]) * inv / 255).min(255)) as u8;
+}

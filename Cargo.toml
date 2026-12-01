@@ -1,0 +1,48 @@
+[package]
+name = "maverick"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "X11 stacking and tiling window manager, built directly on x11rb"
+license = "MIT"
+publish = false
+repository = "https://github.com/fiftydinar/maverick"
+
+[[bin]]
+name = "maverick"
+path = "src/main.rs"
+
+[dependencies]
+# The only X11 binding. No xcb, no xlib, no toolkit underneath.
+x11rb = { version = "0.14", features = [
+    "randr",
+    "shm",
+    "sync",
+    "xfixes",
+    "render",
+    "shape",
+    "composite",
+] }
+
+# Vector-only theming. Every image the WM paints is rasterised from SVG at the
+# target scale, so there is no bitmap asset to go blurry on a HiDPI output.
+resvg = "0.50"
+
+# Text is rasterised by the WM itself for the same reason: a bar or menu glyph
+# has to be rendered at the output's scale factor, not upscaled from 1x.
+fontdue = "0.9"
+# Locating the user's font file by family name.
+fontdb = "0.24"
+
+anyhow = "1"
+# localtime_r for the clock, and nothing else.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

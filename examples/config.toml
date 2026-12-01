@@ -1,0 +1,103 @@
+# Sample configuration. Every key is optional: an empty file is valid and
+# produces this same setup.
+#
+# Copy to $XDG_CONFIG_HOME/maverick/config.toml
+
+[general]
+workspaces = 4
+# "stacking" or "tiling"; each workspace remembers its own mode.
+default_layout = "stacking"
+focus_follows_mouse = true
+raise_on_focus = true
+inner_gap = 6
+outer_gap = 6
+# The modifier used by the default key bindings.
+mod_key = "super"
+
+[layouts.tiling]
+master_ratio = 0.6
+master_count = 1
+insert_at_master = false
+
+[layouts.stacking]
+cascade_step = 24
+clamp_to_work_area = true
+
+[bar]
+enabled = true
+# Logical pixels. Multiplied by the output's scale before drawing.
+height = 28
+margin = 0
+font = ""
+font_size = 10.0
+# Left to right. Remove a name to remove the module; order is the layout.
+modules = ["appmenu", "launcher", "workspaces", "spacer", "status", "tray", "clock"]
+
+[bar.module_options.clock]
+# Reserved; the current build renders %H:%M.
+format = "%H:%M"
+
+[decorations]
+enabled = true
+title_height = 30
+side = 1
+bottom = 1
+corner_radius = 8
+show_title = true
+buttons = ["minimize", "maximize", "close"]
+
+[theme]
+# A directory name under /usr/share/maverick/themes, or a path.
+name = "maverick"
+bar_background = "#101418e6"
+bar_foreground = "#d8dee9"
+menu_background = "#101418f2"
+menu_foreground = "#d8dee9"
+accent = "#4c9aff"
+# Below 1.0 needs a compositor; without one the WM flattens it to opaque.
+background_opacity = 0.9
+
+[plugins]
+# Empty `enabled` means "everything that exists". Listing names there narrows it.
+enabled = []
+disabled = []
+
+[[keys]]
+keys = "super+Return"
+action = "spawn:foot"
+
+[[keys]]
+keys = "super+d"
+action = "launcher"
+
+[[keys]]
+keys = "super+q"
+action = "close"
+
+[[keys]]
+keys = "super+space"
+action = "layout:toggle"
+
+[[keys]]
+keys = "super+1"
+action = "workspace:1"
+
+[[keys]]
+keys = "super+2"
+action = "workspace:2"
+
+[[keys]]
+keys = "super+3"
+action = "workspace:3"
+
+[[keys]]
+keys = "super+4"
+action = "workspace:4"
+
+[[keys]]
+keys = "super+f"
+action = "fullscreen:toggle"
+
+[[keys]]
+keys = "super+r"
+action = "reload"
