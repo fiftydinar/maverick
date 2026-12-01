@@ -38,8 +38,26 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      - name: Build without lockfile
-        run: cargo build --release
+      # The binary has to prove it runs. Both of these run without an X server,
+      # so they catch a panic at startup or a broken plugin catalogue without a
+      # display.
+      - name: Smoke test
+        run: |
+          ./target/release/maverick --version
+          ./target/release/maverick --help
+          ./target/release/maverick --list-plugins | tee /tmp/plugins.txt
+          grep -q appmenu /tmp/plugins.txt
+          grep -q launcher /tmp/plugins.txt
+
+      # Without DISPLAY the WM must fail with a readable message, not a panic.
+      - name: Refuses to start without a display
+        run: |
+          unset DISPLAY || true
+          if ./target/release/maverick 2>/tmp/err.txt; then
+            echo "ERROR: started without DISPLAY"; exit 1
+          fi
+          cat /tmp/err.txt
+          grep -q "DISPLAY" /tmp/err.txt
 
   lint:
     name: clippy
