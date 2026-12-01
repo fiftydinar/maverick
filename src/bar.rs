@@ -55,7 +55,6 @@ pub trait Module {
 pub enum ClickAction {
     ToggleLauncher,
     FocusWorkspace(usize),
-    Spawn(String),
 }
 
 pub struct ModuleCtx<'a> {
@@ -197,10 +196,6 @@ impl Bar {
         Ok(())
     }
 
-    pub fn window(&self) -> Window {
-        self.window
-    }
-
     pub fn contains(&self, window: Window) -> bool {
         window == self.window || self.menu.as_ref().is_some_and(|menu| menu.window == window)
     }
@@ -327,12 +322,6 @@ impl Bar {
             }
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
-            }
-            Some(ClickAction::Spawn(command)) => {
-                let _ = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(command)
-                    .spawn();
             }
             None => {}
         }
@@ -473,6 +462,7 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
         };
 
         if let Some(module) = module {
+            tracing::debug!(module = module.name(), "bar module loaded");
             modules.push(module);
         }
     }

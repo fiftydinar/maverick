@@ -17,7 +17,6 @@ use crate::theme::{Raster, Rgba};
 
 pub struct TextEngine {
     font: Font,
-    family: String,
 }
 
 impl TextEngine {
@@ -55,19 +54,9 @@ impl TextEngine {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|err| anyhow!("cannot parse font: {err}"))?;
 
-        let family = database
-            .face(id)
-            .map(|face| face.families.first().map(|(name, _)| name.clone()))
-            .flatten()
-            .unwrap_or_else(|| "unknown".to_string());
+        tracing::debug!(index, "text engine ready");
 
-        tracing::debug!(family, index, "text engine ready");
-
-        Ok(Self { font, family })
-    }
-
-    pub fn family(&self) -> &str {
-        &self.family
+        Ok(Self { font })
     }
 
     /// Width and height of `text` at `px`, in pixels.

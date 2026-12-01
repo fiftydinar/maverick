@@ -97,6 +97,8 @@ pub struct Client {
     pub kind: Kind,
     pub title: String,
     pub class: String,
+    /// Kept for window rules, which do not exist yet.
+    #[allow(dead_code)]
     pub instance: String,
 
     /// Client geometry, in root coordinates.
@@ -115,8 +117,13 @@ pub struct Client {
     pub maximized_vert: bool,
     pub maximized_horz: bool,
     pub hidden: bool,
+    /// Stacking hints a client can set through `_NET_WM_STATE`. Read by the
+    /// stacking pass once layer assignment lands.
+    #[allow(dead_code)]
     pub sticky: bool,
+    #[allow(dead_code)]
     pub above: bool,
+    #[allow(dead_code)]
     pub below: bool,
 
     pub transient_for: Option<Window>,

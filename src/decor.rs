@@ -26,13 +26,6 @@ pub struct DecorMetrics {
 }
 
 impl DecorMetrics {
-    pub const NONE: Self = Self {
-        title_height: 0,
-        side: 0,
-        bottom: 0,
-        radius: 0,
-    };
-
     pub fn from_config(config: &Decorations) -> Self {
         Self {
             title_height: config.title_height,
@@ -70,10 +63,6 @@ impl DecorMetrics {
     /// Where the client sits inside the frame.
     pub fn client_offset(&self) -> (i16, i16) {
         (self.side as i16, self.title_height as i16)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.title_height == 0 && self.side == 0 && self.bottom == 0
     }
 }
 
@@ -243,22 +232,4 @@ pub fn blit(target: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) 
                 (u32::from(sa) + u32::from(target.data[dst_at + 3]) * inv / 255) as u8;
         }
     }
-}
-
-/// Colour helper used by the bar and the decorations.
-pub fn blend_colour(a: Rgba, b: Rgba, factor: f32) -> Rgba {
-    let factor = factor.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * factor) as u8;
-    Rgba {
-        r: mix(a.r, b.r),
-        g: mix(a.g, b.g),
-        b: mix(a.b, b.b),
-        a: mix(a.a, b.a),
-    }
-}
-
-/// Placeholder for the client mask, kept here so callers do not need to know
-/// which X call implements it.
-pub fn client_area_offset(metrics: DecorMetrics) -> (i16, i16) {
-    metrics.client_offset()
 }
