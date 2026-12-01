@@ -671,6 +671,9 @@ impl Bar {
             }
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
+                // The bar was taken out of `wm.bars` for this click, so the
+                // redraw performed by `switch_workspace` cannot reach it.
+                self.paint(wm)?;
             }
             Some(ClickAction::Run(command)) => {
                 crate::spawn::command(&command);

@@ -5,6 +5,7 @@
 //! to the rules. Everything EWMH-visible on the root is maintained here.
 
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use x11rb::connection::Connection;
@@ -64,6 +65,9 @@ pub struct Wm {
     struts: Struts,
     /// Set while we are moving or resizing a window with the pointer.
     drag: Option<Drag>,
+    /// Last time a resize drag repainted its decoration, so the title bar
+    /// follows without a full upload on every motion event.
+    last_drag_redraw: Option<Instant>,
 }
 
 struct Drag {
@@ -250,6 +254,7 @@ impl Wm {
             stack_counter: 0,
             struts: Struts::default(),
             drag: None,
+            last_drag_redraw: None,
         };
 
         wm.announce();
@@ -1747,6 +1752,7 @@ impl Wm {
             Event::ButtonRelease(_event) => {
                 if let Some(drag) = self.drag.take() {
                     tracing::debug!(window = drag.window, "drag end");
+                    self.last_drag_redraw = None;
                     let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
                     // The press raised it, but focus-follows-mouse may have
                     // raised another window while the pointer was outside the
@@ -2340,6 +2346,7 @@ impl Wm {
                             mode: DragMode::Resize(edges),
                             button: 3,
                         });
+                        self.last_drag_redraw = None;
                         tracing::debug!(window, "modifier+right resize start");
                         self.x11.flush();
                     }
@@ -2585,6 +2592,7 @@ impl Wm {
             mode,
             button,
         });
+        self.last_drag_redraw = None;
         tracing::debug!(window, ?mode, "drag start");
         self.x11.flush();
         true
@@ -2755,6 +2763,18 @@ impl Wm {
         self.clients[index].width = client_width;
         self.clients[index].height = client_height;
 
+        // Redraw the title bar often enough to follow, but not on every motion
+        // event: a full vector render and upload per pixel is what made the
+        // old drag lag behind the pointer.
+        let now = Instant::now();
+        if self
+            .last_drag_redraw
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(50))
+        {
+            self.redraw_decoration(window);
+            self.last_drag_redraw = Some(now);
+        }
+
         self.x11.flush();
     }
 
@@ -2768,6 +2788,7 @@ impl Wm {
         let button_mask = 1u16 << (7 + u16::from(drag.button));
         if u16::from(event.state) & button_mask == 0 {
             let drag = self.drag.take().expect("drag exists");
+            self.last_drag_redraw = None;
             let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
             self.focus_window(drag.window);
             self.x11.flush();
