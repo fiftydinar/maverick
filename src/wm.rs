@@ -406,16 +406,21 @@ impl Wm {
     /// Reparent a client into a frame and start managing it.
     fn manage(&mut self, window: Window, existing: bool) -> Result<()> {
         if self.clients.iter().any(|client| client.window == window) {
+            tracing::debug!(window, "already managed");
             return Ok(());
         }
 
         let attributes = self.x11.conn.get_window_attributes(window)?.reply()?;
         if attributes.override_redirect {
+            tracing::debug!(window, "override redirect, not managed");
             return Ok(());
         }
         if attributes.class == WindowClass::INPUT_ONLY {
+            tracing::debug!(window, "input only, not managed");
             return Ok(());
         }
+
+        tracing::debug!(window, "managing");
 
         let geometry = self.x11.conn.get_geometry(window)?.reply()?;
 
@@ -1137,6 +1142,7 @@ impl Wm {
 
         match event {
             Event::MapRequest(event) => {
+                tracing::debug!(window = event.window, "map request");
                 self.manage(event.window, false)?;
             }
             Event::ConfigureRequest(event) => {
