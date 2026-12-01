@@ -68,6 +68,8 @@ pub struct X11 {
     /// parent's, and the ARGB visual always differs from the root's. Without
     /// it the server answers `BadMatch` and the window is never created.
     pub argb_colormap: Option<u32>,
+    /// Per-monitor scale, read once and re-read on every RandR event.
+    pub monitor_dpi: crate::scale::MonitorDpi,
     pub width: u16,
     pub height: u16,
 }
@@ -107,6 +109,8 @@ impl X11 {
             }
         };
 
+        let monitor_dpi = crate::scale::MonitorDpi::read(&conn, root);
+
         Ok(Self {
             conn,
             screen_num,
@@ -114,6 +118,7 @@ impl X11 {
             atoms,
             argb,
             argb_colormap,
+            monitor_dpi,
             width,
             height,
         })
@@ -165,26 +170,42 @@ impl X11 {
             })
     }
 
-    /// Read every output and the scale it asks for.
+    /// Re-read the monitor table and the scale each monitor asks for.
     ///
-    /// The scale comes from the RandR output property `DPI`, the same property
-    /// the patched GTK and Qt builds read, so the bar, the decorations and the
-    /// clients agree on what 1x means. Servers that do not publish it (stock
-    /// Xorg) yield 1.0 per output and the WM behaves as on a single-scale
-    /// display.
+    /// Called at startup and on every RandR event that
+    /// [`crate::scale::MonitorDpi::affects_layout`] accepts.
+    pub fn reread_scale(&mut self) {
+        self.monitor_dpi = crate::scale::MonitorDpi::read(&self.conn, self.root);
+    }
+
+    /// Every monitor, with the scale it asks for.
+    ///
+    /// The scale comes from the RandR output property `DPI` when the server
+    /// publishes it, and from XSettings, X resources or the environment when it
+    /// does not; see [`crate::scale`] for the whole chain.
     pub fn outputs(&self) -> Vec<Output> {
-        let mut outputs = self.outputs_from_monitors().unwrap_or_default();
+        let mut outputs: Vec<Output> = self
+            .monitor_dpi
+            .monitors()
+            .map(|(bounds, dpi)| Output {
+                x: bounds.x as i16,
+                y: bounds.y as i16,
+                width: bounds.width as u16,
+                height: bounds.height as u16,
+                scale: crate::scale::MonitorDpi::dpi_to_scale(dpi),
+                primary: false,
+            })
+            .collect();
 
         if outputs.is_empty() {
-            // No RandR 1.5 monitors: one output over the whole root, scaled by
-            // whatever the display-wide hint says.
-            let scale = self.display_scale().unwrap_or(1.0);
+            // No RandR monitors at all: one output over the whole root at the
+            // desktop-wide scale, which is still better than assuming 1x.
             outputs.push(Output {
                 x: 0,
                 y: 0,
                 width: self.width,
                 height: self.height,
-                scale,
+                scale: crate::scale::MonitorDpi::dpi_to_scale(self.monitor_dpi.startup_dpi()),
                 primary: true,
             });
         }
@@ -198,116 +219,23 @@ impl X11 {
         outputs
     }
 
-    fn outputs_from_monitors(&self) -> Option<Vec<Output>> {
-        let reply = self
-            .conn
-            .randr_get_monitors(self.root, true)
-            .ok()?
-            .reply()
-            .ok()?;
-
-        let mut outputs = Vec::with_capacity(reply.monitors.len());
-        for monitor in &reply.monitors {
-            let scale = monitor
-                .outputs
-                .iter()
-                .find_map(|&output| self.output_scale(output))
-                .unwrap_or(1.0);
-
-            outputs.push(Output {
-                x: monitor.x,
-                y: monitor.y,
-                width: monitor.width,
-                height: monitor.height,
-                scale,
-                primary: monitor.primary,
-            });
-        }
-
-        Some(outputs)
-    }
-
-    /// The `DPI` property of one output, as a scale factor.
-    fn output_scale(&self, output: randr::Output) -> Option<f64> {
-        let reply = self
-            .conn
-            .randr_get_output_property(
-                output,
-                self.atoms.dpi,
-                AtomEnum::INTEGER,
-                0,
-                1,
-                false,
-                false,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-
-        // A property of the wrong type is not a scale, and guessing would be
-        // worse than falling back to 1.0.
-        if reply.format != 32 || reply.num_items != 1 || reply.type_ != u32::from(AtomEnum::INTEGER)
-        {
-            return None;
-        }
-
-        let dpi = i32::from_le_bytes([reply.data[0], reply.data[1], reply.data[2], reply.data[3]]);
-        if dpi <= 0 {
-            return None;
-        }
-
-        Some(f64::from(dpi) / BASE_DPI)
-    }
-
-    /// Display-wide fallback: `Xft.dpi` from the resource database. Only used
-    /// when no output publishes `DPI`.
-    fn display_scale(&self) -> Option<f64> {
-        let res = self
-            .conn
-            .get_property(
-                false,
-                self.root,
-                AtomEnum::RESOURCE_MANAGER,
-                AtomEnum::STRING,
-                0,
-                8192,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-
-        let text = String::from_utf8_lossy(&res.value);
-        for line in text.lines() {
-            let Some(rest) = line.trim().strip_prefix("Xft.dpi:") else {
-                continue;
-            };
-            let dpi: f64 = rest.trim().parse().ok()?;
-            if dpi > 0.0 {
-                return Some(dpi / BASE_DPI);
-            }
-        }
-
-        None
-    }
-
-    /// The scale of the output the point falls on, else of the primary output.
-    pub fn scale_at(&self, outputs: &[Output], px: i32, py: i32) -> f64 {
-        outputs
-            .iter()
-            .find(|o| o.contains(px, py))
-            .or_else(|| outputs.iter().find(|o| o.primary))
-            .or_else(|| outputs.first())
-            .map_or(1.0, |o| o.scale)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// Create a window and **wait for the server to accept it**.
+    /// Scale for a window rectangle, keeping `current` when the monitors it
+    /// touches disagree.
     ///
-    /// The `.check()` is not optional: a window that failed to be created is
-    /// otherwise invisible to us, and every later request against its id fails
-    /// with `BadWindow` far away from the cause. That is exactly what happened
-    /// the first time this WM was run against a server, and the Xvfb session
-    /// test caught it.
+    /// A window straddling a 1x and a 1.5x monitor has no correct single scale,
+    /// so the caller's value survives instead of the window resizing twice as
+    /// the pointer crosses the boundary.
+    pub fn scale_for_window(&self, rect: crate::scale::Rect, current: f64) -> f64 {
+        self.monitor_dpi.scale_for_window(rect, current)
+    }
+
+    /// The one scale every monitor agrees on, when they all do.
+    pub fn uniform_scale(&self) -> Option<f64> {
+        self.monitor_dpi
+            .uniform_dpi()
+            .map(crate::scale::MonitorDpi::dpi_to_scale)
+    }
+
     pub fn create_window(
         &self,
         parent: Window,

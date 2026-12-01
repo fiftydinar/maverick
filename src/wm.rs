@@ -433,10 +433,18 @@ impl Wm {
         let stack = self.next_stack();
         client.stack = stack;
 
-        let scale = self
-            .x11
-            .scale_at(&self.outputs, i32::from(client.x), i32::from(client.y));
-        client.scale = scale;
+        // The window's whole rectangle, not just its origin: a window that
+        // straddles two densities is ambiguous and keeps 1x rather than
+        // flickering between the two.
+        client.scale = self.x11.scale_for_window(
+            crate::scale::Rect {
+                x: i32::from(client.x),
+                y: i32::from(client.y),
+                width: i32::from(client.width),
+                height: i32::from(client.height),
+            },
+            1.0,
+        );
 
         self.x11
             .conn
@@ -1255,8 +1263,15 @@ impl Wm {
                 // longer what the bindings were grabbed with.
                 self.grab_keys()?;
             }
-            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+            Event::RandrScreenChangeNotify(_) => {
                 self.handle_randr();
+            }
+            Event::RandrNotify(event) => {
+                // A brightness or colour property change is not a layout
+                // change; only geometry, topology and the DPI property are.
+                if self.x11.monitor_dpi.affects_layout(event) {
+                    self.handle_randr();
+                }
             }
             Event::ConfigureNotify(event) => {
                 // Keep the frame the size the client says it is, for clients
@@ -1746,20 +1761,42 @@ impl Wm {
     }
 
     fn handle_randr(&mut self) {
+        // Re-read before comparing: a `DPI` change moves no monitor, so the
+        // geometry can be identical while the scale is not.
+        self.x11.reread_scale();
+
         let outputs = self.x11.outputs();
         if outputs == self.outputs {
             return;
         }
 
         tracing::info!("output configuration changed");
+        for output in &outputs {
+            tracing::info!(
+                output = format!(
+                    "{}x{}+{}+{}",
+                    output.width, output.height, output.x, output.y
+                ),
+                scale = output.scale,
+                "output"
+            );
+        }
         self.outputs = outputs;
 
-        // Scale may have changed for a window: recompute, and re-rasterise its
-        // decoration at the new scale rather than scaling the old pixels.
+        // Scale may have changed for a window: recompute over its whole
+        // rectangle, and re-rasterise the decoration at the new scale rather
+        // than stretching the old pixels.
         for index in 0..self.clients.len() {
-            let (x, y) = (self.clients[index].x, self.clients[index].y);
-            let scale = self.x11.scale_at(&self.outputs, i32::from(x), i32::from(y));
-            if (scale - self.clients[index].scale).abs() > 0.001 {
+            let current = self.clients[index].scale;
+            let rect = crate::scale::Rect {
+                x: i32::from(self.clients[index].x),
+                y: i32::from(self.clients[index].y),
+                width: i32::from(self.clients[index].width),
+                height: i32::from(self.clients[index].height),
+            };
+            let scale = self.x11.scale_for_window(rect, current);
+
+            if (scale - current).abs() > 0.001 {
                 self.clients[index].scale = scale;
                 let window = self.clients[index].window;
                 self.redraw_decoration(window);
