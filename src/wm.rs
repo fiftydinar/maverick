@@ -584,7 +584,13 @@ impl Wm {
             client.y,
             width,
             height,
-            &CreateWindowAux::new().background_pixel(0),
+            &CreateWindowAux::new()
+                .background_pixel(0)
+                // Let the server keep the decoration contents when another
+                // window covers them. Without this, dragging a window across a
+                // second one produces an Expose storm that costs the WM a
+                // full vector render and upload for every motion event.
+                .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS),
         )?;
 
         client.frame = Some(frame);
@@ -1669,6 +1675,16 @@ impl Wm {
                     .position(|client| client.window == event.window)
                 {
                     if self.clients[index].frame.is_some() {
+                        // Moving a frame also gives its child a ConfigureNotify
+                        // with unchanged size. Redrawing the decoration for
+                        // those would turn a drag into one rasterisation and
+                        // full-frame upload per motion event.
+                        if event.width == self.clients[index].width
+                            && event.height == self.clients[index].height
+                        {
+                            return Ok(());
+                        }
+
                         let scale = self.clients[index].decoration_scale;
                         let metrics = self.metrics().scaled(scale);
                         let (width, height) = metrics.frame_size(event.width, event.height);

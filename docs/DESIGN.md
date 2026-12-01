@@ -104,6 +104,13 @@ The WM owns only its own windows and does not track client damage. It repaints a
 decoration when the focus changes, when the client resizes, when the title
 changes, and on `Expose`. Client content is never copied or recomposited.
 
+Two things keep a drag across another window from turning into a repaint storm.
+A `ConfigureNotify` that only moves a framed client is ignored: its size did not
+change, so the decoration is not redrawn. Frames also ask the server for
+backing store, so a decoration covered by another window is restored by the
+server instead of coming back as an `Expose` that costs a vector render and a
+full-frame upload per motion event.
+
 ### Failure behaviour
 
 * A second WM cannot start: `SUBSTRUCTURE_REDIRECT` fails with `BadAccess` and
