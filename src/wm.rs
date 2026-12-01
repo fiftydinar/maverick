@@ -1742,11 +1742,8 @@ impl Wm {
     }
 
     fn handle_button_press(&mut self, event: x11rb::protocol::xproto::ButtonPressEvent) {
-        // A click on the bar or its launcher belongs to them, not to a client.
-        let on_bar = self
-            .bar
-            .as_ref()
-            .is_some_and(|bar| bar.contains(event.event));
+        // A click on a bar or its launcher belongs to it, not to a client.
+        let bar_index = self.bars.iter().position(|bar| bar.contains(event.event));
 
         let dock_index = self
             .docks
@@ -1771,7 +1768,7 @@ impl Wm {
             return;
         }
 
-        if on_bar {
+        if let Some(bar_index) = bar_index {
             // Buttons 1, 2 and 3 map onto the three SNI actions: activate,
             // secondary activate, and the item's own context menu.
             let button = match event.detail {

@@ -154,16 +154,20 @@ impl Bar {
         Ok(bar)
     }
 
-    fn place(&mut self, x11: &X11, margin_logical: u16) -> Result<()> {
+    fn place(&mut self, wm: &Wm, margin_logical: u16) -> Result<()> {
         let margin = ((f64::from(margin_logical) * self.scale).round() as i16).max(0);
 
-        // The bar spans the screen rather than the whole root, so on a
-        // multi-monitor desktop it does not stretch across every output.
-        let (x, y, width) = (
-            margin,
-            margin,
-            x11.width.saturating_sub((margin * 2) as u16),
-        );
+        // Along its own output's top edge, no wider than that output. A bar that
+        // spans the root would be drawn at one density across two monitors.
+        let (ox, oy, ow) = wm
+            .outputs
+            .get(self.output_index)
+            .map(|output| (output.x, output.y, output.width))
+            .unwrap_or((0, 0, wm.x11.width));
+
+        let x = ox + margin;
+        let y = oy + margin;
+        let width = ow.saturating_sub((margin * 2) as u16);
 
         self.geometry = (x, y, width, self.height_px);
 
