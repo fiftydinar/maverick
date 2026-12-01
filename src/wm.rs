@@ -436,7 +436,7 @@ impl Wm {
         // The window's whole rectangle, not just its origin: a window that
         // straddles two densities is ambiguous and keeps 1x rather than
         // flickering between the two.
-        client.scale = self.x11.scale_for_window(
+        let scale = self.x11.scale_for_window(
             crate::scale::Rect {
                 x: i32::from(client.x),
                 y: i32::from(client.y),
@@ -445,6 +445,7 @@ impl Wm {
             },
             1.0,
         );
+        client.scale = scale;
 
         self.x11
             .conn

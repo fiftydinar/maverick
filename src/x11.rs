@@ -9,7 +9,6 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
 use x11rb::connection::Connection;
-use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, VisualClass, Window, WindowClass,
 };
