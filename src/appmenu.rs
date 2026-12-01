@@ -104,6 +104,7 @@ fn application_path(menubar_path: &str) -> &str {
 }
 
 /// One entry of a `GMenuModel`, in the shape a menu draws from.
+#[cfg_attr(not(feature = "appmenu"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuEntry {
     /// A break between groups.
@@ -166,7 +167,7 @@ impl MenuEntry {
 /// unit type so that `MenuEntry` compiles with and without D-Bus; no entry ever
 /// exists there, so the difference cannot be observed.
 #[cfg(feature = "appmenu")]
-pub type MenuTarget = zbus::zvariant::OwnedValue;
+pub type MenuTarget = zbus::OwnedVariant;
 #[cfg(not(feature = "appmenu"))]
 pub type MenuTarget = ();
 

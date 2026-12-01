@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use super::{MenuEntry, MenuTarget, Target, label_and_mnemonic};
 
@@ -48,7 +48,7 @@ const MAX_GROUPS: usize = 32;
 const MAX_DEPTH: usize = 4;
 
 /// One entry dictionary exactly as it arrives off the bus.
-type Dict = HashMap<String, OwnedValue>;
+type Dict = HashMap<String, OwnedVariant>;
 
 /// What `org.gtk.Menus.Start` returns: `(group, menu, entries)` per menu.
 type StartReply = Vec<(u32, u32, Vec<Dict>)>;
@@ -308,12 +308,12 @@ impl RawEntry {
 }
 
 /// A string attribute.
-fn text(value: &OwnedValue) -> Option<String> {
+fn text(value: &OwnedVariant) -> Option<String> {
     String::try_from(value.try_clone().ok()?).ok()
 }
 
 /// A link, which is always a `(group, menu)` pair.
-fn link(value: &OwnedValue) -> Option<(u32, u32)> {
+fn link(value: &OwnedVariant) -> Option<(u32, u32)> {
     let owned = value.try_clone().ok()?;
     let pair: (u32, u32) = owned.try_into().ok()?;
     Some(pair)
@@ -406,8 +406,8 @@ async fn activate(
     .await?;
 
     // `av`: nothing, or the one parameter the action was declared with.
-    let parameters: Vec<OwnedValue> = value.into_iter().collect();
-    let platform: HashMap<String, OwnedValue> = HashMap::new();
+    let parameters: Vec<OwnedVariant> = value.into_iter().collect();
+    let platform: HashMap<String, OwnedVariant> = HashMap::new();
 
     proxy
         .call_method("Activate", &(action, parameters, platform))
