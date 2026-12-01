@@ -1159,12 +1159,19 @@ impl Wm {
                 let _ = self.x11.conn.configure_window(event.window, &aux);
             }
             Event::UnmapNotify(event) => {
-                // A send_event bit means a WM-protocol unmap rather than the
-                // client withdrawing itself; both end management, but the bit
-                // is how the protocol distinguishes the two.
+                // Reparenting a mapped window emits UnmapNotify to the old
+                // parent, so an event whose `event` field is not the window
+                // itself is our own bookkeeping, not the client leaving. And a
+                // synthetic event is the WM protocol, also not a withdrawal.
+                //
+                // Without both checks the WM unmanages every window it has just
+                // adopted, which is exactly what the Xvfb session test caught.
                 let synthetic = event.response_type & 0x80 != 0;
-                let _ = synthetic;
-                self.unmanage(event.window);
+                let from_client = event.event == event.window;
+
+                if from_client && !synthetic {
+                    self.unmanage(event.window);
+                }
             }
             Event::DestroyNotify(event) => {
                 self.unmanage(event.window);
