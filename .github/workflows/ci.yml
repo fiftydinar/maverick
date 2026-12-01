@@ -59,6 +59,39 @@ jobs:
           cat /tmp/err.txt
           grep -q "DISPLAY" /tmp/err.txt
 
+  # The tray is optional, so both builds have to work: with it (default) and
+  # without it. Without it there must be no D-Bus dependency in the graph at all.
+  build-no-tray:
+    name: build (no tray)
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/rust:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config libxcb1-dev libx11-dev libxkbcommon-dev fonts-dejavu-core
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@v4
+
+      - name: Build without the tray feature
+        run: cargo build --release --locked --no-default-features
+
+      - name: Assert zbus is not in the graph
+        run: |
+          cargo tree --no-default-features --prefix none | grep -c zbus > /tmp/zbus.txt || true
+          if [ "$(cat /tmp/zbus.txt)" != "0" ]; then
+            echo "ERROR: zbus is still a dependency without the tray feature"
+            cargo tree --no-default-features --prefix none | grep zbus
+            exit 1
+          fi
+          echo "no D-Bus dependency without the tray feature"
+
+      - name: Smoke test
+        run: ./target/release/maverick --list-plugins
+
   lint:
     name: clippy
     runs-on: ubuntu-latest
