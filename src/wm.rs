@@ -67,7 +67,6 @@ struct Drag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragMode {
     Move,
-    ResizeBottomRight,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1437,25 +1436,6 @@ impl Wm {
                         .y(i32::from(start_y + dy)),
                 );
             }
-            DragMode::ResizeBottomRight => {
-                let width = (i32::from(start_w) + i32::from(dx)).max(1) as u16;
-                let height = (i32::from(start_h) + i32::from(dy)).max(1) as u16;
-
-                self.clients[index].width = width;
-                self.clients[index].height = height;
-
-                let scale = self.clients[index].scale;
-                let metrics = self.metrics().scaled(scale);
-                let (frame_w, frame_h) = metrics.frame_size(width, height);
-
-                let outer = self.clients[index].outer();
-                let _ = self.x11.conn.configure_window(
-                    outer,
-                    &ConfigureWindowAux::new()
-                        .width(u32::from(frame_w))
-                        .height(u32::from(frame_h)),
-                );
-            }
         }
 
         self.x11.flush();
@@ -1591,10 +1571,6 @@ impl Wm {
             layout: self.workspaces[self.current_workspace].mode,
         }
     }
-
-    pub fn config_atoms(&self) -> &crate::x11::Atoms {
-        &self.x11.atoms
-    }
 }
 
 /// What the bar renders from, without giving it the whole WM.
@@ -1602,11 +1578,15 @@ impl Wm {
 pub struct BarContext {
     pub workspaces: usize,
     pub current_workspace: usize,
+    #[allow(dead_code)]
     pub focused: Option<FocusInfo>,
     pub layout: LayoutMode,
 }
 
+/// The focused client, for the app menu module. Nothing reads it yet because
+/// there is no menu provider; see `docs/GAPS.md`.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct FocusInfo {
     pub title: String,
     pub class: String,
@@ -1729,12 +1709,4 @@ fn keysym_from_name(name: &str) -> Option<u32> {
     };
 
     Some(keysym)
-}
-
-/// The `ModKey` in the config maps onto an X modifier mask.
-pub fn mod_mask(key: ModKey) -> u16 {
-    match key {
-        ModKey::Super => u16::from(ModMask::M4),
-        ModKey::Alt => u16::from(ModMask::M1),
-    }
 }

@@ -22,7 +22,11 @@ fn intern(conn: &RustConnection, name: &str) -> Result<u32> {
 
 macro_rules! atoms {
     ($($field:ident => $name:literal),* $(,)?) => {
+        /// Every atom the WM may touch. Not all are read yet, and which ones
+        /// are is a property of the current feature set rather than of this
+        /// table, so the table is kept whole.
         #[derive(Debug, Clone, Copy)]
+        #[allow(dead_code)]
         pub struct Atoms {
             $(pub $field: u32,)*
         }

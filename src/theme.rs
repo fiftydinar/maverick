@@ -53,13 +53,6 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    pub const TRANSPARENT: Self = Self {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 0,
-    };
-
     /// Parse `#rrggbb` or `#rrggbbaa`. Anything else is a startup error naming
     /// the colour, because a silently black bar is hard to diagnose.
     pub fn parse(text: &str) -> Result<Self> {
@@ -106,10 +99,6 @@ pub struct Theme {
     pub menu_foreground: Rgba,
     pub accent: Rgba,
     pub corner_radius: u16,
-    /// False when no `_NET_WM_CM_S0` owner exists. Translucent colours are then
-    /// flattened: without a compositor an alpha channel has nothing to blend
-    /// against and would show whatever was in the framebuffer.
-    pub composited: bool,
 }
 
 impl Theme {
@@ -131,7 +120,6 @@ impl Theme {
             menu_foreground: Rgba::parse(&config.menu_foreground)?,
             accent: Rgba::parse(&config.accent)?,
             corner_radius,
-            composited,
         };
 
         if !composited {
