@@ -152,9 +152,12 @@ echo "$extents" | grep -q "=" || fail "_NET_FRAME_EXTENTS is not set on the mana
 echo "   _NET_FRAME_EXTENTS: ${extents#*= }"
 
 # --- it is in the client list ----------------------------------------------
+# xprop prints CARDINALs in decimal while xwininfo prints ids in hex.
 client_list=$(xprop -root _NET_CLIENT_LIST 2>/dev/null)
-echo "$client_list" | grep -q "$client" \
-    || fail "_NET_CLIENT_LIST does not contain $client: $client_list"
+client_dec=$(printf '%d' "$client" 2>/dev/null || echo "")
+[ -n "$client_dec" ] || fail "cannot convert client id $client to decimal"
+echo "$client_list" | grep -q "$client_dec" \
+    || fail "_NET_CLIENT_LIST does not contain $client ($client_dec): $client_list"
 echo "   _NET_CLIENT_LIST: ${client_list#*= }"
 
 # --- it survives -----------------------------------------------------------
