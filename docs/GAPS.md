@@ -124,14 +124,6 @@ scale the window per monitor, which needs a compositor.
 this WM is not a compositor and cannot know when a client's frame reached the
 screen. The server underneath is the one that knows.
 
-### Resize synchronisation
-
-Implemented in `src/sync.rs`: the first counter of
-`_NET_WM_SYNC_REQUEST_COUNTER` drives an alarm, and the resize is applied when
-the client answers. What is missing is the timeout: if a client never answers,
-the window stays at its old size forever. A timer that falls back to resizing
-directly after a second is the fix, and it is not there yet.
-
 ## Implementation notes worth knowing
 
 * The launcher keycodes are numeric (`9` Escape, `36` Return, `22` Backspace,

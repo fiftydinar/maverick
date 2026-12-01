@@ -72,6 +72,12 @@ coordinates verbatim put clients that reposition themselves — Adobe Flash
 Player is one — at `0,0` inside their frame, hiding the title bar under the
 client.
 
+The reparent itself happens at the decoration offset for the same reason, and
+`_NET_WM_SYNC_REQUEST` has a one-second fallback: a client that never answers
+the handshake is resized anyway rather than keeping a stale geometry. That is
+what keeps dialogs whose client is slow to acknowledge from covering their own
+title bar.
+
 ### Layout
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through

@@ -23,6 +23,8 @@
 //! value. The trigger is set from a random starting value so two runs on the
 //! same counter cannot share an alarm.
 
+use std::time::{Duration, Instant};
+
 use x11rb::connection::Connection;
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
@@ -38,6 +40,8 @@ pub struct SyncState {
     pub expected: i64,
     /// Set while a handshake is outstanding.
     pub waiting: bool,
+    /// When the outstanding request was sent, for the timeout fallback.
+    pub requested: Option<Instant>,
     /// Geometry to apply once the client answers.
     pub pending: Option<Geometry>,
 }
@@ -130,6 +134,7 @@ impl SyncState {
         self.expected += 1;
         self.pending = Some(geometry);
         self.waiting = true;
+        self.requested = Some(Instant::now());
 
         let event = x11rb::protocol::xproto::ClientMessageEvent::new(
             32,
@@ -161,6 +166,21 @@ impl SyncState {
     /// The client answered: take the geometry it was waiting for.
     pub fn take_pending(&mut self) -> Option<Geometry> {
         self.waiting = false;
+        self.requested = None;
+        self.pending.take()
+    }
+
+    /// A client that never answers must not freeze its window at the old size.
+    /// After `timeout` the pending geometry is returned and the caller applies
+    /// it anyway, accepting the tear the handshake was meant to avoid.
+    pub fn take_expired(&mut self, timeout: Duration) -> Option<Geometry> {
+        let requested = self.requested?;
+        if requested.elapsed() < timeout {
+            return None;
+        }
+
+        self.waiting = false;
+        self.requested = None;
         self.pending.take()
     }
 

@@ -217,6 +217,8 @@ impl Wm {
             }
             self.bars = bars;
 
+            self.expire_sync();
+
             // Requests made by the handlers above have to reach the server
             // before the loop blocks, or the reply we are waiting for is still
             // sitting in our buffer.
@@ -524,8 +526,17 @@ impl Wm {
         // Reparent first, while the client is still unmapped: reparenting a
         // mapped window emits an UnmapNotify for it, which reads exactly like
         // the client withdrawing and would make the WM undo its own work.
+        //
+        // Reparent at the decoration offset, not at 0,0. The offset is applied
+        // again later, but a client that never answers `_NET_WM_SYNC_REQUEST`
+        // would otherwise sit at 0,0 and cover its own title bar; the Flash
+        // Player About dialog is one.
         if let Some(frame) = client.frame {
-            self.x11.conn.reparent_window(window, frame, 0, 0)?;
+            let metrics = self.metrics().scaled(scale);
+            let (offset_x, offset_y) = metrics.client_offset();
+            self.x11
+                .conn
+                .reparent_window(window, frame, offset_x, offset_y)?;
         }
 
         self.x11.conn.map_window(frame)?;
@@ -1702,6 +1713,12 @@ impl Wm {
             return;
         };
 
+        self.apply_sync_geometry(window, geometry);
+    }
+
+    /// Apply a resize that was waiting on `_NET_WM_SYNC_REQUEST`, either
+    /// because the client answered or because it timed out.
+    fn apply_sync_geometry(&mut self, window: Window, geometry: crate::sync::Geometry) {
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
@@ -1722,6 +1739,27 @@ impl Wm {
 
         self.redraw_decoration(window);
         self.x11.flush();
+    }
+
+    /// A client that never answers a sync request must not keep its old size
+    /// forever. The pending geometry is applied after a second, which is the
+    /// trade the protocol leaves us: a possible tear instead of a stuck window.
+    fn expire_sync(&mut self) {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let expired: Vec<(Window, crate::sync::Geometry)> = self
+            .sync
+            .iter_mut()
+            .filter_map(|(window, state)| {
+                state
+                    .take_expired(TIMEOUT)
+                    .map(|geometry| (*window, geometry))
+            })
+            .collect();
+
+        for (window, geometry) in expired {
+            self.apply_sync_geometry(window, geometry);
+        }
     }
 
     fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
