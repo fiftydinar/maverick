@@ -85,15 +85,26 @@ impl X11 {
         let atoms = Atoms::intern_all(&conn)?;
         let argb = find_argb_visual(&conn, screen_num);
 
-        let argb_colormap = match argb {
-            Some((_, visual)) => {
-                let colormap = conn.generate_id()?;
-                conn.create_colormap(xproto::ColormapAlloc::NONE, colormap, root, visual)?
-                    .check()
-                    .ok()
-                    .map(|()| colormap)
+        // A depth the screen lists is not proof that windows can be created
+        // with it. Probe once, and fall back to the root depth with a message
+        // rather than failing to start on a server that does not allow it.
+        let (argb, argb_colormap) = match argb {
+            Some((depth, visual)) => match probe_argb(&conn, root, depth, visual) {
+                Ok(colormap) => (Some((depth, visual)), Some(colormap)),
+                Err(err) => {
+                    tracing::warn!(
+                        depth,
+                        visual,
+                        %err,
+                        "no usable 32-bit visual; frames and the bar will be opaque"
+                    );
+                    (None, None)
+                }
+            },
+            None => {
+                tracing::warn!("no 32-bit visual; frames and the bar will be opaque");
+                (None, None)
             }
-            None => None,
         };
 
         Ok(Self {
