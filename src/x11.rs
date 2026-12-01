@@ -552,6 +552,65 @@ impl X11 {
     }
 }
 
+/// Create and destroy a 1x1 ARGB window, returning its colormap on success.
+///
+/// X11 requires `CWColormap` when a window's visual differs from its parent's,
+/// and it also refuses depths the screen root does not offer for windows. Both
+/// failures are `BadMatch` and both are silent unless checked, so this asks the
+/// server directly instead of assuming.
+fn probe_argb(
+    conn: &RustConnection,
+    root: Window,
+    depth: u8,
+    visual: u32,
+) -> std::result::Result<u32, String> {
+    let colormap = conn
+        .generate_id()
+        .map_err(|err| format!("cannot allocate a colormap id: {err}"))?;
+
+    conn.create_colormap(xproto::ColormapAlloc::NONE, colormap, root, visual)
+        .map_err(|err| format!("cannot request a colormap: {err}"))?
+        .check()
+        .map_err(|err| format!("the server refused a colormap for visual {visual}: {err}"))?;
+
+    let probe = conn
+        .generate_id()
+        .map_err(|err| format!("cannot allocate a window id: {err}"))?;
+
+    let aux = xproto::CreateWindowAux::new()
+        .override_redirect(1)
+        .colormap(Some(colormap));
+
+    let created = conn
+        .create_window(
+            depth,
+            probe,
+            root,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &aux,
+        )
+        .map_err(|err| format!("cannot request a window: {err}"))?
+        .check();
+
+    if let Err(err) = created {
+        let _ = conn.free_colormap(colormap);
+        return Err(format!(
+            "the server refused a window at depth {depth} with visual {visual}: {err}"
+        ));
+    }
+
+    let _ = conn.destroy_window(probe);
+    let _ = conn.flush();
+
+    Ok(colormap)
+}
+
 /// Find a 32-bit TrueColor visual, which is what a window with an alpha channel
 /// needs.
 fn find_argb_visual(conn: &RustConnection, screen_num: usize) -> Option<(u8, u32)> {
