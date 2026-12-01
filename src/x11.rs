@@ -272,6 +272,13 @@ impl X11 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Create a window and **wait for the server to accept it**.
+    ///
+    /// The `.check()` is not optional: a window that failed to be created is
+    /// otherwise invisible to us, and every later request against its id fails
+    /// with `BadWindow` far away from the cause. That is exactly what happened
+    /// the first time this WM was run against a server, and the Xvfb session
+    /// test caught it.
     pub fn create_window(
         &self,
         parent: Window,
@@ -284,19 +291,29 @@ impl X11 {
         aux: &xproto::CreateWindowAux,
     ) -> Result<Window> {
         let id = self.conn.generate_id()?;
-        self.conn.create_window(
-            depth,
-            id,
-            parent,
-            x,
-            y,
-            width,
-            height,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            visual,
-            aux,
-        )?;
+
+        self.conn
+            .create_window(
+                depth,
+                id,
+                parent,
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                aux,
+            )
+            .context("cannot create a window")?
+            .check()
+            .with_context(|| {
+                format!(
+                    "the server refused a {width}x{height} window at depth {depth} with visual {visual}"
+                )
+            })?;
+
         Ok(id)
     }
 
