@@ -617,6 +617,12 @@ impl Bar {
         }
 
         if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
+            // Only the primary button activates a launcher row. The other
+            // buttons are reserved for a context menu.
+            if button != crate::tray::TrayClick::Activate {
+                return Ok(());
+            }
+
             let command = self.menu.as_mut().and_then(|menu| menu.click(y));
             if let Some(command) = command {
                 self.close_launcher(&wm.x11);
@@ -631,6 +637,14 @@ impl Bar {
             self.close_appmenu(&wm.x11);
             return Ok(());
         };
+
+        // The tray owns left/middle/right (activate, secondary, context menu).
+        // Every other module treats only the primary button as a click; right
+        // click is reserved for a real context menu later.
+        if button != crate::tray::TrayClick::Activate && self.modules[index].name() != "tray" {
+            self.close_appmenu(&wm.x11);
+            return Ok(());
+        }
 
         let context = wm.bar_context();
         let glyphs = self.rasterise_glyphs(&mut wm.theme);

@@ -24,7 +24,7 @@ use crate::layout::{self, Placement, Rect};
 use crate::sync::SyncState;
 use crate::text::TextEngine;
 use crate::theme::Theme;
-use crate::x11::{Output, X11};
+use crate::x11::{Cursors, Output, X11};
 
 /// Reserved space at the edges of an output, from `_NET_WM_STRUT_PARTIAL`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub struct Wm {
     pub theme: Theme,
     pub text: TextEngine,
     pub outputs: Vec<Output>,
+    pub cursors: Cursors,
     pub clients: Vec<Client>,
     pub workspaces: Vec<Workspace>,
     pub current_workspace: usize,
@@ -70,6 +71,9 @@ struct Drag {
     start_pointer: (i16, i16),
     start_geometry: (i16, i16, u16, u16),
     mode: DragMode,
+    /// Mouse button that owns the drag, for the "did the user release it?"
+    /// check when a release event is lost.
+    button: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +179,13 @@ impl Wm {
     pub fn new(config: Config) -> Result<Self> {
         let x11 = X11::connect()?;
         x11.acquire_wm()?;
+        let cursors = match x11.create_cursors() {
+            Ok(cursors) => cursors,
+            Err(err) => {
+                tracing::warn!(%err, "cannot load drag cursors");
+                Cursors::none()
+            }
+        };
 
         let outputs = x11.outputs();
         let composited = compositor_running(&x11);
@@ -225,6 +236,7 @@ impl Wm {
             theme,
             text,
             outputs,
+            cursors,
             clients: Vec::new(),
             workspaces,
             current_workspace: 0,
@@ -496,7 +508,7 @@ impl Wm {
                 x11rb::protocol::xproto::GrabMode::ASYNC,
                 x11rb::protocol::xproto::GrabMode::ASYNC,
                 x11rb::NONE,
-                x11rb::NONE,
+                self.cursors.resize_diag,
                 3.into(),
                 ModMask::from(u16::from(modifier) | extra),
             );
@@ -1628,6 +1640,14 @@ impl Wm {
                 self.manage(event.window, false)?;
             }
             Event::ConfigureRequest(event) => {
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.window == event.window)
+                {
+                    return Ok(());
+                }
+
                 let mask = u16::from(event.value_mask);
                 let wants_x = mask & u16::from(ConfigWindow::X) != 0;
                 let wants_y = mask & u16::from(ConfigWindow::Y) != 0;
@@ -1807,6 +1827,17 @@ impl Wm {
                     .iter()
                     .find(|client| client.frame == Some(event.window))
                 {
+                    // While the user is resizing, the decoration is redrawn
+                    // once on release; repainting it on every Expose is what
+                    // made the drag lag behind the pointer.
+                    if self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.window == client.window)
+                    {
+                        return Ok(());
+                    }
+
                     let window = client.window;
                     self.redraw_decoration(window);
                 }
@@ -1836,6 +1867,17 @@ impl Wm {
                 }
             }
             Event::ConfigureNotify(event) => {
+                // A resize we initiated already configured the frame and the
+                // client; the resulting ConfigureNotify must not feed back into
+                // another redraw or size pass.
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.window == event.window)
+                {
+                    return Ok(());
+                }
+
                 // Keep the frame the size the client says it is, for clients
                 // that resize themselves.
                 if let Some(index) = self
@@ -2296,6 +2338,7 @@ impl Wm {
                             start_pointer: (event.root_x, event.root_y),
                             start_geometry: (start_x, start_y, width, height),
                             mode: DragMode::Resize(edges),
+                            button: 3,
                         });
                         tracing::debug!(window, "modifier+right resize start");
                         self.x11.flush();
@@ -2465,6 +2508,7 @@ impl Wm {
                     grab_window,
                     (event.root_x, event.root_y),
                     DragMode::Resize(edges),
+                    1,
                 );
                 return;
             }
@@ -2482,6 +2526,7 @@ impl Wm {
                 event.event,
                 (event.root_x, event.root_y),
                 DragMode::Move,
+                1,
             );
         }
     }
@@ -2493,7 +2538,21 @@ impl Wm {
         grab_window: Window,
         start_pointer: (i16, i16),
         mode: DragMode,
+        button: u8,
     ) -> bool {
+        let cursor = match mode {
+            DragMode::Move => self.cursors.move_,
+            DragMode::Resize(edges) => {
+                if (edges.left || edges.right) && (edges.top || edges.bottom) {
+                    self.cursors.resize_diag
+                } else if edges.left || edges.right {
+                    self.cursors.resize_h
+                } else {
+                    self.cursors.resize_v
+                }
+            }
+        };
+
         let grabbed = self
             .x11
             .conn
@@ -2504,7 +2563,7 @@ impl Wm {
                 x11rb::protocol::xproto::GrabMode::ASYNC,
                 x11rb::protocol::xproto::GrabMode::ASYNC,
                 x11rb::NONE,
-                x11rb::NONE,
+                cursor,
                 x11rb::CURRENT_TIME,
             )
             .ok()
@@ -2524,6 +2583,7 @@ impl Wm {
             start_pointer,
             start_geometry: (client.x, client.y, client.width, client.height),
             mode,
+            button,
         });
         tracing::debug!(window, ?mode, "drag start");
         self.x11.flush();
@@ -2536,7 +2596,14 @@ impl Wm {
     /// press on a frame. They send the root coordinates of the press and the
     /// move direction instead; the WM takes the same pointer grab a frame
     /// title-bar drag would.
-    fn begin_moveresize(&mut self, window: Window, x_root: i32, y_root: i32, direction: u32) {
+    fn begin_moveresize(
+        &mut self,
+        window: Window,
+        x_root: i32,
+        y_root: i32,
+        direction: u32,
+        button: u8,
+    ) {
         let Some(index) = self
             .clients
             .iter()
@@ -2565,7 +2632,7 @@ impl Wm {
         };
 
         self.focus_window(window);
-        self.start_drag(window, outer, (x_root as i16, y_root as i16), mode);
+        self.start_drag(window, outer, (x_root as i16, y_root as i16), mode, button);
     }
 
     /// Apply one resize step from a pointer drag.
@@ -2688,7 +2755,6 @@ impl Wm {
         self.clients[index].width = client_width;
         self.clients[index].height = client_height;
 
-        self.redraw_decoration(window);
         self.x11.flush();
     }
 
@@ -2696,6 +2762,17 @@ impl Wm {
         let Some(drag) = self.drag.as_ref() else {
             return;
         };
+
+        // A lost ButtonRelease must not leave the window following the pointer
+        // forever: the motion event carries the current button state.
+        let button_mask = 1u16 << (7 + u16::from(drag.button));
+        if u16::from(event.state) & button_mask == 0 {
+            let drag = self.drag.take().expect("drag exists");
+            let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            self.focus_window(drag.window);
+            self.x11.flush();
+            return;
+        }
 
         let dx = event.root_x - drag.start_pointer.0;
         let dy = event.root_y - drag.start_pointer.1;
@@ -2791,7 +2868,19 @@ impl Wm {
             let data = event.data.as_data32();
             let direction = data.get(2).copied().unwrap_or(u32::MAX);
             if direction == 8 || (0..=7).contains(&direction) {
-                self.begin_moveresize(event.window, data[0] as i32, data[1] as i32, direction);
+                let button = data.get(3).copied().unwrap_or(1);
+                let button = if (1..=3).contains(&button) {
+                    button as u8
+                } else {
+                    1
+                };
+                self.begin_moveresize(
+                    event.window,
+                    data[0] as i32,
+                    data[1] as i32,
+                    direction,
+                    button,
+                );
             }
         } else if event.type_ == atoms.net_wm_state {
             let data = event.data.as_data32();

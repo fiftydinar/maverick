@@ -70,7 +70,59 @@ pub struct X11 {
     pub height: u16,
 }
 
+/// Core-font cursors used while moving and resizing. `x11rb::NONE` means the
+/// server keeps whatever cursor the window already has.
+#[derive(Debug, Clone, Copy)]
+pub struct Cursors {
+    pub move_: u32,
+    pub resize_h: u32,
+    pub resize_v: u32,
+    pub resize_diag: u32,
+}
+
+impl Cursors {
+    pub fn none() -> Self {
+        Self {
+            move_: x11rb::NONE,
+            resize_h: x11rb::NONE,
+            resize_v: x11rb::NONE,
+            resize_diag: x11rb::NONE,
+        }
+    }
+}
+
 impl X11 {
+    /// Load the classic cursor-font glyphs once. XC_* constants are glyph
+    /// indices in the server's `cursor` font; the mask for a shape is the next
+    /// glyph. White on black stays visible on both light and dark windows.
+    pub fn create_cursors(&self) -> Result<Cursors> {
+        let font = self.conn.generate_id()?;
+        self.conn.open_font(font, b"cursor")?.check()?;
+
+        let make = |glyph: u16| -> Result<u32> {
+            let cursor = self.conn.generate_id()?;
+            let mask = glyph.saturating_add(1);
+            self.conn
+                .create_glyph_cursor(
+                    cursor, font, font, glyph, mask, 0xffff, 0xffff, 0xffff, 0x0000, 0x0000, 0x0000,
+                )?
+                .check()?;
+            Ok(cursor)
+        };
+
+        // XC_left_ptr, XC_fleur, XC_sb_h_double_arrow, XC_sb_v_double_arrow,
+        // XC_sizing.
+        let cursors = Cursors {
+            move_: make(52)?,
+            resize_h: make(108)?,
+            resize_v: make(116)?,
+            resize_diag: make(120)?,
+        };
+
+        let _ = self.conn.close_font(font);
+        Ok(cursors)
+    }
+
     pub fn connect() -> Result<Self> {
         let (conn, screen_num) =
             RustConnection::connect(None).context("cannot open the X display (is DISPLAY set?)")?;
