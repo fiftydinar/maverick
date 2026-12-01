@@ -17,6 +17,7 @@ mod layout;
 mod plugins;
 mod popup;
 mod scale;
+mod spawn;
 mod sync;
 mod text;
 mod theme;

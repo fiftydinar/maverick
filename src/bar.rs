@@ -544,10 +544,7 @@ impl Bar {
                 let command = menu.selected_command();
                 self.close_launcher(x11);
                 if let Some(command) = command {
-                    let _ = std::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(command)
-                        .spawn();
+                    crate::spawn::command(&command);
                 }
                 true
             }
@@ -606,10 +603,7 @@ impl Bar {
             let command = self.menu.as_mut().and_then(|menu| menu.click(y));
             if let Some(command) = command {
                 self.close_launcher(&wm.x11);
-                let _ = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(command)
-                    .spawn();
+                crate::spawn::command(&command);
             }
             return Ok(());
         }

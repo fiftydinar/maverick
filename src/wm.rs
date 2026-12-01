@@ -1847,10 +1847,7 @@ impl Wm {
 
         match action {
             Action::Spawn(command) => {
-                let _ = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&command)
-                    .spawn();
+                crate::spawn::command(&command);
             }
             Action::Close => {
                 if let Some(window) = self.focus {
@@ -2047,10 +2044,7 @@ impl Wm {
             match click {
                 Some(crate::dock::Click::Focus(window)) => self.focus_or_minimize(window),
                 Some(crate::dock::Click::Spawn(command)) => {
-                    let _ = std::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(command)
-                        .spawn();
+                    crate::spawn::command(&command);
                 }
                 None => {}
             }

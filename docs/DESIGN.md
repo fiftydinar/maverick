@@ -113,6 +113,10 @@ changes, and on `Expose`. Client content is never copied or recomposited.
 * No 32-bit visual: frames and the bar fall back to the root depth.
 * No `DPI` property on any output: every output is 1x, and nothing else changes.
 * Unknown config key: startup error naming the key, not a silently ignored line.
+* A Wayland session above a nested display: clients the WM starts are pinned to
+  X11 (`GDK_BACKEND=x11`, `QT_QPA_PLATFORM=xcb`, and the Wayland connection
+  variables removed). A Wayland window would open on the host desktop, outside
+  the display the WM manages, so it is not an option for a spawned client.
 
 ## Deliberate non-goals for now
 
