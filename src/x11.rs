@@ -15,10 +15,6 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-/// DPI that means "no scaling". Every `DPI` value is read as a multiple of it,
-/// so 96 is 1.0, 144 is 1.5 and 192 is 2.0.
-pub const BASE_DPI: f64 = 96.0;
-
 pub mod atoms;
 
 pub use atoms::Atoms;
@@ -31,7 +27,8 @@ pub struct Output {
     pub y: i16,
     pub width: u16,
     pub height: u16,
-    /// The RandR `DPI` output property, divided by [`BASE_DPI`].
+    /// The scale this monitor asks for: its `DPI` over 96, or the
+    /// desktop-wide fallback when it publishes none. See [`crate::scale`].
     pub scale: f64,
     pub primary: bool,
 }
