@@ -126,10 +126,14 @@ sleep 1
 client=$(xwininfo -root -tree 2>/dev/null | awk '/"xclock"/ {print $1; exit}')
 [ -n "$client" ] || fail "xclock did not create a window"
 
-# ICCCM: WM_STATE value 1 is Normal.
-state=$(xprop -id "$client" -notype WM_STATE 2>/dev/null || true)
-echo "$state" | grep -qE "= 1\b"     || fail "xclock does not have WM_STATE 1 (Normal). xprop said: $state"
-echo "   client $client has WM_STATE Normal"
+# ICCCM 4.1.3.1: WM_STATE is two 32-bit values, state and icon window, so a
+# conforming property is one xprop can decode into words. State 1 is Normal.
+state=$(xprop -id "$client" WM_STATE 2>&1 || true)
+if ! echo "$state" | grep -q "Normal"; then
+    echo "raw WM_STATE bytes:"
+    xprop -id "$client" WM_STATE 2>/dev/null | od -c | head -5 || true
+    fail "xclock does not have WM_STATE Normal. xprop said: $state"
+fi
 
 root_line=$(xwininfo -root 2>/dev/null | awk '/Window id:/ {print $4; exit}')
 root_id=$(printf '0x%x' "$root_line" 2>/dev/null || echo "$root_line")
