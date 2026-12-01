@@ -233,12 +233,6 @@ impl Bar {
         self.output_index
     }
 
-    /// Move to another output after a topology change.
-    pub fn set_output(&mut self, output_index: usize) -> Result<()> {
-        self.output_index = output_index;
-        Ok(())
-    }
-
     pub fn contains(&self, window: Window) -> bool {
         window == self.window || self.menu.as_ref().is_some_and(|menu| menu.window == window)
     }

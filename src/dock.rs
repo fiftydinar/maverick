@@ -196,11 +196,6 @@ impl Dock {
         self.output_index
     }
 
-    /// Move to another output after a topology change.
-    pub fn set_output(&mut self, output_index: usize) {
-        self.output_index = output_index;
-    }
-
     pub fn on_outputs_changed(&mut self, wm: &mut Wm) -> Result<()> {
         if self.output_index >= wm.outputs.len() {
             return Ok(());
