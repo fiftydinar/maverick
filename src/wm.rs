@@ -596,14 +596,18 @@ impl Wm {
             .set_cardinals(client.window, self.x11.atoms.net_frame_extents, &extents)
     }
 
-    /// ICCCM 4.1.3.1: `WM_STATE` is a 32-bit property whose type is the
-    /// `WM_STATE` atom itself.
+    /// ICCCM 4.1.3.1: `WM_STATE` is a 32-bit property of type `WM_STATE`
+    /// holding **two** values: the state, and the window that should be
+    /// iconified in its place (zero for none).
+    ///
+    /// One value is not a shorter form of this: a client reading the second
+    /// would read past the end of the property.
     fn set_wm_state(&self, client: &Client, state: u32) -> Result<()> {
         self.x11.set_property32_typed(
             client.window,
             self.x11.atoms.wm_state,
             self.x11.atoms.wm_state,
-            &[state],
+            &[state, 0],
         )
     }
 
