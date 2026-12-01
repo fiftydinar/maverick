@@ -62,6 +62,12 @@ pub struct X11 {
     /// rounded corners and the bar. `None` when the server has no 32-bit
     /// TrueColor visual, in which case those windows are drawn opaque.
     pub argb: Option<(u8, u32)>,
+    /// A colormap for the ARGB visual, created at startup.
+    ///
+    /// X11 requires `CWColormap` when a window's visual differs from its
+    /// parent's, and the ARGB visual always differs from the root's. Without
+    /// it the server answers `BadMatch` and the window is never created.
+    pub argb_colormap: Option<u32>,
     pub width: u16,
     pub height: u16,
 }
@@ -79,12 +85,24 @@ impl X11 {
         let atoms = Atoms::intern_all(&conn)?;
         let argb = find_argb_visual(&conn, screen_num);
 
+        let argb_colormap = match argb {
+            Some((_, visual)) => {
+                let colormap = conn.generate_id()?;
+                conn.create_colormap(xproto::ColormapAlloc::NONE, colormap, root, visual)?
+                    .check()
+                    .ok()
+                    .map(|()| colormap)
+            }
+            None => None,
+        };
+
         Ok(Self {
             conn,
             screen_num,
             root,
             atoms,
             argb,
+            argb_colormap,
             width,
             height,
         })
@@ -292,6 +310,14 @@ impl X11 {
     ) -> Result<Window> {
         let id = self.conn.generate_id()?;
 
+        // A window whose visual differs from its parent's must carry a
+        // colormap; the ARGB visual always does. Merging it here keeps every
+        // caller from having to remember.
+        let mut aux = aux.clone();
+        if visual != 0 {
+            aux.colormap = self.argb_colormap;
+        }
+
         self.conn
             .create_window(
                 depth,
@@ -304,7 +330,7 @@ impl X11 {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 visual,
-                aux,
+                &aux,
             )
             .context("cannot create a window")?
             .check()
