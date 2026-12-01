@@ -408,6 +408,23 @@ impl X11 {
         Ok(())
     }
 
+    /// Set a 32-bit property with an explicit type.
+    ///
+    /// ICCCM defines `WM_STATE` as a property of type `WM_STATE`, not
+    /// `CARDINAL`; a client that reads it by type, and `xprop` itself, see a
+    /// property it cannot decode when the type is wrong.
+    pub fn set_property32_typed(
+        &self,
+        window: Window,
+        property: u32,
+        type_: u32,
+        values: &[u32],
+    ) -> Result<()> {
+        self.conn
+            .change_property32(xproto::PropMode::REPLACE, window, property, type_, values)?;
+        Ok(())
+    }
+
     pub fn set_cardinals(&self, window: Window, property: u32, values: &[u32]) -> Result<()> {
         self.conn.change_property32(
             xproto::PropMode::REPLACE,
