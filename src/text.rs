@@ -34,10 +34,7 @@ impl TextEngine {
                 fontdb::Family::SansSerif,
             ]
         } else {
-            vec![
-                fontdb::Family::Name(family),
-                fontdb::Family::SansSerif,
-            ]
+            vec![fontdb::Family::Name(family), fontdb::Family::SansSerif]
         };
 
         let query = fontdb::Query {

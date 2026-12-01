@@ -127,7 +127,9 @@ impl X11 {
             .change_window_attributes(self.root, &aux)?
             .check()
             .map_err(|err| {
-                anyhow!("cannot become the window manager: {err}. Another window manager is running.")
+                anyhow!(
+                    "cannot become the window manager: {err}. Another window manager is running."
+                )
             })
     }
 
@@ -212,9 +214,7 @@ impl X11 {
 
         // A property of the wrong type is not a scale, and guessing would be
         // worse than falling back to 1.0.
-        if reply.format != 32
-            || reply.num_items != 1
-            || reply.type_ != u32::from(AtomEnum::INTEGER)
+        if reply.format != 32 || reply.num_items != 1 || reply.type_ != u32::from(AtomEnum::INTEGER)
         {
             return None;
         }
@@ -310,7 +310,8 @@ impl X11 {
         pixels: &[u8],
     ) -> Result<()> {
         let gc = self.conn.generate_id()?;
-        self.conn.create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
+        self.conn
+            .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
 
         // X wants BGRA byte order on little-endian for a 32-bit visual.
         let mut data = Vec::with_capacity(pixels.len());
@@ -468,7 +469,14 @@ impl X11 {
     pub fn ask_close(&self, window: Window) -> Result<()> {
         let protocols = self
             .conn
-            .get_property(false, window, self.atoms.wm_protocols, AtomEnum::ATOM, 0, 32)
+            .get_property(
+                false,
+                window,
+                self.atoms.wm_protocols,
+                AtomEnum::ATOM,
+                0,
+                32,
+            )
             .ok()
             .and_then(|c| c.reply().ok());
 
@@ -483,9 +491,16 @@ impl X11 {
                 32,
                 window,
                 self.atoms.wm_protocols,
-                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME as u32, 0, 0, 0],
+                [
+                    self.atoms.wm_delete_window,
+                    x11rb::CURRENT_TIME as u32,
+                    0,
+                    0,
+                    0,
+                ],
             );
-            self.conn.send_event(false, window, xproto::EventMask::NO_EVENT, event)?;
+            self.conn
+                .send_event(false, window, xproto::EventMask::NO_EVENT, event)?;
         } else {
             if let Ok(cookie) = self.conn.kill_client(window) {
                 let _ = cookie.check();

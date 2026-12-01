@@ -46,7 +46,11 @@ impl DecorMetrics {
     pub fn scaled(self, scale: f64) -> Self {
         let px = |value: u16| ((f64::from(value) * scale).round() as u16).max(1);
         Self {
-            title_height: if self.title_height == 0 { 0 } else { px(self.title_height) },
+            title_height: if self.title_height == 0 {
+                0
+            } else {
+                px(self.title_height)
+            },
             side: px(self.side),
             bottom: px(self.bottom),
             radius: if self.radius == 0 { 0 } else { px(self.radius) },
@@ -116,11 +120,7 @@ pub fn draw_frame(
         };
 
         if let Some(image) = theme.image(name, button_size, button_size) {
-            let colour = if focused {
-                1.0
-            } else {
-                0.55
-            };
+            let colour = if focused { 1.0 } else { 0.55 };
             blit(
                 &mut canvas,
                 &image,
@@ -145,7 +145,9 @@ pub fn draw_frame(
         };
 
         let ascent = px * 0.75;
-        let baseline = f64::from(metrics.side) + f64::from(metrics.title_height) / 2.0 + f64::from(ascent) / 2.0;
+        let baseline = f64::from(metrics.side)
+            + f64::from(metrics.title_height) / 2.0
+            + f64::from(ascent) / 2.0;
 
         let colour = if focused {
             theme.bar_foreground
@@ -231,7 +233,8 @@ pub fn blit(target: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) 
             }
 
             let inv = 255 - u32::from(sa);
-            target.data[dst_at] = (u32::from(sr) + u32::from(target.data[dst_at]) * inv / 255) as u8;
+            target.data[dst_at] =
+                (u32::from(sr) + u32::from(target.data[dst_at]) * inv / 255) as u8;
             target.data[dst_at + 1] =
                 (u32::from(sg) + u32::from(target.data[dst_at + 1]) * inv / 255) as u8;
             target.data[dst_at + 2] =
@@ -241,7 +244,6 @@ pub fn blit(target: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) 
         }
     }
 }
-
 
 /// Colour helper used by the bar and the decorations.
 pub fn blend_colour(a: Rgba, b: Rgba, factor: f32) -> Rgba {

@@ -287,8 +287,8 @@ impl Config {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read {}", path.display()))?;
 
-        let config: Self = toml::from_str(&text)
-            .with_context(|| format!("cannot parse {}", path.display()))?;
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
 
         Ok(config)
     }

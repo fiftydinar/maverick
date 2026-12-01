@@ -45,9 +45,8 @@ atoms! {
     wm_client_leader => "WM_CLIENT_LEADER",
 
     // --- per-output scale -------------------------------------------------
-    /// The convention this WM shares with the patched GTK/Qt builds and with
-    /// the phoenix, XLibre and yserver servers: a 32-bit INTEGER where 96
-    /// means 1x.
+    // The convention shared with the patched GTK/Qt builds and with the
+    // phoenix, XLibre and yserver servers: a 32-bit INTEGER where 96 means 1x.
     dpi => "DPI",
 
     // --- root window management ------------------------------------------
@@ -130,8 +129,8 @@ atoms! {
     xembed_info => "_XEMBED_INFO",
 
     // --- maverick's own ------------------------------------------------
-    /// Set on the WM's bar and menu windows, so applets and configuration
-    /// tooling can find them without matching on window class.
+    // Set on the WM's bar and menu windows, so applets and tooling can find
+    // them without matching on window class.
     maverick_bar => "_MAVERICK_BAR",
     maverick_launcher => "_MAVERICK_LAUNCHER",
     maverick_appmenu => "_MAVERICK_APPMENU",

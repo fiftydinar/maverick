@@ -110,8 +110,10 @@ impl Bar {
             wm.x11.atoms.net_wm_window_type,
             &[wm.x11.atoms.net_wm_window_type_dock],
         )?;
-        wm.x11.set_string(window, wm.x11.atoms.net_wm_name, "maverick bar")?;
-        wm.x11.set_cardinals(window, wm.x11.atoms.maverick_bar, &[1])?;
+        wm.x11
+            .set_string(window, wm.x11.atoms.net_wm_name, "maverick bar")?;
+        wm.x11
+            .set_cardinals(window, wm.x11.atoms.maverick_bar, &[1])?;
 
         wm.x11.conn.map_window(window)?;
 
@@ -141,7 +143,11 @@ impl Bar {
 
         // The bar spans the screen rather than the whole root, so on a
         // multi-monitor desktop it does not stretch across every output.
-        let (x, y, width) = (margin, margin, x11.width.saturating_sub((margin * 2) as u16));
+        let (x, y, width) = (
+            margin,
+            margin,
+            x11.width.saturating_sub((margin * 2) as u16),
+        );
 
         self.geometry = (x, y, width, self.height_px);
 
@@ -401,8 +407,13 @@ impl Bar {
             cursor += i32::from(wanted);
         }
 
-        wm.x11
-            .put_rgba(self.window, wm.x11.frame_depth(), width, height, &canvas.data)?;
+        wm.x11.put_rgba(
+            self.window,
+            wm.x11.frame_depth(),
+            width,
+            height,
+            &canvas.data,
+        )?;
 
         if let Some(menu) = self.menu.as_mut() {
             let menu_canvas = menu.render(&mut wm.theme, &wm.text);
@@ -483,7 +494,9 @@ struct AppMenuModule {
 
 impl AppMenuModule {
     fn new() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 }
 
@@ -776,10 +789,7 @@ impl ClockModule {
             .and_then(|value| value.as_str())
             && format != "%H:%M"
         {
-            tracing::info!(
-                format,
-                "clock format is not implemented yet, using %H:%M"
-            );
+            tracing::info!(format, "clock format is not implemented yet, using %H:%M");
         }
 
         Self {

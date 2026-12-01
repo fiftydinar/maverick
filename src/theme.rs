@@ -53,7 +53,12 @@ pub struct Rgba {
 }
 
 impl Rgba {
-    pub const TRANSPARENT: Self = Self { r: 0, g: 0, b: 0, a: 0 };
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
 
     /// Parse `#rrggbb` or `#rrggbbaa`. Anything else is a startup error naming
     /// the colour, because a silently black bar is hard to diagnose.
@@ -177,8 +182,8 @@ impl Theme {
     fn render_svg(&self, bytes: &[u8], raster: &mut Raster) -> Result<()> {
         let text = std::str::from_utf8(bytes).context("theme asset is not UTF-8")?;
         let options = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_str(text, &options)
-            .context("cannot parse theme asset")?;
+        let tree =
+            resvg::usvg::Tree::from_str(text, &options).context("cannot parse theme asset")?;
 
         let size = tree.size();
         if size.width() <= 0.0 || size.height() <= 0.0 {
@@ -200,9 +205,7 @@ impl Theme {
             "bar" => (self.bar_background, 0),
             "menu" => (self.menu_background, self.corner_radius),
             "title" => (self.bar_background, self.corner_radius),
-            "button-close" | "button-maximize" | "button-minimize" => {
-                (self.bar_foreground, 0)
-            }
+            "button-close" | "button-maximize" | "button-minimize" => (self.bar_foreground, 0),
             _ => (self.bar_background, 0),
         };
 
@@ -228,7 +231,9 @@ impl Theme {
         let r = f32::from(radius).min(width / 2.0).min(height / 2.0);
         let rounded = tiny_skia::PathBuilder::from_round_rect(
             &tiny_skia::RoundedRect::new(rect.x(), rect.y(), rect.right(), rect.bottom(), r)
-                .unwrap_or_else(|| tiny_skia::RoundedRect::new(0.0, 0.0, width, height, 0.0).unwrap()),
+                .unwrap_or_else(|| {
+                    tiny_skia::RoundedRect::new(0.0, 0.0, width, height, 0.0).unwrap()
+                }),
         );
 
         pixmap.fill_path(

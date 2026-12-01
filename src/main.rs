@@ -50,9 +50,7 @@ fn parse_args() -> std::result::Result<Cli, String> {
             }
             "--list-plugins" => cli.list_plugins = true,
             "-c" | "--config" => {
-                cli.config = Some(PathBuf::from(
-                    args.next().ok_or("--config needs a path")?,
-                ));
+                cli.config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
             }
             "--log" => {
                 cli.log = Some(args.next().ok_or("--log needs a filter")?);

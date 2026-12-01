@@ -197,13 +197,14 @@ fn read_class(x11: &X11, window: Window) -> (String, String) {
 
     // WM_CLASS is two NUL-terminated strings: instance, then class.
     let mut parts = reply.value.split(|&byte| byte == 0);
-    let instance = parts.next().map(|s| String::from_utf8_lossy(s).into_owned());
-    let class = parts.next().map(|s| String::from_utf8_lossy(s).into_owned());
+    let instance = parts
+        .next()
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    let class = parts
+        .next()
+        .map(|s| String::from_utf8_lossy(s).into_owned());
 
-    (
-        instance.unwrap_or_default(),
-        class.unwrap_or_default(),
-    )
+    (instance.unwrap_or_default(), class.unwrap_or_default())
 }
 
 fn read_kind(x11: &X11, window: Window) -> Kind {
@@ -222,7 +223,10 @@ fn read_kind(x11: &X11, window: Window) -> Kind {
         (x11.atoms.net_wm_window_type_splash, Kind::Splash),
         (x11.atoms.net_wm_window_type_dialog, Kind::Dialog),
         (x11.atoms.net_wm_window_type_tooltip, Kind::Tooltip),
-        (x11.atoms.net_wm_window_type_notification, Kind::Notification),
+        (
+            x11.atoms.net_wm_window_type_notification,
+            Kind::Notification,
+        ),
         (x11.atoms.net_wm_window_type_combo, Kind::Menu),
         (x11.atoms.net_wm_window_type_dnd, Kind::Menu),
         (x11.atoms.net_wm_window_type_normal, Kind::Normal),
@@ -301,7 +305,14 @@ fn read_motif_undecorated(x11: &X11, window: Window) -> bool {
 fn read_transient(x11: &X11, window: Window) -> Option<Window> {
     let reply = x11
         .conn
-        .get_property(false, window, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, 0, 1)
+        .get_property(
+            false,
+            window,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            0,
+            1,
+        )
         .ok()?
         .reply()
         .ok()?;

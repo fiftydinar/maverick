@@ -104,7 +104,10 @@ impl Wm {
 
         for output in &outputs {
             tracing::info!(
-                output = format!("{}x{}+{}+{}", output.width, output.height, output.x, output.y),
+                output = format!(
+                    "{}x{}+{}+{}",
+                    output.width, output.height, output.x, output.y
+                ),
                 scale = output.scale,
                 primary = output.primary,
                 "output"
@@ -204,7 +207,9 @@ impl Wm {
     fn announce(&mut self) {
         let atoms = self.x11.atoms;
 
-        self.x11.set_string(self.wm_check, atoms.net_wm_name, "maverick").ok();
+        self.x11
+            .set_string(self.wm_check, atoms.net_wm_name, "maverick")
+            .ok();
         self.x11
             .set_atoms(
                 self.x11.root,
@@ -307,7 +312,9 @@ impl Wm {
             .conn
             .randr_select_input(
                 self.x11.root,
-                NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE
+                NotifyMask::SCREEN_CHANGE
+                    | NotifyMask::CRTC_CHANGE
+                    | NotifyMask::OUTPUT_CHANGE
                     | NotifyMask::OUTPUT_PROPERTY,
             )?
             .check()?;
@@ -571,7 +578,11 @@ impl Wm {
     }
 
     fn unmanage(&mut self, window: Window) {
-        let Some(index) = self.clients.iter().position(|client| client.window == window) else {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
             return;
         };
 
@@ -583,7 +594,10 @@ impl Wm {
             .change_save_set(x11rb::protocol::xproto::SetMode::DELETE, window);
 
         if let Some(frame) = client.frame {
-            let _ = self.x11.conn.reparent_window(window, self.x11.root, client.x, client.y);
+            let _ = self
+                .x11
+                .conn
+                .reparent_window(window, self.x11.root, client.x, client.y);
             let _ = self.x11.conn.destroy_window(frame);
         }
 
@@ -615,11 +629,10 @@ impl Wm {
             client.focused = client.window == window;
         }
 
-        let _ = self.x11.conn.set_input_focus(
-            InputFocus::POINTER_ROOT,
-            window,
-            x11rb::CURRENT_TIME,
-        );
+        let _ =
+            self.x11
+                .conn
+                .set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME);
 
         if self.config.general.raise_on_focus {
             self.raise(window);
@@ -630,11 +643,9 @@ impl Wm {
         }
         self.redraw_decoration(window);
 
-        let _ = self.x11.set_cardinals(
-            self.x11.root,
-            self.x11.atoms.net_active_window,
-            &[window],
-        );
+        let _ = self
+            .x11
+            .set_cardinals(self.x11.root, self.x11.atoms.net_active_window, &[window]);
 
         if let Some(bar) = self.bar.as_mut() {
             bar.set_focused_client(
@@ -661,15 +672,14 @@ impl Wm {
         if let Some(window) = candidate {
             self.focus_window(window);
         } else {
+            let _ = self.x11.conn.set_input_focus(
+                InputFocus::POINTER_ROOT,
+                self.x11.root,
+                x11rb::CURRENT_TIME,
+            );
             let _ = self
                 .x11
-                .conn
-                .set_input_focus(InputFocus::POINTER_ROOT, self.x11.root, x11rb::CURRENT_TIME);
-            let _ = self.x11.set_cardinals(
-                self.x11.root,
-                self.x11.atoms.net_active_window,
-                &[0],
-            );
+                .set_cardinals(self.x11.root, self.x11.atoms.net_active_window, &[0]);
         }
     }
 
@@ -719,7 +729,11 @@ impl Wm {
     // ----------------------------------------------------------------- stacking
 
     fn raise(&mut self, window: Window) {
-        let Some(client) = self.clients.iter_mut().find(|client| client.window == window) else {
+        let Some(client) = self
+            .clients
+            .iter_mut()
+            .find(|client| client.window == window)
+        else {
             return;
         };
         client.stack = self.next_stack();
@@ -961,9 +975,9 @@ impl Wm {
         let _ = self
             .x11
             .set_cardinals(self.x11.root, self.x11.atoms.net_client_list, &ids);
-        let _ = self
-            .x11
-            .set_cardinals(self.x11.root, self.x11.atoms.net_client_list_stacking, &ids);
+        let _ =
+            self.x11
+                .set_cardinals(self.x11.root, self.x11.atoms.net_client_list_stacking, &ids);
     }
 
     // ------------------------------------------------------------------ struts
@@ -1056,18 +1070,20 @@ impl Wm {
             }
             Event::EnterNotify(event) => {
                 if self.config.general.focus_follows_mouse {
-                    if let Some(client) = self
-                        .clients
-                        .iter()
-                        .find(|client| client.outer() == event.event || client.window == event.event)
-                    {
+                    if let Some(client) = self.clients.iter().find(|client| {
+                        client.outer() == event.event || client.window == event.event
+                    }) {
                         let window = client.window;
                         self.focus_window(window);
                     }
                 }
             }
             Event::Expose(event) => {
-                if self.bar.as_ref().is_some_and(|bar| bar.contains(event.window)) {
+                if self
+                    .bar
+                    .as_ref()
+                    .is_some_and(|bar| bar.contains(event.window))
+                {
                     self.redraw_bar()?;
                     return Ok(());
                 }
@@ -1106,8 +1122,7 @@ impl Wm {
                     if self.clients[index].frame.is_some() {
                         let scale = self.clients[index].scale;
                         let metrics = self.metrics().scaled(scale);
-                        let (width, height) =
-                            metrics.frame_size(event.width, event.height);
+                        let (width, height) = metrics.frame_size(event.width, event.height);
 
                         if let Some(frame) = self.clients[index].frame {
                             let _ = self.x11.conn.configure_window(
@@ -1282,11 +1297,9 @@ impl Wm {
             [0u32, self.x11.atoms.net_wm_state_fullscreen, 0, 1, 0]
         };
 
-        let _ = self.x11.send_client_message(
-            window,
-            self.x11.atoms.net_wm_state,
-            state,
-        );
+        let _ = self
+            .x11
+            .send_client_message(window, self.x11.atoms.net_wm_state, state);
 
         self.arrange_current();
         self.x11.flush();
@@ -1375,8 +1388,8 @@ impl Wm {
                 if i32::from(event.event_y) < i32::from(metrics.title_height) {
                     if let Some(index) = self.clients.iter().position(|c| c.window == window) {
                         let client = &self.clients[index];
-                        let ok = !client.fullscreen
-                            && !(client.maximized_horz && client.maximized_vert);
+                        let ok =
+                            !client.fullscreen && !(client.maximized_horz && client.maximized_vert);
                         if ok {
                             self.drag = Some(Drag {
                                 window,
@@ -1392,7 +1405,9 @@ impl Wm {
     }
 
     fn handle_motion(&mut self, event: x11rb::protocol::xproto::MotionNotifyEvent) {
-        let Some(drag) = self.drag.as_ref() else { return };
+        let Some(drag) = self.drag.as_ref() else {
+            return;
+        };
 
         let dx = event.root_x - drag.start_pointer.0;
         let dy = event.root_y - drag.start_pointer.1;
@@ -1465,8 +1480,7 @@ impl Wm {
             // a ClientMessage; treat it the same way.
             if let Some(states) = self.x11.get_cardinals(event.window, atoms.net_wm_state) {
                 if states.contains(&atoms.net_wm_state_fullscreen) {
-                    if let Some(index) =
-                        self.clients.iter().position(|c| c.window == event.window)
+                    if let Some(index) = self.clients.iter().position(|c| c.window == event.window)
                     {
                         if !self.clients[index].fullscreen {
                             let window = self.clients[index].window;
@@ -1561,12 +1575,14 @@ impl Wm {
         BarContext {
             workspaces: self.workspaces.len(),
             current_workspace: self.current_workspace,
-            focused: self.clients.iter().find(|client| client.focused).map(|client| {
-                FocusInfo {
+            focused: self
+                .clients
+                .iter()
+                .find(|client| client.focused)
+                .map(|client| FocusInfo {
                     title: client.title.clone(),
                     class: client.class.clone(),
-                }
-            }),
+                }),
             layout: self.workspaces[self.current_workspace].mode,
         }
     }
@@ -1592,8 +1608,13 @@ pub struct FocusInfo {
 }
 
 fn workspace_name(index: u32) -> &'static str {
-    const NAMES: [&str; 8] = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
-    NAMES.get(index as usize % NAMES.len()).copied().unwrap_or("workspace")
+    const NAMES: [&str; 8] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight",
+    ];
+    NAMES
+        .get(index as usize % NAMES.len())
+        .copied()
+        .unwrap_or("workspace")
 }
 
 /// `_NET_WM_CM_S0` is an owned selection; when nobody owns it there is no

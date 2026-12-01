@@ -65,15 +65,19 @@ fn stacking(config: &Config, work_area: Rect, clients: &[&Client]) -> Vec<Placem
 
         if config.layouts.stacking.clamp_to_work_area {
             let max_w = work_area.width.saturating_sub(config.general.outer_gap * 2);
-            let max_h = work_area.height.saturating_sub(config.general.outer_gap * 2);
+            let max_h = work_area
+                .height
+                .saturating_sub(config.general.outer_gap * 2);
 
             rect.width = rect.width.min(max_w.max(1));
             rect.height = rect.height.min(max_h.max(1));
 
             let min_x = work_area.x + config.general.outer_gap as i16;
             let min_y = work_area.y + config.general.outer_gap as i16;
-            let max_x = work_area.right() - i32::from(rect.width) - i32::from(config.general.outer_gap);
-            let max_y = work_area.bottom() - i32::from(rect.height) - i32::from(config.general.outer_gap);
+            let max_x =
+                work_area.right() - i32::from(rect.width) - i32::from(config.general.outer_gap);
+            let max_y =
+                work_area.bottom() - i32::from(rect.height) - i32::from(config.general.outer_gap);
 
             rect.x = i32::from(rect.x).clamp(i32::from(min_x), max_x.max(i32::from(min_x))) as i16;
             rect.y = i32::from(rect.y).clamp(i32::from(min_y), max_y.max(i32::from(min_y))) as i16;
@@ -121,8 +125,8 @@ fn tiling(config: &Config, work_area: Rect, clients: &[&Client]) -> Vec<Placemen
     let mut placements = Vec::with_capacity(windows.len());
 
     // Master column.
-    let master_height = (i32::from(area.height) - gap * (master_count as i32 - 1))
-        / master_count as i32;
+    let master_height =
+        (i32::from(area.height) - gap * (master_count as i32 - 1)) / master_count as i32;
     for (index, client) in windows.iter().take(master_count).enumerate() {
         let height = if index + 1 == master_count {
             // The last one takes the remainder so rounding never leaves a seam.
@@ -148,7 +152,8 @@ fn tiling(config: &Config, work_area: Rect, clients: &[&Client]) -> Vec<Placemen
         return placements;
     }
 
-    let stack_height = (i32::from(area.height) - gap * (stack_count as i32 - 1)) / stack_count as i32;
+    let stack_height =
+        (i32::from(area.height) - gap * (stack_count as i32 - 1)) / stack_count as i32;
     let stack_x = area.x + master_width as i16 + gap as i16;
 
     for (index, client) in windows.iter().skip(master_count).enumerate() {
