@@ -23,6 +23,7 @@
 //! value. The trigger is set from a random starting value so two runs on the
 //! same counter cannot share an alarm.
 
+use x11rb::connection::Connection;
 use x11rb::protocol::sync::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 
