@@ -130,13 +130,17 @@ impl Default for Bar {
             enabled: true,
             height: 28,
             margin: 0,
+            // Two spacers put the clock in the centre and the status group on
+            // the right edge; see `bar::layout_modules`.
             modules: vec![
                 "start".into(),
                 "appmenu".into(),
+                "workspaces".into(),
+                "spacer".into(),
+                "clock".into(),
                 "spacer".into(),
                 "status".into(),
                 "tray".into(),
-                "clock".into(),
             ],
             module_options: BTreeMap::new(),
             font: String::new(),

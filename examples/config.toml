@@ -31,11 +31,13 @@ margin = 0
 font = ""
 font_size = 10.0
 # Left to right. Remove a name to remove the module; order is the layout.
-modules = ["start", "appmenu", "workspaces", "spacer", "status", "tray", "clock"]
+# A spacer is a flexible gap: with two of them the group between them (here the
+# clock) is centred, and the last group is pushed to the right edge.
+modules = ["start", "appmenu", "workspaces", "spacer", "clock", "spacer", "status", "tray"]
 
 [bar.module_options.clock]
-# Reserved; the current build renders %H:%M.
-format = "%H:%M"
+# Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
+format = "%a %d %b %H:%M"
 
 # The bottom dock. Pinned entries are desktop ids, application names, or
 # executables; a pinned app that is running shows its window instead of a

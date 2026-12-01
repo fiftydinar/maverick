@@ -68,12 +68,6 @@ libdbusmenu-based items but means the WM never renders the menu itself.
 Only the `Activate`, `SecondaryActivate` and `ContextMenu` calls are made. `Scroll`
 is not, so scrolling on a tray icon does nothing.
 
-### Clock format
-
-`[bar.module_options.clock] format` is accepted and ignored; `%H:%M` is what is
-rendered. Supporting the format string needs a small formatter, and `libc`'s
-`strftime` is one call away.
-
 ### Snap and window rules
 
 Listed as `planned` in `plugins.rs`. Neither exists: there is no edge-drag
@@ -140,13 +134,15 @@ directly after a second is the fix, and it is not there yet.
 
 ## Implementation notes worth knowing
 
-* The event loop polls with a 200 ms sleep. Correct shape is a `poll(2)` on the
-  connection fd with a computed deadline.
 * The launcher keycodes are numeric (`9` Escape, `36` Return, `22` Backspace,
   `111` Up, `116` Down) which is wrong on non-PC layouts. It should go through
   the keysym map like the bindings do.
-* `spacer` measures zero, so the bar's right-hand group is left-aligned rather
-  than right-aligned. A real spacer needs to absorb remaining width, which means
-  a two-pass layout in `Bar::paint`.
-* Menu clicks use a row height recomputed from the scale rather than the row
-  height used to draw, so a fractional scale can be off by a row at the bottom.
+* A framed client's `ConfigureRequest` position is ignored; only its size is
+  honoured, and the frame keeps the client at the decoration offset. A client
+  that positions its own windows (a dialog that centres itself on the parent,
+  for example) cannot move its frame yet. The size half is enough for what
+  currently launches, and honouring the position needs the request translated
+  from root coordinates into the frame before it is applied.
+* The event loop wakes once a second for the clock and module refreshes. Events
+  wake it immediately, so this is not input latency; a format with `%S` still
+  updates at one-second granularity.

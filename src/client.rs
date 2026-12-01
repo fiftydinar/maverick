@@ -105,8 +105,11 @@ pub struct Client {
     pub width: u16,
     pub height: u16,
 
-    /// Geometry to restore when leaving fullscreen or unmaximizing.
+    /// Geometry to restore when leaving fullscreen.
     pub restore: Option<(i16, i16, u16, u16)>,
+    /// Geometry to restore when unmaximizing. Kept separate from `restore` so
+    /// maximizing a fullscreen window (or the reverse) does not lose either.
+    pub maximize_restore: Option<(i16, i16, u16, u16)>,
 
     pub workspace: usize,
     pub focused: bool,
@@ -170,6 +173,7 @@ impl Client {
             width: 1,
             height: 1,
             restore: None,
+            maximize_restore: None,
             workspace: 0,
             focused: false,
             fullscreen: false,
@@ -195,7 +199,7 @@ impl Client {
 
     /// Whether this window takes part in tiling.
     pub fn tiles(&self) -> bool {
-        self.kind.is_tileable() && !self.transient_for.is_some() && !self.fullscreen
+        self.kind.is_tileable() && self.transient_for.is_none() && !self.fullscreen
     }
 }
 

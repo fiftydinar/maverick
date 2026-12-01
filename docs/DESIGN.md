@@ -64,6 +64,14 @@ client is offset inside it by the decoration metrics.
 destroying the frame; doing it in the other order leaves the client inside a
 destroyed window.
 
+A `ConfigureRequest` from a framed client is answered with the decoration
+offset, not with the root coordinates in the request: once reparented, the
+client's position inside the frame belongs to the decoration. Size changes are
+honoured and the frame follows through `ConfigureNotify`. Applying the root
+coordinates verbatim put clients that reposition themselves — Adobe Flash
+Player is one — at `0,0` inside their frame, hiding the title bar under the
+client.
+
 ### Layout
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through
@@ -77,6 +85,12 @@ it, so the code that moves windows never branches on the mode:
 
 Switching mode is per workspace (`super+space` by default), and the bar has a
 `layout` module that shows which one is active.
+
+The bar is laid out left to right. A `spacer` module is a flexible gap rather
+than a zero-width entry: one spacer right-aligns the group after it, and two or
+more put the group between the first and the last at the exact centre of the
+bar. The default layout uses two spacers around the clock, which is why the
+clock sits in the middle and the status group stays on the right edge.
 
 ### Damage
 
@@ -101,10 +115,11 @@ changes, and on `Expose`. Client content is never copied or recomposited.
 * **Bitmap themes.** Vector only, on purpose.
 * **Complex text shaping.** Latin-style left-to-right coverage; see `GAPS.md`.
 
-## Known deviations
+## Event loop
 
-The event loop polls the X connection and sleeps 200 ms so the clock can tick.
-That is a placeholder: the correct shape is to poll the connection's file
-descriptor with a computed deadline. It costs an idle wakeup every 200 ms and
-nothing measurable in CPU, and it is the first thing to replace if the loop ever
-needs to be tighter.
+`Wm::run` drains the connection, updates the bar, flushes, and then blocks in
+`poll(2)` on the connection's file descriptor with a one-second timeout. X
+events wake it immediately; the timeout exists only for the clock and the
+modules that refresh from outside X (tray, status). The old fixed 200 ms sleep
+is gone: it added up to 200 ms to every key and pointer event, which made a
+nested session feel slower than the server underneath it.

@@ -79,7 +79,10 @@ outer_gap = 6
 
 [bar]
 height = 28                   # logical pixels
-modules = ["start", "appmenu", "workspaces", "spacer", "status", "tray", "clock"]
+modules = ["start", "appmenu", "workspaces", "spacer", "clock", "spacer", "status", "tray"]
+
+[bar.module_options.clock]
+format = "%a %d %b %H:%M"     # any strftime format
 
 # The bottom dock: pinned applications and open windows, with icons.
 [dock]
@@ -95,6 +98,11 @@ buttons = ["minimize", "maximize", "close"]
 
 Modules are listed by name and drawn in that order. Removing a name removes the
 module; `[plugins] disabled = [...]` turns one off without editing the order.
+A `spacer` is a flexible gap: one right-aligns what follows it, and two put the
+group between them (the clock here) in the exact centre of the bar.
+
+The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
+weekday, date and time.
 
 Unknown keys are a startup error, so a typo names itself instead of quietly
 doing nothing.

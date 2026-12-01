@@ -64,6 +64,46 @@ impl DecorMetrics {
     pub fn client_offset(&self) -> (i16, i16) {
         (self.side as i16, self.title_height as i16)
     }
+
+    /// Side of the square button box, in device pixels. Zero when the title is
+    /// too short to hold one.
+    pub fn button_size(&self) -> i32 {
+        (i32::from(self.title_height) - 2 * i32::from(self.side.max(1))).max(0)
+    }
+}
+
+/// The button under a point in the title bar, if any.
+///
+/// `x` and `y` are relative to the frame. The buttons are laid out right to
+/// left in the order the config lists them, which is the order
+/// [`draw_frame`] paints them in: the first entry is the rightmost.
+pub fn button_at(
+    metrics: DecorMetrics,
+    buttons: &[Button],
+    frame_width: u16,
+    x: i32,
+    y: i32,
+) -> Option<Button> {
+    let size = metrics.button_size();
+    if size <= 0 {
+        return None;
+    }
+
+    let side = i32::from(metrics.side.max(1));
+    let top = i32::from(metrics.side);
+    if y < top || y >= top + size {
+        return None;
+    }
+
+    let mut button_x = i32::from(frame_width) - i32::from(metrics.side) - size;
+    for button in buttons {
+        if x >= button_x && x < button_x + size {
+            return Some(*button);
+        }
+        button_x -= size + side;
+    }
+
+    None
 }
 
 /// Draw a complete frame into the frame window.
@@ -116,28 +156,30 @@ pub fn draw_frame(
     }
 
     // Button strip on the right, right to left, in the order the config lists.
-    let button_size = metrics.title_height.saturating_sub(2 * metrics.side.max(1));
-    let mut button_x = i32::from(width) - i32::from(metrics.side) - i32::from(button_size);
+    let button_size = metrics.button_size();
+    let mut button_x = i32::from(width) - i32::from(metrics.side) - button_size;
 
-    for button in buttons {
-        let name = match button {
-            Button::Close => "button-close",
-            Button::Maximize => "button-maximize",
-            Button::Minimize => "button-minimize",
-        };
+    if button_size > 0 {
+        for button in buttons {
+            let name = match button {
+                Button::Close => "button-close",
+                Button::Maximize => "button-maximize",
+                Button::Minimize => "button-minimize",
+            };
 
-        if let Some(image) = theme.image(name, button_size, button_size) {
-            let colour = if focused { 1.0 } else { 0.55 };
-            blit(
-                &mut canvas,
-                &image,
-                button_x,
-                i32::from(metrics.side),
-                colour,
-            );
+            if let Some(image) = theme.image(name, button_size as u16, button_size as u16) {
+                let colour = if focused { 1.0 } else { 0.55 };
+                blit(
+                    &mut canvas,
+                    &image,
+                    button_x,
+                    i32::from(metrics.side),
+                    colour,
+                );
+            }
+
+            button_x -= button_size + i32::from(metrics.side.max(1));
         }
-
-        button_x -= i32::from(button_size) + i32::from(metrics.side.max(1));
     }
 
     if show_title && !client.title.is_empty() && metrics.title_height > 0 {
@@ -249,5 +291,49 @@ pub fn blit(target: &mut Raster, source: &Raster, x: i32, y: i32, opacity: f32) 
             target.data[dst_at + 3] =
                 (u32::from(sa) + u32::from(target.data[dst_at + 3]) * inv / 255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metrics() -> DecorMetrics {
+        DecorMetrics {
+            title_height: 30,
+            side: 1,
+            bottom: 1,
+            radius: 0,
+        }
+    }
+
+    #[test]
+    fn buttons_are_hit_right_to_left() {
+        let buttons = [Button::Close, Button::Maximize, Button::Minimize];
+        let width = 200;
+        let metrics = metrics();
+
+        assert_eq!(
+            button_at(metrics, &buttons, width, 180, 10),
+            Some(Button::Close)
+        );
+        assert_eq!(
+            button_at(metrics, &buttons, width, 150, 10),
+            Some(Button::Maximize)
+        );
+        assert_eq!(
+            button_at(metrics, &buttons, width, 120, 10),
+            Some(Button::Minimize)
+        );
+    }
+
+    #[test]
+    fn the_client_area_is_not_a_button() {
+        let buttons = [Button::Close, Button::Maximize, Button::Minimize];
+        let metrics = metrics();
+
+        assert_eq!(button_at(metrics, &buttons, 200, 180, 0), None);
+        assert_eq!(button_at(metrics, &buttons, 200, 180, 30), None);
+        assert_eq!(button_at(metrics, &buttons, 200, 40, 10), None);
     }
 }

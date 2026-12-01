@@ -189,11 +189,15 @@ impl Theme {
 
     /// Shapes drawn in code, used when the theme has no SVG for something.
     fn draw_fallback(&self, name: &str, raster: &mut Raster) {
+        if matches!(name, "button-close" | "button-maximize" | "button-minimize") {
+            self.draw_button_glyph(name, raster);
+            return;
+        }
+
         let (colour, radius) = match name {
             "bar" => (self.bar_background, 0),
             "menu" => (self.menu_background, self.corner_radius),
             "title" => (self.bar_background, self.corner_radius),
-            "button-close" | "button-maximize" | "button-minimize" => (self.bar_foreground, 0),
             _ => (self.bar_background, 0),
         };
 
@@ -225,6 +229,69 @@ impl Theme {
             &path,
             &paint,
             tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+
+    /// A close, maximise or minimise glyph drawn as strokes, so the buttons are
+    /// still readable without a theme installed. The old fallback filled the
+    /// whole button with the foreground colour, which looked like three grey
+    /// squares.
+    fn draw_button_glyph(&self, name: &str, raster: &mut Raster) {
+        let Some(mut pixmap) = raster.pixmap() else {
+            return;
+        };
+
+        let width = pixmap.width() as f32;
+        let height = pixmap.height() as f32;
+        let short = width.min(height);
+        let inset = (short * 0.30).max(2.0);
+        let (x0, y0) = (inset, inset);
+        let (x1, y1) = (width - inset, height - inset);
+
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color(self.bar_foreground.to_tiny());
+        paint.anti_alias = true;
+
+        let stroke = tiny_skia::Stroke {
+            width: (short * 0.09).max(1.0),
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+
+        let mut builder = tiny_skia::PathBuilder::new();
+        match name {
+            "button-close" => {
+                builder.move_to(x0, y0);
+                builder.line_to(x1, y1);
+                builder.move_to(x1, y0);
+                builder.line_to(x0, y1);
+            }
+            "button-minimize" => {
+                let y = (y0 + y1) / 2.0;
+                builder.move_to(x0, y);
+                builder.line_to(x1, y);
+            }
+            "button-maximize" => {
+                builder.move_to(x0, y0);
+                builder.line_to(x1, y0);
+                builder.line_to(x1, y1);
+                builder.line_to(x0, y1);
+                builder.close();
+            }
+            _ => return,
+        }
+
+        let Some(path) = builder.finish() else {
+            return;
+        };
+
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
             tiny_skia::Transform::identity(),
             None,
         );
@@ -268,7 +335,20 @@ fn resolve_theme_dir(name: &str) -> Option<PathBuf> {
     } else if let Some(home) = std::env::var_os("HOME") {
         roots.push(PathBuf::from(home).join(".local/share/maverick/themes"));
     }
+    roots.push(PathBuf::from("/usr/local/share/maverick/themes"));
     roots.push(PathBuf::from("/usr/share/maverick/themes"));
+
+    // Running straight from a checkout (`target/release/maverick`) should use
+    // the SVGs in `themes/` without an install step. An installed binary hits
+    // the `../share` candidate or the system paths above.
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        for relative in ["themes", "../../themes", "../share/maverick/themes"] {
+            roots.push(exe_dir.join(relative));
+        }
+    }
 
     for root in roots {
         let dir = root.join(name);

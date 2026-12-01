@@ -55,7 +55,7 @@ pub const CATALOGUE: &[Plugin] = &[
     Plugin {
         name: "spacer",
         slot: Slot::Bar,
-        description: "separates left and right groups",
+        description: "a flexible gap; two of them centre the group between them",
         planned: false,
     },
     Plugin {

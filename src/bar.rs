@@ -11,6 +11,7 @@
 //! the bar from holding a reference back into the WM.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +33,8 @@ const PADDING: f64 = 8.0;
 const GLYPH: f64 = 16.0;
 /// How many launcher rows are shown at once.
 const MENU_ROWS: usize = 10;
+/// `strftime` format used by the clock when the config does not name one.
+const DEFAULT_CLOCK_FORMAT: &str = "%a %d %b %H:%M";
 
 pub trait Module {
     fn name(&self) -> &'static str;
@@ -101,8 +104,14 @@ pub struct Bar {
     scale: f64,
     modules: Vec<Box<dyn Module>>,
     /// Width each module got in the last layout, so hit testing and drawing
-    /// agree even for content-sized modules.
+    /// agree even for content-sized modules. A spacer stores the gap it
+    /// absorbed, not the zero it measured.
     widths: Vec<u16>,
+    /// Left edge of each module in the last layout. The centre group is not a
+    /// sum of the widths before it, so the offsets have to be kept explicitly.
+    positions: Vec<i32>,
+    /// The `strftime` format the clock is rendered with.
+    clock_format: String,
     menu: Option<Menu>,
     /// The focused application's menu bar, and the model behind it.
     appmenu: AppMenuState,
@@ -182,6 +191,7 @@ impl Bar {
 
         let modules = build_modules(&wm.config);
         let count = modules.len();
+        let bar_clock_format = clock_format(wm.config.bar.module_options.get("clock"));
 
         let mut bar = Self {
             window,
@@ -190,6 +200,8 @@ impl Bar {
             scale,
             modules,
             widths: vec![0; count],
+            positions: vec![0; count],
+            clock_format: bar_clock_format,
             menu: None,
             appmenu: AppMenuState::new(),
             popup: None,
@@ -302,6 +314,39 @@ impl Bar {
 
     pub fn launcher_open(&self) -> bool {
         self.menu.is_some()
+    }
+
+    /// The launcher window, when it is open.
+    pub fn menu_window(&self) -> Option<Window> {
+        self.menu.as_ref().map(|menu| menu.window)
+    }
+
+    /// Follow the pointer over the launcher. Returns true when it repainted.
+    pub fn menu_hover(&mut self, wm: &mut Wm, window: Window, y: i32) -> Result<bool> {
+        let Some(menu) = self.menu.as_mut() else {
+            return Ok(false);
+        };
+
+        if menu.window != window || !menu.hover(y) {
+            return Ok(false);
+        }
+
+        self.paint(wm)?;
+        Ok(true)
+    }
+
+    /// The pointer left the launcher: clear the highlight.
+    pub fn menu_leave(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
+        let Some(menu) = self.menu.as_mut() else {
+            return Ok(false);
+        };
+
+        if menu.window != window || !menu.leave() {
+            return Ok(false);
+        }
+
+        self.paint(wm)?;
+        Ok(true)
     }
 
     /// Open or close the launcher. The desktop index is built here, on request,
@@ -530,7 +575,7 @@ impl Bar {
 
         let stale = self
             .last_paint
-            .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(5))
+            .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(30))
             .unwrap_or(true);
 
         if dirty || stale {
@@ -558,7 +603,7 @@ impl Bar {
         }
 
         if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
-            let command = self.menu.as_mut().and_then(|menu| menu.click(x));
+            let command = self.menu.as_mut().and_then(|menu| menu.click(y));
             if let Some(command) = command {
                 self.close_launcher(&wm.x11);
                 let _ = std::process::Command::new("sh")
@@ -578,7 +623,7 @@ impl Bar {
 
         let context = wm.bar_context();
         let glyphs = self.rasterise_glyphs(&mut wm.theme);
-        let clock = current_clock();
+        let clock = current_clock(&self.clock_format);
 
         let ctx = ModuleCtx {
             text: &wm.text,
@@ -603,15 +648,12 @@ impl Bar {
                 wm.focus_workspace(index);
             }
             Some(ClickAction::OpenAppMenu { entry, offset }) => {
-                // The button's left edge on the screen: everything to its left
-                // in the bar, plus its offset inside the module.
-                let before: i32 = self.widths[..index]
-                    .iter()
-                    .map(|width| i32::from(*width))
-                    .sum();
+                // The button's left edge on the screen: the module's offset in
+                // the bar, plus its offset inside the module.
+                let left = self.positions.get(index).copied().unwrap_or(0);
 
                 let anchor = (
-                    i32::from(self.geometry.0) + before + offset,
+                    i32::from(self.geometry.0) + left + offset,
                     i32::from(self.geometry.1) + i32::from(self.height_px),
                 );
 
@@ -627,14 +669,12 @@ impl Bar {
     }
 
     fn hit_test(&self, x: i32) -> Option<(usize, i32, u16)> {
-        let mut cursor = 0i32;
-
         for (index, width) in self.widths.iter().enumerate() {
+            let left = self.positions.get(index).copied().unwrap_or(0);
             let width_i32 = i32::from(*width);
-            if x >= cursor && x < cursor + width_i32 {
-                return Some((index, x - cursor, *width));
+            if x >= left && x < left + width_i32 {
+                return Some((index, x - left, *width));
             }
-            cursor += width_i32;
         }
 
         None
@@ -684,7 +724,7 @@ impl Bar {
 
         let context = wm.bar_context();
         let glyphs = self.rasterise_glyphs(&mut wm.theme);
-        let clock = current_clock();
+        let clock = current_clock(&self.clock_format);
 
         let ctx = ModuleCtx {
             text: &wm.text,
@@ -698,14 +738,23 @@ impl Bar {
             appmenu: &self.appmenu.entries,
         };
 
-        let mut cursor = 0i32;
         self.widths.resize(self.modules.len(), 0);
 
         for (index, module) in self.modules.iter().enumerate() {
-            let wanted = module.measure(&ctx);
-            self.widths[index] = wanted;
-            module.draw(&ctx, &mut canvas, cursor, wanted);
-            cursor += i32::from(wanted);
+            self.widths[index] = module.measure(&ctx);
+        }
+
+        let spacers: Vec<bool> = self
+            .modules
+            .iter()
+            .map(|module| module.name() == "spacer")
+            .collect();
+
+        self.positions = layout_modules(&mut self.widths, &spacers, i32::from(width));
+
+        for (index, module) in self.modules.iter().enumerate() {
+            let x = self.positions[index];
+            module.draw(&ctx, &mut canvas, x, self.widths[index]);
         }
 
         wm.x11.put_rgba(
@@ -745,6 +794,98 @@ fn output_scale(wm: &Wm, output_index: usize) -> f64 {
 
 fn scaled_height(logical: u16, scale: f64) -> u16 {
     ((f64::from(logical) * scale).round() as u16).max(8)
+}
+
+/// Place the modules along the bar.
+///
+/// A spacer is a flexible gap, not a zero-width module. One spacer pushes
+/// everything after it to the right edge. Two or more spacers put the group
+/// between the first and the last one at the exact centre of the bar, and the
+/// group after the last one at the right edge. That is enough to describe the
+/// usual left / centre / right layout without a second config key.
+///
+/// The widths of the spacer modules are rewritten to the gaps they absorbed,
+/// so hit testing uses the same geometry as drawing.
+fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i32> {
+    let count = widths.len();
+    let mut positions = vec![0i32; count];
+    if count == 0 {
+        return positions;
+    }
+
+    let spacer_indices: Vec<usize> = (0..count)
+        .filter(|&index| spacers.get(index).copied().unwrap_or(false))
+        .collect();
+
+    let sum = |start: usize, end: usize, widths: &[u16]| -> i32 {
+        (start..end).map(|index| i32::from(widths[index])).sum()
+    };
+
+    match spacer_indices.as_slice() {
+        [] => {
+            let mut x = 0;
+            for index in 0..count {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+        }
+        [spacer] => {
+            let mut x = 0;
+            for index in 0..*spacer {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+            let left_end = x;
+
+            let right_width = sum(spacer + 1, count, widths);
+            let right_start = (bar_width - right_width).max(left_end);
+
+            positions[*spacer] = left_end;
+            widths[*spacer] = (right_start - left_end).max(0) as u16;
+
+            let mut x = right_start;
+            for index in spacer + 1..count {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+        }
+        _ => {
+            let first = spacer_indices[0];
+            let last = *spacer_indices.last().unwrap();
+
+            let mut x = 0;
+            for index in 0..first {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+            let left_end = x;
+
+            let centre_width = sum(first + 1, last, widths);
+            let right_width = sum(last + 1, count, widths);
+            let centre_start = ((bar_width - centre_width) / 2).max(left_end);
+            let right_start = (bar_width - right_width).max(centre_start + centre_width);
+
+            positions[first] = left_end;
+            widths[first] = (centre_start - left_end).max(0) as u16;
+
+            let mut x = centre_start;
+            for index in first + 1..last {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+
+            positions[last] = x;
+            widths[last] = (right_start - x).max(0) as u16;
+
+            let mut x = right_start;
+            for index in last + 1..count {
+                positions[index] = x;
+                x += i32::from(widths[index]);
+            }
+        }
+    }
+
+    positions
 }
 
 /// Build the module list from the config, in the configured order.
@@ -1242,22 +1383,14 @@ impl Module for TrayModule {
 
 struct ClockModule {
     last: String,
+    format: String,
 }
 
 impl ClockModule {
-    /// The format is fixed to `%H:%M` for now; the config key is accepted so a
-    /// later version can honour it without a config break.
     fn new(options: Option<&toml::Value>) -> Self {
-        if let Some(format) = options
-            .and_then(|value| value.get("format"))
-            .and_then(|value| value.as_str())
-            && format != "%H:%M"
-        {
-            tracing::info!(format, "clock format is not implemented yet, using %H:%M");
-        }
-
         Self {
             last: String::new(),
+            format: clock_format(options),
         }
     }
 }
@@ -1289,7 +1422,7 @@ impl Module for ClockModule {
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
-        let now = current_clock();
+        let now = current_clock(&self.format);
         if now != self.last {
             self.last = now;
             return true;
@@ -1298,9 +1431,20 @@ impl Module for ClockModule {
     }
 }
 
-/// Local time. `localtime_r` rather than a timezone crate: the format is fixed,
-/// and one libc call is cheaper than a dependency.
-fn current_clock() -> String {
+/// The `strftime` format the clock uses, from `[bar.module_options.clock]`.
+fn clock_format(options: Option<&toml::Value>) -> String {
+    options
+        .and_then(|value| value.get("format"))
+        .and_then(|value| value.as_str())
+        .filter(|format| !format.is_empty())
+        .unwrap_or(DEFAULT_CLOCK_FORMAT)
+        .to_string()
+}
+
+/// Local time, formatted with `strftime` so the date and the time share one
+/// config key. `localtime_r` rather than a timezone crate: one libc call is
+/// cheaper than a dependency and honours the user's locale.
+fn current_clock(format: &str) -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as libc::time_t)
@@ -1312,7 +1456,25 @@ fn current_clock() -> String {
         return String::new();
     }
 
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    let Ok(format) = CString::new(format) else {
+        return String::new();
+    };
+
+    let mut buffer = [0u8; 128];
+    let len = unsafe {
+        libc::strftime(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            format.as_ptr(),
+            &tm,
+        )
+    };
+
+    if len == 0 {
+        return String::new();
+    }
+
+    String::from_utf8_lossy(&buffer[..len]).into_owned()
 }
 
 // ------------------------------------------------------------------ launcher
@@ -1321,7 +1483,9 @@ struct Menu {
     window: Window,
     entries: Vec<crate::desktop::DesktopEntry>,
     filtered: Vec<usize>,
-    selected: usize,
+    /// The highlighted row. `None` means nothing is highlighted, which is what
+    /// the menu shows until the pointer is over a row or the keyboard moves.
+    selected: Option<usize>,
     query: String,
     scale: f64,
     geometry: (i16, i16, u16, u16),
@@ -1349,7 +1513,12 @@ impl Menu {
             &CreateWindowAux::new()
                 .background_pixel(0)
                 .override_redirect(1)
-                .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
+                ),
         )?;
 
         x11.set_cardinals(window, x11.atoms.maverick_launcher, &[1])?;
@@ -1364,7 +1533,7 @@ impl Menu {
             window,
             entries,
             filtered,
-            selected: 0,
+            selected: None,
             query: String::new(),
             scale,
             geometry,
@@ -1381,7 +1550,7 @@ impl Menu {
             .map(|(index, _)| index)
             .take(MENU_ROWS)
             .collect();
-        self.selected = 0;
+        self.selected = None;
     }
 
     fn handle_key(&mut self, keycode: u8, ch: Option<char>) -> MenuKey {
@@ -1398,13 +1567,17 @@ impl Menu {
             }
             // Up
             111 => {
-                self.selected = self.selected.saturating_sub(1);
+                self.selected = Some(self.selected.map_or(0, |row| row.saturating_sub(1)));
                 MenuKey::Changed
             }
             // Down
             116 => {
                 if !self.filtered.is_empty() {
-                    self.selected = (self.selected + 1).min(self.filtered.len() - 1);
+                    let next = match self.selected {
+                        None => 0,
+                        Some(row) => (row + 1).min(self.filtered.len() - 1),
+                    };
+                    self.selected = Some(next);
                 }
                 MenuKey::Changed
             }
@@ -1422,22 +1595,39 @@ impl Menu {
     }
 
     fn selected_command(&self) -> Option<String> {
-        let index = *self.filtered.get(self.selected)?;
+        let index = *self.filtered.get(self.selected.unwrap_or(0))?;
         self.entries.get(index).map(|entry| entry.exec.clone())
     }
 
-    fn click(&mut self, y: i32) -> Option<String> {
+    /// Row under a y coordinate inside the menu, excluding the search field.
+    fn row_at(&self, y: i32) -> Option<usize> {
         let row_height = (22.0 * self.scale).round() as i32;
         if y < row_height {
             return None;
         }
 
         let row = (y / row_height - 1).max(0) as usize;
-        if row >= self.filtered.len() {
-            return None;
-        }
+        (row < self.filtered.len()).then_some(row)
+    }
 
+    /// Follow the pointer. Returns true when the highlight moved.
+    fn hover(&mut self, y: i32) -> bool {
+        let row = self.row_at(y);
+        let changed = row != self.selected;
         self.selected = row;
+        changed
+    }
+
+    /// The pointer left the menu: nothing is highlighted until it comes back.
+    fn leave(&mut self) -> bool {
+        let changed = self.selected.is_some();
+        self.selected = None;
+        changed
+    }
+
+    fn click(&mut self, y: i32) -> Option<String> {
+        let row = self.row_at(y)?;
+        self.selected = Some(row);
         self.selected_command()
     }
 
@@ -1478,7 +1668,7 @@ impl Menu {
             let y = (row as i32 + 1) * row_height;
             let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
 
-            let colour = if row == self.selected {
+            let colour = if self.selected == Some(row) {
                 theme.accent
             } else {
                 theme.menu_foreground
@@ -1495,5 +1685,43 @@ impl Menu {
         }
 
         canvas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::layout_modules;
+
+    #[test]
+    fn two_spacers_centre_the_middle_group() {
+        let mut widths = vec![50, 0, 40, 0, 20];
+        let spacers = [false, true, false, true, false];
+
+        let positions = layout_modules(&mut widths, &spacers, 200);
+
+        assert_eq!(positions, vec![0, 50, 80, 120, 180]);
+        assert_eq!(widths, vec![50, 30, 40, 60, 20]);
+    }
+
+    #[test]
+    fn one_spacer_pushes_the_right_group_to_the_edge() {
+        let mut widths = vec![50, 0, 20];
+        let spacers = [false, true, false];
+
+        let positions = layout_modules(&mut widths, &spacers, 200);
+
+        assert_eq!(positions, vec![0, 50, 180]);
+        assert_eq!(widths, vec![50, 130, 20]);
+    }
+
+    #[test]
+    fn no_spacer_is_sequential() {
+        let mut widths = vec![50, 40];
+        let spacers = [false, false];
+
+        let positions = layout_modules(&mut widths, &spacers, 200);
+
+        assert_eq!(positions, vec![0, 50]);
+        assert_eq!(widths, vec![50, 40]);
     }
 }
