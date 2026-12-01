@@ -181,7 +181,10 @@ echo "   _NET_CLIENT_LIST: ${client_list#*= }"
 bar_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick bar"')
 dock_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick dock"')
 # Count connected outputs from the plain query, which xrandr always supports.
-output_count=$(xrandr --query 2>/dev/null | grep -c ' connected')
+# Xvfb can report none at all, in which case the WM synthesises one output over
+# the root and one bar for it -- so the expectation is at least one.
+output_count=$(xrandr --query 2>/dev/null | grep -c ' connected' || true)
+[ "$output_count" -ge 1 ] || output_count=1
 
 echo "   outputs=$output_count bars=$bar_count docks=$dock_count"
 [ "$bar_count" = "$output_count" ] \
