@@ -20,12 +20,22 @@ So the `appmenu` module renders an entry list that is currently always empty. A
 D-Bus provider is the only real path, and even then most modern applications
 will not populate it. This is a property of the ecosystem, not of this WM.
 
-### System tray
+### System tray: XEmbed
 
-`tray` is XEmbed-shaped (`_NET_SYSTEM_TRAY_S0`) and reserves layout width, but
-the selection ownership and icon reparenting are not wired up yet. Modern
-applications use StatusNotifierItem over D-Bus, which is a separate
-implementation and is listed as `planned` in the plugin catalogue.
+StatusNotifierItem over D-Bus is implemented (see below). The old XEmbed tray
+(`_NET_SYSTEM_TRAY_S0`), which GTK2-era applications still use, is not: those
+applications will not show an icon. Modern toolkits all speak SNI, so this
+affects a shrinking set of programs.
+
+### System tray: StatusNotifierItem limits
+
+The watcher re-reads each item's properties on a timer rather than subscribing to
+`PropertiesChanged`, and it does not open the item's `Menu` object: a right click
+sends `ContextMenu` and the item positions its own menu, which works for
+libdbusmenu-based items but means the WM never renders the menu itself.
+
+Only the `Activate`, `SecondaryActivate` and `ContextMenu` calls are made. `Scroll`
+is not, so scrolling on a tray icon does nothing.
 
 ### Clock format
 
@@ -75,10 +85,11 @@ screen. The server underneath is the one that knows.
 
 ### Resize synchronisation
 
-`_NET_WM_SYNC_REQUEST` is advertised in `_NET_SUPPORTED` but the counter is not
-driven: `_NET_WM_SYNC_REQUEST_COUNTER` handling is not implemented. A client that
-relies on it gets an unacknowledged request. Either implement the counter or stop
-advertising it; the latter is the honest short-term fix.
+Implemented in `src/sync.rs`: the first counter of
+`_NET_WM_SYNC_REQUEST_COUNTER` drives an alarm, and the resize is applied when
+the client answers. What is missing is the timeout: if a client never answers,
+the window stays at its old size forever. A timer that falls back to resizing
+directly after a second is the fix, and it is not there yet.
 
 ## Implementation notes worth knowing
 

@@ -23,10 +23,25 @@ and Qt builds read, so the desktop chrome and the applications agree.
 size; text is rasterised the same way. Nothing is a stretched bitmap, which is
 what makes fractional scales look right instead of fuzzy.
 
+**The system tray speaks D-Bus, and that dependency is optional.** Tray icons
+come from `org.kde.StatusNotifierItem`, which is what GTK3, Qt and Electron all
+publish. `zbus` is pulled in only by the `tray` feature:
+
+```toml
+[features]
+default = ["tray"]
+tray = ["dep:zbus"]
+```
+
+Build with `--no-default-features` and the binary has no D-Bus dependency at
+all; the tray module reports no items and nothing else changes.
+
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release                      # with the D-Bus tray
+cargo build --release --no-default-features  # without any D-Bus dependency
+cargo test
 ```
 
 ## Run
@@ -53,7 +68,13 @@ outer_gap = 6
 
 [bar]
 height = 28                   # logical pixels
-modules = ["appmenu", "launcher", "workspaces", "spacer", "status", "tray", "clock"]
+modules = ["start", "appmenu", "workspaces", "spacer", "status", "tray", "clock"]
+
+# The bottom dock: pinned applications and open windows, with icons.
+[dock]
+height = 56
+icon_size = 40
+pinned = ["foot", "thunar", "firefox"]
 
 [decorations]
 title_height = 30
@@ -96,6 +117,19 @@ blurs them is whatever compositor is running underneath.
 
 * [`docs/DESIGN.md`](docs/DESIGN.md) — architecture and the reasoning behind it
 * [`docs/GAPS.md`](docs/GAPS.md) — what is not implemented, and why
+
+## What is in the box
+
+| | |
+|---|---|
+| stacking and tiling | per workspace, `super+space` toggles |
+| top bar | start button, app menu, workspaces, status, tray, clock |
+| bottom dock | pinned and running applications, icons, click to focus or minimize |
+| decorations | SVG titlebar, rounded corners, configurable height and buttons |
+| per-output scale | from the RandR `DPI` property, 96 = 1x |
+| system tray | StatusNotifierItem over D-Bus, optional |
+| resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
+| EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
 
 ## Licence
 
