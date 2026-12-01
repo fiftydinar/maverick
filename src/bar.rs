@@ -73,6 +73,9 @@ pub struct ModuleCtx<'a> {
     pub scale: f64,
     pub height: i32,
     pub clock: String,
+    /// Which mouse button started the click, for modules that have more than
+    /// one action per item.
+    pub tray_button: crate::tray::TrayClick,
     /// Theme assets rasterised this frame, so modules that only hold `&Theme`
     /// can still draw them. Rasterising needs `&mut Theme` and happens once in
     /// [`Bar::paint`].
@@ -297,7 +300,13 @@ impl Bar {
         Ok(())
     }
 
-    pub fn click(&mut self, wm: &mut Wm, window: Window, x: i32) -> Result<()> {
+    pub fn click(
+        &mut self,
+        wm: &mut Wm,
+        window: Window,
+        x: i32,
+        button: crate::tray::TrayClick,
+    ) -> Result<()> {
         if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
             let command = self.menu.as_mut().and_then(|menu| menu.click(x));
             if let Some(command) = command {
@@ -325,6 +334,7 @@ impl Bar {
             scale: self.scale,
             height: i32::from(self.height_px),
             clock,
+            tray_button: button,
             glyphs: &glyphs,
         };
 
@@ -411,6 +421,7 @@ impl Bar {
             scale: self.scale,
             height: i32::from(height),
             clock,
+            tray_button: crate::tray::TrayClick::Activate,
             glyphs: &glyphs,
         };
 
@@ -894,7 +905,16 @@ impl Module for TrayModule {
             return None;
         }
 
-        self.host.click(index, crate::tray::TrayClick::Activate);
+        // Left activates, middle asks for the secondary action, right opens the
+        // item's own menu. All three are the item's decision; the bar only
+        // reports which button was used.
+        let click = match ctx.tray_button {
+            crate::tray::TrayClick::SecondaryActivate => crate::tray::TrayClick::SecondaryActivate,
+            crate::tray::TrayClick::ContextMenu => crate::tray::TrayClick::ContextMenu,
+            crate::tray::TrayClick::Activate => crate::tray::TrayClick::Activate,
+        };
+
+        self.host.click(index, click);
         None
     }
 

@@ -1460,8 +1460,16 @@ impl Wm {
         }
 
         if on_bar {
+            // Buttons 1, 2 and 3 map onto the three SNI actions: activate,
+            // secondary activate, and the item's own context menu.
+            let button = match event.detail {
+                2 => crate::tray::TrayClick::SecondaryActivate,
+                3 => crate::tray::TrayClick::ContextMenu,
+                _ => crate::tray::TrayClick::Activate,
+            };
+
             if let Some(mut bar) = self.bar.take() {
-                let result = bar.click(self, event.event, i32::from(event.event_x));
+                let result = bar.click(self, event.event, i32::from(event.event_x), button);
                 self.bar = Some(bar);
                 if let Err(err) = result {
                     tracing::warn!(%err, "bar click failed");

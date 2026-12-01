@@ -125,10 +125,6 @@ impl TrayHost {
 
         clicks.push((id, click));
     }
-
-    pub fn available(&self) -> bool {
-        true
-    }
 }
 
 fn run(shared: Arc<Mutex<Shared>>) -> Result<()> {

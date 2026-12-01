@@ -41,8 +41,4 @@ impl TrayHost {
     }
 
     pub fn click(&self, _index: usize, _click: TrayClick) {}
-
-    pub fn available(&self) -> bool {
-        false
-    }
 }
