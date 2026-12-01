@@ -9,11 +9,15 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 fn intern(conn: &RustConnection, name: &str) -> Result<u32> {
-    conn.intern_atom(false, name.as_bytes())
-        .with_context(|| format!("cannot intern atom {name}"))?
+    let cookie = conn
+        .intern_atom(false, name.as_bytes())
+        .with_context(|| format!("cannot intern atom {name}"))?;
+
+    let reply = cookie
         .reply()
-        .with_context(|| format!("cannot intern atom {name}"))?
-        .atom
+        .with_context(|| format!("cannot intern atom {name}"))?;
+
+    Ok(reply.atom)
 }
 
 macro_rules! atoms {
