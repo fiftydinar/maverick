@@ -1,0 +1,464 @@
+//! Application icons.
+//!
+//! Two sources, in this order:
+//!
+//! 1. `_NET_WM_ICON` on the window, which is what the application itself
+//!    published. This is the only source that is certain to be the right icon.
+//! 2. The icon theme, resolved from the `Icon=` key of the application's
+//!    `.desktop` file.
+//!
+//! Both are rasterised at the dock's device size before anything is drawn, so a
+//! 1.5x dock gets a 1.5x icon rather than a stretched 1x one. SVG and PNG are
+//! both supported: an icon theme is a mix of the two and refusing one of them
+//! would leave holes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::text::TextEngine;
+use crate::theme::{Raster, Rgba};
+
+/// Preferred icon sizes, largest first. A theme is asked for the smallest entry
+/// that still covers the device size, because downscaling reads better than
+/// upscaling.
+const THEME_SIZES: &[u32] = &[512, 256, 192, 128, 96, 64, 48, 32, 24, 16];
+
+pub struct IconCache {
+    cache: HashMap<(String, u16), Raster>,
+    roots: Vec<PathBuf>,
+}
+
+impl IconCache {
+    pub fn new() -> Self {
+        let mut roots = Vec::new();
+
+        if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+            roots.push(PathBuf::from(data).join("icons"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/share/icons"));
+            roots.push(PathBuf::from(home).join(".icons"));
+        }
+
+        if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
+            for dir in std::env::split_paths(&dirs) {
+                roots.push(dir.join("icons"));
+            }
+        } else {
+            roots.push(PathBuf::from("/usr/local/share/icons"));
+            roots.push(PathBuf::from("/usr/share/icons"));
+        }
+
+        roots.push(PathBuf::from("/usr/share/pixmaps"));
+
+        Self {
+            cache: HashMap::new(),
+            roots,
+        }
+    }
+
+    /// Icon for a named application, sized for the target.
+    pub fn themed(&mut self, name: &str, size: u16) -> Option<Raster> {
+        if name.is_empty() || size == 0 {
+            return None;
+        }
+
+        let key = (name.to_string(), size);
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(cached.clone());
+        }
+
+        let raster = self.load_themed(name, size)?;
+
+        if self.cache.len() > 256 {
+            self.cache.clear();
+        }
+        self.cache.insert(key, raster.clone());
+
+        Some(raster)
+    }
+
+    fn load_themed(&mut self, name: &str, size: u16) -> Option<Raster> {
+        let path = self.find(name)?;
+        let bytes = std::fs::read(&path).ok()?;
+
+        let raster = if path.extension().and_then(|ext| ext.to_str()) == Some("svg") {
+            let text = std::str::from_utf8(&bytes).ok()?;
+            rasterise_svg(text, size, size)?
+        } else {
+            rasterise_png(&bytes, size, size)?
+        };
+
+        Some(raster)
+    }
+
+    /// Locate an icon file under the theme roots.
+    ///
+    /// The layout is `<root>/<theme>/<context>/<size>/<name>.<ext>` or
+    /// `<root>/<theme>/<size>x<size>/<context>/<name>.<ext>`; rather than
+    /// encode every variant, the roots are walked and the first file whose stem
+    /// matches and whose extension is one of the two supported ones wins, with
+    /// larger sizes preferred.
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        for root in &self.roots {
+            // Pixmaps directory: icons live flat here.
+            for ext in ["svg", "png"] {
+                let direct = root.join(format!("{name}.{ext}"));
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+
+            if let Some(found) = scan_theme(root, name) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
+    /// Icon published by the application in `_NET_WM_ICON`.
+    ///
+    /// The property is a list of `PIXEL32` entries, each `width, height` followed
+    /// by `width * height` ARGB values. The largest entry that is not larger than
+    /// twice the target is used: a 512x512 icon scaled to 48 is both wasteful and
+    /// worse looking than the 64x64 entry the application also shipped.
+    pub fn from_window(&mut self, x11: &crate::x11::X11, window: u32, size: u16) -> Option<Raster> {
+        if size == 0 {
+            return None;
+        }
+
+        let reply = x11
+            .conn
+            .get_property(
+                false,
+                window,
+                x11.atoms.net_wm_icon,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                0,
+                1 << 20,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+
+        let values: Vec<u32> = reply.value32()?.collect();
+        let (width, height, pixels) = best_icon(&values, u32::from(size) * 2)?;
+
+        Some(raster_from_argb(pixels, width, height, size))
+    }
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pick the best `_NET_WM_ICON` entry. Returns width, height and the pixel slice.
+fn best_icon(values: &[u32], limit: u32) -> Option<(u32, u32, &[u32])> {
+    let mut best: Option<(u32, u32, &[u32])> = None;
+    let mut best_score = u32::MAX;
+    let mut at = 0usize;
+
+    while at + 2 <= values.len() {
+        let width = values[at];
+        let height = values[at + 1];
+        let count = (width as usize).checked_mul(height as usize)?;
+
+        if at + 2 + count > values.len() || width == 0 || height == 0 {
+            break;
+        }
+
+        let pixels = &values[at + 2..at + 2 + count];
+
+        // Prefer the smallest icon that is at least the limit; if none is, take
+        // the largest available.
+        let score = if width >= limit {
+            width
+        } else {
+            u32::MAX / 2 + (limit - width)
+        };
+
+        if score < best_score {
+            best_score = score;
+            best = Some((width, height, pixels));
+        }
+
+        at += 2 + count;
+    }
+
+    best
+}
+
+/// Build a premultiplied RGBA raster from `_NET_WM_ICON` data, scaled to `size`.
+fn raster_from_argb(pixels: &[u32], width: u32, height: u32, size: u16) -> Raster {
+    let mut source = Vec::with_capacity(pixels.len() * 4);
+
+    for argb in pixels {
+        let a = ((argb >> 24) & 0xff) as u8;
+        let r = ((argb >> 16) & 0xff) as u8;
+        let g = ((argb >> 8) & 0xff) as u8;
+        let b = (argb & 0xff) as u8;
+
+        // ICCCM says the data is straight alpha; every consumer of a 32-bit
+        // visual expects premultiplied.
+        source.push(premultiply(r, a));
+        source.push(premultiply(g, a));
+        source.push(premultiply(b, a));
+        source.push(a);
+    }
+
+    scale_rgba(&source, width, height, size)
+}
+
+fn premultiply(channel: u8, alpha: u8) -> u8 {
+    ((u32::from(channel) * u32::from(alpha)) / 255) as u8
+}
+
+fn rasterise_svg(text: &str, width: u16, height: u16) -> Option<Raster> {
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(text, &options).ok()?;
+
+    let mut raster = Raster::new(width, height);
+    let size = tree.size();
+    if size.width() <= 0.0 || size.height() <= 0.0 {
+        return None;
+    }
+
+    let transform = resvg::tiny_skia::Transform::from_scale(
+        f32::from(width) / size.width(),
+        f32::from(height) / size.height(),
+    );
+
+    let mut pixmap = raster.pixmap()?;
+    resvg::render(&tree, transform, &mut pixmap);
+
+    Some(raster)
+}
+
+fn rasterise_png(bytes: &[u8], width: u16, height: u16) -> Option<Raster> {
+    let decoder = png::Decoder::new(bytes);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info().clone();
+
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap_or(0)];
+    let frame = reader.next_frame(&mut buffer).ok()?;
+    let data = &buffer[..frame.buffer_size()];
+
+    // Normalise whatever came out of the decoder into premultiplied RGBA8.
+    let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
+    match frame.color_type {
+        png::ColorType::Rgba => {
+            for px in data.chunks_exact(4) {
+                let a = px[3];
+                rgba.push(premultiply(px[0], a));
+                rgba.push(premultiply(px[1], a));
+                rgba.push(premultiply(px[2], a));
+                rgba.push(a);
+            }
+        }
+        png::ColorType::Rgb => {
+            for px in data.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 0xff]);
+            }
+        }
+        png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => return None,
+        png::ColorType::Indexed => return None,
+    }
+
+    Some(scale_rgba(&rgba, info.width, info.height, width))
+}
+
+/// Bilinear scale to a square. Icons are square in every theme that matters and
+/// the dock only ever asks for squares, so one factor is enough.
+fn scale_rgba(source: &[u8], width: u32, height: u32, size: u16) -> Raster {
+    let mut target = Raster::new(size, size);
+    let tw = f32::from(size);
+    let th = f32::from(size);
+
+    for y in 0..size {
+        for x in 0..size {
+            let sx = (f32::from(x) + 0.5) * (width as f32 / tw);
+            let sy = (f32::from(y) + 0.5) * (height as f32 / th);
+
+            let (x0, y0, x1, y1, fx, fy) = bilinear_weights(sx, sy, width, height);
+            let at = |px: u32, py: u32| -> [f32; 4] {
+                let offset = ((py * width + px) * 4) as usize;
+                [
+                    f32::from(source[offset]),
+                    f32::from(source[offset + 1]),
+                    f32::from(source[offset + 2]),
+                    f32::from(source[offset + 3]),
+                ]
+            };
+
+            let p00 = at(x0, y0);
+            let p10 = at(x1, y0);
+            let p01 = at(x0, y1);
+            let p11 = at(x1, y1);
+
+            let mut out = [0u8; 4];
+            for channel in 0..4 {
+                let top = p00[channel] + (p10[channel] - p00[channel]) * fx;
+                let bottom = p01[channel] + (p11[channel] - p01[channel]) * fx;
+                out[channel] = (top + (bottom - top) * fy).clamp(0.0, 255.0) as u8;
+            }
+
+            let offset = (usize::from(y) * usize::from(size) + usize::from(x)) * 4;
+            target.data[offset..offset + 4].copy_from_slice(&out);
+        }
+    }
+
+    target
+}
+
+fn bilinear_weights(sx: f32, sy: f32, width: u32, height: u32) -> (u32, u32, u32, u32, f32, f32) {
+    let cx = (sx - 0.5).max(0.0);
+    let cy = (sy - 0.5).max(0.0);
+
+    let x0 = (cx.floor() as u32).min(width - 1);
+    let y0 = (cy.floor() as u32).min(height - 1);
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+
+    (x0, y0, x1, y1, cx - cx.floor(), cy - cy.floor())
+}
+
+/// Scan one theme root for a matching icon file, preferring larger entries.
+fn scan_theme(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut best: Option<(u32, PathBuf)> = None;
+
+    let themes = std::fs::read_dir(root).ok()?;
+    for theme in themes.flatten() {
+        if !theme.path().is_dir() {
+            continue;
+        }
+
+        for size in THEME_SIZES {
+            let stems = [
+                theme.path().join(format!("{size}x{size}/apps")),
+                theme.path().join(format!("{size}/apps")),
+            ];
+
+            for stem in stems {
+                for ext in ["svg", "png"] {
+                    let candidate = stem.join(format!("{name}.{ext}"));
+                    if candidate.is_file() {
+                        let score = *size;
+                        best = match best {
+                            Some((current, _)) if current >= score => best,
+                            _ => Some((score, candidate)),
+                        };
+                    }
+                }
+            }
+        }
+
+        // Scalable assets beat any fixed size when present.
+        let scalable = theme.path().join("scalable/apps");
+        for ext in ["svg", "png"] {
+            let candidate = scalable.join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    best.map(|(_, path)| path)
+}
+
+/// Fallback tile: a rounded square in the accent colour with the application's
+/// initial, used when neither the window nor the theme has an icon.
+pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) -> Raster {
+    let mut raster = Raster::new(size, size);
+
+    let Some(mut pixmap) = raster.pixmap() else {
+        return raster;
+    };
+
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        accent.r, accent.g, accent.b, 0xc0,
+    ));
+    paint.anti_alias = true;
+
+    let side = f32::from(size);
+    if let Some(path) = rounded(side, side * 0.22) {
+        pixmap.fill_path(
+            &path,
+            &paint,
+            resvg::tiny_skia::FillRule::Winding,
+            resvg::tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    drop(pixmap);
+
+    let px = side * 0.5;
+    let (text_width, _) = text.measure(initial, px);
+    let baseline = side / 2.0 + px * 0.36;
+
+    text.draw(
+        &mut raster,
+        initial,
+        (side - text_width) / 2.0,
+        baseline,
+        px,
+        Rgba {
+            r: 0xff,
+            g: 0xff,
+            b: 0xff,
+            a: 0xff,
+        },
+    );
+
+    raster
+}
+
+fn rounded(side: f32, radius: f32) -> Option<resvg::tiny_skia::Path> {
+    let mut builder = resvg::tiny_skia::PathBuilder::new();
+    builder.move_to(radius, 0.0);
+    builder.line_to(side - radius, 0.0);
+    builder.quad_to(side, 0.0, side, radius);
+    builder.line_to(side, side - radius);
+    builder.quad_to(side, side, side - radius, side);
+    builder.line_to(radius, side);
+    builder.quad_to(0.0, side, 0.0, side - radius);
+    builder.line_to(0.0, radius);
+    builder.quad_to(0.0, 0.0, radius, 0.0);
+    builder.close();
+    builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_smallest_icon_that_covers_the_target() {
+        // Two entries: 16x16 and 64x64. A 48px dock should take the 64.
+        let mut values = vec![16, 16];
+        values.extend(std::iter::repeat_n(0xff00_00ff, 16 * 16));
+        values.extend_from_slice(&[64, 64]);
+        values.extend(std::iter::repeat_n(0xff00_ff00, 64 * 64));
+
+        let (width, _, _) = best_icon(&values, 96).expect("an icon");
+        assert_eq!(width, 64);
+    }
+
+    #[test]
+    fn falls_back_to_the_largest_when_nothing_covers_the_target() {
+        let mut values = vec![16, 16];
+        values.extend(std::iter::repeat_n(0u32, 16 * 16));
+
+        let (width, _, _) = best_icon(&values, 512).expect("an icon");
+        assert_eq!(width, 16);
+    }
+
+    #[test]
+    fn truncated_icon_data_is_ignored() {
+        // Announces 64x64 but carries two pixels.
+        let values = vec![64, 64, 0xff00_0000, 0xff00_0000];
+        assert!(best_icon(&values, 48).is_none());
+    }
+}

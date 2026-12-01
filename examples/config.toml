@@ -31,11 +31,20 @@ margin = 0
 font = ""
 font_size = 10.0
 # Left to right. Remove a name to remove the module; order is the layout.
-modules = ["appmenu", "launcher", "workspaces", "spacer", "status", "tray", "clock"]
+modules = ["start", "appmenu", "workspaces", "spacer", "status", "tray", "clock"]
 
 [bar.module_options.clock]
 # Reserved; the current build renders %H:%M.
 format = "%H:%M"
+
+# The bottom dock. Pinned entries are desktop ids, application names, or
+# executables; a pinned app that is running shows its window instead of a
+# second icon.
+[dock]
+enabled = true
+height = 56
+icon_size = 40
+pinned = ["foot", "thunar", "firefox"]
 
 [decorations]
 enabled = true

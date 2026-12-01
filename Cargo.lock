@@ -360,6 +360,7 @@ dependencies = [
  "fontdb",
  "fontdue",
  "libc",
+ "png",
  "resvg",
  "serde",
  "toml",

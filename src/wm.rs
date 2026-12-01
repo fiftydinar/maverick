@@ -17,6 +17,7 @@ use crate::bar::Bar;
 use crate::client::{Client, Kind};
 use crate::config::{Config, KeyBinding, LayoutMode};
 use crate::decor::{self, DecorMetrics};
+use crate::dock::Dock;
 use crate::layout::{self, Placement, Rect};
 use crate::text::TextEngine;
 use crate::theme::Theme;
@@ -46,6 +47,7 @@ pub struct Wm {
     pub current_workspace: usize,
     pub focus: Option<Window>,
     pub bar: Option<Bar>,
+    pub dock: Option<Dock>,
 
     keymap: crate::x11::Keymap,
     bindings: Vec<(Keycode, u16, Action)>,
@@ -150,6 +152,7 @@ impl Wm {
             current_workspace: 0,
             focus: None,
             bar: None,
+            dock: None,
             keymap: crate::x11::Keymap::default(),
             bindings: Vec::new(),
             wm_check,
@@ -165,6 +168,11 @@ impl Wm {
         if wm.config.bar.enabled {
             let bar = Bar::new(&mut wm)?;
             wm.bar = Some(bar);
+        }
+
+        if wm.config.dock.enabled {
+            let dock = Dock::new(&mut wm)?;
+            wm.dock = Some(dock);
         }
 
         wm.scan_existing()?;
@@ -483,6 +491,8 @@ impl Wm {
             self.update_client_list();
         }
 
+        self.refresh_dock();
+
         self.x11.flush();
         Ok(())
     }
@@ -605,6 +615,7 @@ impl Wm {
 
         self.arrange_current();
         self.update_client_list();
+        self.refresh_dock();
         self.x11.flush();
     }
 
@@ -647,6 +658,7 @@ impl Wm {
         if let Err(err) = self.redraw_bar() {
             tracing::warn!(%err, "cannot redraw the bar");
         }
+        self.refresh_dock();
 
         self.x11.flush();
     }
@@ -770,16 +782,29 @@ impl Wm {
             };
         };
 
+        // Own surfaces first: the bar and the dock are not clients, so their
+        // reservation is not in `_NET_WM_STRUT_PARTIAL` of anything we manage.
+        let top = self.struts.top + u32::from(self.bar_reserved_top());
+        let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom());
+
         Rect {
             x: output.x + self.struts.left as i16,
-            y: output.y + self.struts.top as i16,
+            y: output.y + top as i16,
             width: output
                 .width
                 .saturating_sub((self.struts.left + self.struts.right) as u16),
-            height: output
-                .height
-                .saturating_sub((self.struts.top + self.struts.bottom) as u16),
+            height: output.height.saturating_sub((top + bottom) as u16),
         }
+    }
+
+    /// Height the bar reserves at the top, in device pixels.
+    fn bar_reserved_top(&self) -> u16 {
+        self.bar.as_ref().map_or(0, |bar| bar.reserved_top())
+    }
+
+    /// Height the dock reserves at the bottom, in device pixels.
+    fn dock_reserved_bottom(&self) -> u16 {
+        self.dock.as_ref().map_or(0, |dock| dock.reserved())
     }
 
     fn work_area(&self) -> Rect {
@@ -892,6 +917,58 @@ impl Wm {
                 height: self.x11.height,
             },
         }
+    }
+
+    /// A dock click: focus a window, or minimize it when it is already focused.
+    fn focus_or_minimize(&mut self, window: Window) {
+        let focused = self.focus == Some(window);
+
+        if focused {
+            // IconicState is the ICCCM way to iconify; the same path a taskbar
+            // uses, and the one that is not gated on focus.
+            self.x11
+                .send_client_message(window, self.x11.atoms.wm_change_state, [3, 0, 0, 0, 0])
+                .ok();
+            self.unmanage_visibility(window, true);
+        } else {
+            self.unmanage_visibility(window, false);
+            self.focus_window(window);
+        }
+
+        self.refresh_dock();
+        self.x11.flush();
+    }
+
+    /// Show or hide a window for the dock and the workspace logic.
+    fn unmanage_visibility(&mut self, window: Window, hide: bool) {
+        let Some(index) = self.clients.iter().position(|c| c.window == window) else {
+            return;
+        };
+
+        self.clients[index].hidden = hide;
+        let outer = self.clients[index].outer();
+
+        if hide {
+            let _ = self.x11.conn.unmap_window(outer);
+        } else {
+            let _ = self.x11.conn.map_window(outer);
+        }
+    }
+
+    /// Recompute what the dock shows and repaint it.
+    fn refresh_dock(&mut self) {
+        let mut dock = match self.dock.take() {
+            Some(dock) => dock,
+            None => return,
+        };
+
+        dock.rebuild(&self.config.dock, self);
+
+        if let Err(err) = dock.paint(self) {
+            tracing::warn!(%err, "cannot paint the dock");
+        }
+
+        self.dock = Some(dock);
     }
 
     fn redraw_bar(&mut self) -> Result<()> {
@@ -1356,6 +1433,32 @@ impl Wm {
             .as_ref()
             .is_some_and(|bar| bar.contains(event.event));
 
+        let on_dock = self
+            .dock
+            .as_ref()
+            .is_some_and(|dock| dock.contains(event.event));
+
+        if on_dock {
+            let click = self
+                .dock
+                .as_mut()
+                .and_then(|dock| dock.click(i32::from(event.event_x)));
+
+            match click {
+                Some(crate::dock::Click::Focus(window)) => self.focus_or_minimize(window),
+                Some(crate::dock::Click::Spawn(command)) => {
+                    let _ = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(command)
+                        .spawn();
+                }
+                None => {}
+            }
+
+            self.x11.flush();
+            return;
+        }
+
         if on_bar {
             if let Some(mut bar) = self.bar.take() {
                 let result = bar.click(self, event.event, i32::from(event.event_x));
@@ -1545,6 +1648,13 @@ impl Wm {
                 tracing::warn!(%err, "cannot resize the bar");
             }
             self.bar = Some(bar);
+        }
+
+        if let Some(mut dock) = self.dock.take() {
+            if let Err(err) = dock.on_outputs_changed(self) {
+                tracing::warn!(%err, "cannot resize the dock");
+            }
+            self.dock = Some(dock);
         }
 
         self.update_struts();

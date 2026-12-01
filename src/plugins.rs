@@ -29,6 +29,12 @@ pub struct Plugin {
 
 pub const CATALOGUE: &[Plugin] = &[
     Plugin {
+        name: "start",
+        slot: Slot::Bar,
+        description: "the start button that opens the launcher",
+        planned: false,
+    },
+    Plugin {
         name: "appmenu",
         slot: Slot::Bar,
         description: "the focused application's own menu bar",
@@ -56,6 +62,12 @@ pub const CATALOGUE: &[Plugin] = &[
         name: "status",
         slot: Slot::Bar,
         description: "Wi-Fi and Bluetooth indicators, only when the hardware exists",
+        planned: false,
+    },
+    Plugin {
+        name: "dock",
+        slot: Slot::Wm,
+        description: "bottom dock with pinned and running applications",
         planned: false,
     },
     Plugin {

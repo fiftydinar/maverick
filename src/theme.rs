@@ -34,7 +34,7 @@ impl Raster {
         }
     }
 
-    fn pixmap(&mut self) -> Option<tiny_skia::PixmapMut<'_>> {
+    pub(crate) fn pixmap(&mut self) -> Option<tiny_skia::PixmapMut<'_>> {
         tiny_skia::PixmapMut::from_bytes(
             &mut self.data,
             u32::from(self.width),

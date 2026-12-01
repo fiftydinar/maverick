@@ -41,6 +41,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+png = "0.18.1"
 
 [profile.release]
 lto = "thin"

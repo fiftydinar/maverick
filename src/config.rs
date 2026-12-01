@@ -18,6 +18,7 @@ pub struct Config {
     pub bar: Bar,
     pub decorations: Decorations,
     pub layouts: Layouts,
+    pub dock: Dock,
     pub keys: Vec<KeyBinding>,
     pub plugins: Plugins,
     pub theme: ThemeConfig,
@@ -130,8 +131,8 @@ impl Default for Bar {
             height: 28,
             margin: 0,
             modules: vec![
+                "start".into(),
                 "appmenu".into(),
-                "launcher".into(),
                 "spacer".into(),
                 "status".into(),
                 "tray".into(),
@@ -180,6 +181,71 @@ pub enum Button {
     Minimize,
     Maximize,
     Close,
+}
+
+/// The bottom dock: pinned applications and open windows.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dock {
+    pub enabled: bool,
+    /// Height in logical pixels, including the inset.
+    pub height: u16,
+    /// Icon edge in logical pixels.
+    pub icon_size: u16,
+    /// Applications that stay in the dock whether or not they are running,
+    /// written as a desktop id, a name, or an executable.
+    pub pinned: Vec<String>,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height: 56,
+            icon_size: 40,
+            pinned: Vec::new(),
+        }
+    }
+}
+
+/// A pinned dock entry, after the desktop file behind it was resolved.
+#[derive(Debug, Clone)]
+pub struct DockEntry {
+    /// Desktop id: the file name without `.desktop`.
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+    pub wm_class: Option<String>,
+}
+
+impl DockEntry {
+    /// The key used to match a running window to this entry.
+    pub fn key(&self) -> String {
+        self.wm_class.as_deref().unwrap_or(&self.id).to_lowercase()
+    }
+
+    /// Resolve a config string into an entry. An application with no desktop
+    /// file still gets an entry, so a typo is visible in the dock rather than
+    /// silently missing.
+    pub fn resolve(query: &str) -> Self {
+        match crate::desktop::resolve(query) {
+            Some(entry) => Self {
+                id: entry.id,
+                name: entry.name,
+                exec: entry.exec,
+                icon: entry.icon,
+                wm_class: entry.wm_class,
+            },
+            None => Self {
+                id: query.to_string(),
+                name: query.to_string(),
+                exec: query.to_string(),
+                icon: query.to_string(),
+                wm_class: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

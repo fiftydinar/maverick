@@ -139,6 +139,7 @@ atoms! {
     // Set on the WM's bar and menu windows, so applets and tooling can find
     // them without matching on window class.
     maverick_bar => "_MAVERICK_BAR",
+    maverick_dock => "_MAVERICK_DOCK",
     maverick_launcher => "_MAVERICK_LAUNCHER",
     maverick_appmenu => "_MAVERICK_APPMENU",
     maverick_run => "_MAVERICK_RUN",

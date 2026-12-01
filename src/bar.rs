@@ -200,6 +200,12 @@ impl Bar {
         window == self.window || self.menu.as_ref().is_some_and(|menu| menu.window == window)
     }
 
+    /// Height the bar reserves at the top, in device pixels.
+    pub fn reserved_top(&self) -> u16 {
+        u16::try_from(i32::from(self.geometry.1.max(0)) + i32::from(self.height_px))
+            .unwrap_or(self.height_px)
+    }
+
     pub fn launcher_open(&self) -> bool {
         self.menu.is_some()
     }
@@ -350,7 +356,14 @@ impl Bar {
             return glyphs;
         }
 
-        for name in ["status-wifi", "status-bluetooth"] {
+        let logo = (GLYPH * 1.4 * self.scale).round() as u16;
+        if logo > 0
+            && let Some(image) = theme.image("start", logo, logo)
+        {
+            glyphs.insert("start".to_string(), image);
+        }
+
+        for name in ["start", "status-wifi", "status-bluetooth"] {
             if let Some(image) = theme.image(name, size, size) {
                 glyphs.insert(name.to_string(), image);
             }
@@ -447,6 +460,7 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
         let options = config.bar.module_options.get(name);
 
         let module: Option<Box<dyn Module>> = match name.as_str() {
+            "start" => Some(Box::new(StartModule)),
             "appmenu" => Some(Box::new(AppMenuModule::new())),
             "launcher" => Some(Box::new(LauncherModule)),
             "workspaces" => Some(Box::new(WorkspacesModule)),
@@ -471,6 +485,63 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
 }
 
 // ------------------------------------------------------------------- modules
+
+/// The start button: the top-left button that opens the launcher.
+///
+/// This is deliberately not the clock. The clock shows the time and nothing
+/// else; the button is where a start menu belongs.
+struct StartModule;
+
+impl Module for StartModule {
+    fn name(&self) -> &'static str {
+        "start"
+    }
+
+    fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let glyph = (GLYPH * 1.4 * ctx.scale).round() as u16;
+        glyph + (PADDING * ctx.scale) as u16 * 2
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        let size = (GLYPH * 1.4 * ctx.scale).round() as u16;
+        let padding = (PADDING * ctx.scale) as i32;
+
+        // Centre the glyph inside the module rather than pinning it left, so a
+        // wider module (a taller bar) does not leave the logo stranded.
+        let glyph_x = x + padding + ((i32::from(width) - padding * 2 - i32::from(size)) / 2).max(0);
+        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
+
+        if let Some(image) = ctx.glyphs.get("start") {
+            blit(canvas, image, glyph_x, y, 1.0);
+        } else {
+            // No theme asset: a plain accent square stands in, which is
+            // recognisable as a button even without the logo.
+            let accent = ctx.theme.accent;
+            for row in 0..i32::from(size) {
+                for col in 0..i32::from(size) {
+                    let px = glyph_x + col;
+                    let py = y + row;
+                    if px < 0
+                        || py < 0
+                        || px >= i32::from(canvas.width)
+                        || py >= i32::from(canvas.height)
+                    {
+                        continue;
+                    }
+                    let offset = ((py * i32::from(canvas.width) + px) * 4) as usize;
+                    canvas.data[offset] = accent.r;
+                    canvas.data[offset + 1] = accent.g;
+                    canvas.data[offset + 2] = accent.b;
+                    canvas.data[offset + 3] = 0xff;
+                }
+            }
+        }
+    }
+
+    fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        Some(ClickAction::ToggleLauncher)
+    }
+}
 
 /// The focused application's menu bar.
 ///
@@ -845,18 +916,12 @@ fn current_clock() -> String {
 
 struct Menu {
     window: Window,
-    entries: Vec<Entry>,
+    entries: Vec<crate::desktop::DesktopEntry>,
     filtered: Vec<usize>,
     selected: usize,
     query: String,
     scale: f64,
     geometry: (i16, i16, u16, u16),
-}
-
-#[derive(Debug, Clone)]
-struct Entry {
-    name: String,
-    exec: String,
 }
 
 enum MenuKey {
@@ -889,7 +954,7 @@ impl Menu {
         x11.flush();
 
         // Built here: opening the menu is the request for this index.
-        let entries = load_desktop_entries();
+        let entries = crate::desktop::all();
         let filtered = (0..entries.len()).take(MENU_ROWS).collect();
 
         Ok(Self {
@@ -1028,71 +1093,4 @@ impl Menu {
 
         canvas
     }
-}
-
-fn load_desktop_entries() -> Vec<Entry> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(PathBuf::from(home).join(".local/share/applications"));
-    }
-    if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
-        for dir in std::env::split_paths(&dirs) {
-            roots.push(dir.join("applications"));
-        }
-    } else {
-        roots.push(PathBuf::from("/usr/local/share/applications"));
-        roots.push(PathBuf::from("/usr/share/applications"));
-    }
-
-    let mut entries = Vec::new();
-
-    for root in roots {
-        let Ok(dir) = std::fs::read_dir(&root) else {
-            continue;
-        };
-
-        for file in dir.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-
-            let mut name = None;
-            let mut exec = None;
-            let mut hidden = false;
-
-            for line in text.lines() {
-                if let Some(value) = line.strip_prefix("Name=") {
-                    name = Some(value.to_string());
-                } else if let Some(value) = line.strip_prefix("Exec=") {
-                    exec = Some(strip_placeholders(value));
-                } else if line.trim() == "NoDisplay=true" || line.trim() == "Hidden=true" {
-                    hidden = true;
-                }
-            }
-
-            if hidden {
-                continue;
-            }
-
-            if let (Some(name), Some(exec)) = (name, exec) {
-                entries.push(Entry { name, exec });
-            }
-        }
-    }
-
-    entries.sort_by_key(|entry| entry.name.to_lowercase());
-    entries
-}
-
-/// Drop the `%f`/`%U` field codes a .desktop `Exec` may carry.
-fn strip_placeholders(exec: &str) -> String {
-    exec.split_whitespace()
-        .filter(|part| !part.starts_with('%'))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
