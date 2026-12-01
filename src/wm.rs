@@ -489,7 +489,11 @@ impl Wm {
         self.x11.conn.map_window(window)?;
 
         self.set_frame_extents(&client)?;
-        self.set_wm_state(&client, 1)?;
+
+        match self.set_wm_state(&client, 1) {
+            Ok(()) => tracing::debug!(window = client.window, "WM_STATE written"),
+            Err(err) => tracing::warn!(window = client.window, %err, "cannot write WM_STATE"),
+        }
 
         self.place_new(&mut client);
 

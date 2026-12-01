@@ -25,7 +25,13 @@ cleanup() {
         echo "--- window tree ---"
         DISPLAY="$DISPLAY_NUM" xwininfo -root -tree 2>&1 | tee "$TREE" || true
         echo "--- root properties ---"
-        DISPLAY="$DISPLAY_NUM" xprop -root 2>&1 | head -40 || true
+        DISPLAY="$DISPLAY_NUM" xprop -root 2>&1 | grep -vE "_NET_SUPPORTED\(ATOM\)" | head -20 || true
+        if [ -n "${client:-}" ]; then
+            echo "--- client $client properties ---"
+            DISPLAY="$DISPLAY_NUM" xprop -id "$client" 2>&1 | head -30 || true
+            echo "--- client $client parent ---"
+            DISPLAY="$DISPLAY_NUM" xwininfo -id "$client" -tree 2>&1 | head -10 || true
+        fi
     fi
     if [ -n "${MAVERICK_PID:-}" ]; then
         kill "$MAVERICK_PID" 2>/dev/null || true
