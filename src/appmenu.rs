@@ -232,8 +232,13 @@ mod tests {
 
     #[test]
     fn a_doubled_underscore_is_a_literal_one() {
+        // `__` is an escaped underscore and marks no mnemonic, so this label
+        // has none at all.
+        assert_eq!(label_and_mnemonic("Save __As"), ("Save _As".into(), None));
+
+        // With a real marker in front of it, both rules apply at once.
         assert_eq!(
-            label_and_mnemonic("Save __As"),
+            label_and_mnemonic("_Save __As"),
             ("Save _As".into(), Some('S'))
         );
     }
