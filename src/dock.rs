@@ -43,8 +43,6 @@ pub struct Item {
     pub window: Option<Window>,
     /// Icon name from the desktop file, or the window class.
     pub icon: Option<String>,
-    /// Starting letter, for the placeholder tile.
-    pub initial: String,
     pub focused: bool,
 }
 
@@ -165,10 +163,6 @@ impl Dock {
         Ok(())
     }
 
-    pub fn window(&self) -> Window {
-        self.window
-    }
-
     pub fn contains(&self, window: Window) -> bool {
         window == self.window
     }
@@ -203,7 +197,6 @@ impl Dock {
                 exec: Some(entry.exec.clone()),
                 window: None,
                 icon: Some(entry.icon.clone()),
-                initial: first_letter(&entry.name),
                 focused: false,
             };
 
@@ -248,7 +241,6 @@ impl Dock {
                 } else {
                     client.class.clone()
                 }),
-                initial: first_letter(&client.class),
                 focused: client.focused,
             });
         }
@@ -298,7 +290,8 @@ impl Dock {
                         .and_then(|name| cache.themed(name, self.icon_px))
                 })
                 .unwrap_or_else(|| {
-                    placeholder(self.icon_px, wm.theme.accent, &wm.text, &item.initial)
+                    let initial = first_letter(&item.title);
+                    placeholder(self.icon_px, wm.theme.accent, &wm.text, &initial)
                 });
 
             // Dim what is not running, so a pinned-but-closed app reads as a

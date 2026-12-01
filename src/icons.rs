@@ -88,7 +88,7 @@ impl IconCache {
             let text = std::str::from_utf8(&bytes).ok()?;
             rasterise_svg(text, size, size)?
         } else {
-            rasterise_png(&bytes, size, size)?
+            rasterise_png(&bytes, size)?
         };
 
         Some(raster)
@@ -239,7 +239,7 @@ fn rasterise_svg(text: &str, width: u16, height: u16) -> Option<Raster> {
     Some(raster)
 }
 
-fn rasterise_png(bytes: &[u8], width: u16, height: u16) -> Option<Raster> {
+fn rasterise_png(bytes: &[u8], size: u16) -> Option<Raster> {
     let cursor = std::io::Cursor::new(bytes);
     let decoder = png::Decoder::new(cursor);
     let mut reader = decoder.read_info().ok()?;
@@ -270,7 +270,7 @@ fn rasterise_png(bytes: &[u8], width: u16, height: u16) -> Option<Raster> {
         png::ColorType::Indexed => return None,
     }
 
-    Some(scale_rgba(&rgba, info.width, info.height, width))
+    Some(scale_rgba(&rgba, info.width, info.height, size))
 }
 
 /// Bilinear scale to a square. Icons are square in every theme that matters and
