@@ -768,6 +768,7 @@ impl Wm {
 
         let previous = self.focus;
         self.focus = Some(window);
+        tracing::debug!(window, previous = ?previous, "focus");
 
         for client in &mut self.clients {
             client.focused = client.window == window;
@@ -880,6 +881,7 @@ impl Wm {
         };
         client.stack = stack;
         let outer = client.outer();
+        tracing::debug!(window, outer, "raise");
 
         let _ = self.x11.conn.configure_window(
             outer,
@@ -1577,6 +1579,7 @@ impl Wm {
             }
             Event::ButtonRelease(_event) => {
                 if let Some(drag) = self.drag.take() {
+                    tracing::debug!(window = drag.window, "drag end");
                     let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
                     // The press raised it, but focus-follows-mouse may have
                     // raised another window while the pointer was outside the
@@ -2222,6 +2225,7 @@ impl Wm {
                             });
 
                         if grabbed {
+                            tracing::debug!(window, frame = event.event, "drag start");
                             self.drag = Some(Drag {
                                 window,
                                 start_pointer: (event.root_x, event.root_y),

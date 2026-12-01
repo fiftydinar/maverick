@@ -7,7 +7,9 @@
 workspaces = 4
 # "stacking" or "tiling"; each workspace remembers its own mode.
 default_layout = "stacking"
-focus_follows_mouse = true
+# Off by default: moving the pointer over a window does not change focus or
+# stacking; a click does.
+focus_follows_mouse = false
 raise_on_focus = true
 inner_gap = 6
 outer_gap = 6

@@ -31,7 +31,8 @@ pub struct General {
     pub workspaces: u8,
     /// Layout a new workspace starts in.
     pub default_layout: LayoutMode,
-    /// Focus follows the pointer without a click.
+    /// Focus follows the pointer without a click. Off by default: a window
+    /// changes focus and stacking only when it is clicked, as most desktops do.
     pub focus_follows_mouse: bool,
     /// Raise a window when it takes focus.
     pub raise_on_focus: bool,
@@ -47,7 +48,7 @@ impl Default for General {
         Self {
             workspaces: 4,
             default_layout: LayoutMode::Stacking,
-            focus_follows_mouse: true,
+            focus_follows_mouse: false,
             raise_on_focus: true,
             inner_gap: 6,
             outer_gap: 6,
