@@ -376,30 +376,33 @@ fn scan_theme(root: &Path, name: &str) -> Option<PathBuf> {
 pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) -> Raster {
     let mut raster = Raster::new(size, size);
 
-    let Some(mut pixmap) = raster.pixmap() else {
-        return raster;
-    };
+    // The pixmap borrows the raster's buffer, so it lives in its own scope and
+    // ends before the text pass writes to the same bytes.
+    {
+        let mut pixmap = match raster.pixmap() {
+            Some(pixmap) => pixmap,
+            None => return raster,
+        };
 
-    let mut paint = resvg::tiny_skia::Paint::default();
-    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
-        accent.r, accent.g, accent.b, 0xc0,
-    ));
-    paint.anti_alias = true;
+        let mut paint = resvg::tiny_skia::Paint::default();
+        paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+            accent.r, accent.g, accent.b, 0xc0,
+        ));
+        paint.anti_alias = true;
+
+        let side = f32::from(size);
+        if let Some(path) = rounded(side, side * 0.22) {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                resvg::tiny_skia::FillRule::Winding,
+                resvg::tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+    }
 
     let side = f32::from(size);
-    if let Some(path) = rounded(side, side * 0.22) {
-        pixmap.fill_path(
-            &path,
-            &paint,
-            resvg::tiny_skia::FillRule::Winding,
-            resvg::tiny_skia::Transform::identity(),
-            None,
-        );
-    }
-    // The pixmap borrows the raster's buffer, so it has to end before the text
-    // pass writes to the same bytes.
-    std::mem::forget(pixmap);
-
     let px = side * 0.5;
     let (text_width, _) = text.measure(initial, px);
     let baseline = side / 2.0 + px * 0.36;
