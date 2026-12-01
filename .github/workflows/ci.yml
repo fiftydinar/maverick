@@ -41,6 +41,11 @@ jobs:
       # The binary has to prove it runs. Both of these run without an X server,
       # so they catch a panic at startup or a broken plugin catalogue without a
       # display.
+      # The unit tests cover the scale fallback chain and the ambiguity rules,
+      # which cannot be exercised through the Xvfb session.
+      - name: Unit tests
+        run: cargo test --release --locked
+
       - name: Smoke test
         run: |
           ./target/release/maverick --version

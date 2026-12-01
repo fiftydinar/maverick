@@ -78,11 +78,26 @@ XShape region or a 1-bit mask on the frame.
 
 ### Partial DPI changes mid-session
 
-When an output's `DPI` changes, the WM re-reads the table, updates the bar and
-re-rasterises decorations. Clients are told through
-`_NET_WM_SIZE_HINT`-adjacent paths only in as much as the toolkit polls; the WM
-does not synthesise a configure event for clients whose scale changed. Toolkits
-that watch the property handle this themselves.
+When an output's `DPI` changes, the WM re-reads the table, re-rasterises
+decorations at the new scale and resizes the bar. Clients are told only as much as
+their toolkit polls the property; the WM does not synthesise a configure event for
+a client whose scale changed. The patched GTK and Qt builds watch it themselves;
+a stock toolkit will not notice.
+
+### A window on two monitors keeps one scale
+
+`scale::MonitorDpi::for_window` answers only when every monitor a window visibly
+touches agrees. A window straddling 1x and 1.5x keeps whichever scale it had, so
+half of it is always at the wrong density. That is deliberate — the alternative
+resizes the window every time the pointer crosses the boundary — but it is a
+limitation, not a solution. The real fix is the one the server cannot do today:
+scale the window per monitor, which needs a compositor.
+
+### Per-monitor bars
+
+The bar and the dock are one of each, on the primary output's scale. A
+mixed-density desktop needs one bar per output so each is drawn at its own
+density. That is not implemented.
 
 ### Frame timing
 
