@@ -1528,11 +1528,26 @@ impl Wm {
                         let (offset_x, offset_y) = metrics.client_offset();
                         aux = aux.x(i32::from(offset_x)).y(i32::from(offset_y));
 
+                        // A client that asks for a size larger than the work
+                        // area produces a window that cannot be used or even
+                        // seen; a HiDPI-aware application multiplying an old
+                        // saved size by 2.5 is enough to do it. Clamp the
+                        // request instead of honouring it.
+                        let area = self.work_area_for(client.x, client.y);
+                        let max_width = area
+                            .width
+                            .saturating_sub(metrics.side.saturating_mul(2))
+                            .max(1);
+                        let max_height = area
+                            .height
+                            .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
+                            .max(1);
+
                         if wants_width {
-                            aux = aux.width(u32::from(event.width));
+                            aux = aux.width(u32::from(event.width.min(max_width)));
                         }
                         if wants_height {
-                            aux = aux.height(u32::from(event.height));
+                            aux = aux.height(u32::from(event.height.min(max_height)));
                         }
                     }
                     _ => {
@@ -1542,11 +1557,15 @@ impl Wm {
                         if wants_y {
                             aux = aux.y(i32::from(event.y));
                         }
+
+                        let area = client
+                            .map(|client| self.work_area_for(client.x, client.y))
+                            .unwrap_or_else(|| self.work_area());
                         if wants_width {
-                            aux = aux.width(u32::from(event.width));
+                            aux = aux.width(u32::from(event.width.min(area.width.max(1))));
                         }
                         if wants_height {
-                            aux = aux.height(u32::from(event.height));
+                            aux = aux.height(u32::from(event.height.min(area.height.max(1))));
                         }
                     }
                 }
@@ -2241,6 +2260,63 @@ impl Wm {
         }
     }
 
+    /// Start a move for a client that asked with `_NET_WM_MOVERESIZE`.
+    ///
+    /// CSD clients draw their own title bar, so the WM never sees a button
+    /// press on a frame. They send the root coordinates of the press and the
+    /// move direction instead; the WM takes the same pointer grab a frame
+    /// title-bar drag would.
+    fn begin_move(&mut self, window: Window, x_root: i32, y_root: i32) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+
+        let client = &self.clients[index];
+        if client.fullscreen || (client.maximized_horz && client.maximized_vert) {
+            return;
+        }
+
+        let outer = client.outer();
+        let grabbed = self
+            .x11
+            .conn
+            .grab_pointer(
+                false,
+                outer,
+                EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE | EventMask::BUTTON_PRESS,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS);
+
+        if !grabbed {
+            tracing::warn!(window, "cannot grab the pointer for moveresize");
+            return;
+        }
+
+        self.focus_window(window);
+
+        let client = &self.clients[index];
+        tracing::debug!(window, "moveresize move");
+        self.drag = Some(Drag {
+            window,
+            start_pointer: (x_root as i16, y_root as i16),
+            start_geometry: (client.x, client.y, client.width, client.height),
+            mode: DragMode::Move,
+        });
+
+        self.x11.flush();
+    }
+
     fn handle_motion(&mut self, event: x11rb::protocol::xproto::MotionNotifyEvent) {
         let Some(drag) = self.drag.as_ref() else {
             return;
@@ -2324,6 +2400,15 @@ impl Wm {
             self.focus_window(event.window);
         } else if event.type_ == atoms.net_close_window {
             let _ = self.x11.ask_close(event.window);
+        } else if event.type_ == atoms.net_wm_moveresize {
+            // EWMH move/resize initiated by the client. CSD applications have
+            // no WM frame to grab, so a drag on their own title bar arrives
+            // here; without this branch they cannot be moved at all.
+            let data = event.data.as_data32();
+            let direction = data.get(2).copied().unwrap_or(u32::MAX);
+            if direction == 8 {
+                self.begin_move(event.window, data[0] as i32, data[1] as i32);
+            }
         } else if event.type_ == atoms.net_wm_state {
             let data = event.data.as_data32();
             let action = data[0];

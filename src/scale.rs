@@ -20,7 +20,9 @@
 //! 3. a desktop-wide value: XSettings `Xft/DPI`, then the `Xft.dpi` X resource,
 //!    multiplied by XSettings `Gdk/WindowScalingFactor` or, absent that,
 //!    `GDK_SCALE`;
-//! 4. 96.
+//! 4. the screen's own physical DPI, which is what `Xephyr -dpi 240` and
+//!    `Xorg -dpi` set (`Xephyr` publishes no per-output `DPI` property);
+//! 5. 96.
 //!
 //! # Multi-monitor: the point is to *not* guess
 //!
@@ -33,6 +35,7 @@
 //! drawn at two densities has no correct answer; not thrashing is the correct
 //! behaviour.
 
+use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, Atom, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
@@ -318,10 +321,42 @@ fn desktop_dpi(connection: &RustConnection, root: Window) -> f32 {
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| *value > 0.0);
 
-    let base = dpi.unwrap_or(BASE_DPI);
+    let base = dpi
+        .or_else(|| screen_dpi(connection, root))
+        .unwrap_or(BASE_DPI);
     let scale = scale_from_settings.or(env_scale).unwrap_or(1.0);
 
     (base * scale).clamp(MIN_DPI, MAX_DPI)
+}
+
+/// The screen's physical DPI, from the millimetre size the server reports.
+///
+/// `Xephyr -dpi 240` and `Xorg -dpi` change this and nothing else; Xephyr does
+/// not publish the RandR `DPI` output property the per-output path looks for.
+/// Both width and height are averaged when both are usable, because a server
+/// with non-square pixels should not halve the answer.
+fn screen_dpi(connection: &RustConnection, root: Window) -> Option<f32> {
+    let screen = connection
+        .setup()
+        .roots
+        .iter()
+        .find(|screen| screen.root == root)?;
+
+    let dpi_from = |millimetres: u16, pixels: u16| -> Option<f32> {
+        (millimetres > 0).then(|| f32::from(pixels) * 25.4 / f32::from(millimetres))
+    };
+
+    let width = dpi_from(screen.width_in_millimeters, screen.width_in_pixels);
+    let height = dpi_from(screen.height_in_millimeters, screen.height_in_pixels);
+
+    let dpi = match (width, height) {
+        (Some(width), Some(height)) => (width + height) / 2.0,
+        (Some(width), None) => width,
+        (None, Some(height)) => height,
+        (None, None) => return None,
+    };
+
+    dpi.is_finite().then(|| dpi.clamp(MIN_DPI, MAX_DPI))
 }
 
 /// Read and parse the `_XSETTINGS_SETTINGS` blob from the selection owner.

@@ -84,6 +84,11 @@ can outrun the frame, motion and release land on the window underneath, and the
 window being moved can end up below the one it was dragged across. Release
 re-focuses and raises the moved window.
 
+A client-side-decorated window has no frame to press, so the same grab is
+available through `_NET_WM_MOVERESIZE` (direction 8, move). Size requests are
+clamped to the work area, so a HiDPI-aware client that multiplies a stale saved
+geometry by its scale cannot create a window larger than the screen.
+
 Starting or ending a grab also makes the server emit enter and leave events with
 a `NotifyGrab`/`NotifyUngrab` mode. Those are not the user moving the pointer,
 so focus-follows-mouse ignores them. Otherwise an ungrab with the cursor over
