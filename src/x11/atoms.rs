@@ -5,7 +5,6 @@
 //! table and every consumer refers to a field, never a literal.
 
 use anyhow::{Context, Result};
-use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
