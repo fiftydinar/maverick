@@ -1576,7 +1576,14 @@ impl Wm {
                 self.handle_button_press(event);
             }
             Event::ButtonRelease(_event) => {
-                self.drag = None;
+                if let Some(drag) = self.drag.take() {
+                    let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    // The press raised it, but focus-follows-mouse may have
+                    // raised another window while the pointer was outside the
+                    // frame; put the window the user was moving back on top.
+                    self.focus_window(drag.window);
+                    self.x11.flush();
+                }
             }
             Event::MotionNotify(event) => {
                 // Pointer motion over the launcher moves the highlight. A drag
@@ -1618,7 +1625,10 @@ impl Wm {
                 }
             }
             Event::EnterNotify(event) => {
-                if self.config.general.focus_follows_mouse {
+                // A drag owns focus until the button is released; following the
+                // pointer across the windows underneath would raise one of them
+                // over the window being moved.
+                if self.config.general.focus_follows_mouse && self.drag.is_none() {
                     if let Some(client) = self.clients.iter().find(|client| {
                         client.outer() == event.event || client.window == event.event
                     }) {
@@ -2176,12 +2186,42 @@ impl Wm {
                     let ok =
                         !(client.fullscreen || (client.maximized_horz && client.maximized_vert));
                     if ok {
-                        self.drag = Some(Drag {
-                            window,
-                            start_pointer: (event.root_x, event.root_y),
-                            start_geometry: (client.x, client.y, client.width, client.height),
-                            mode: DragMode::Move,
-                        });
+                        // Grab the pointer for the duration of the drag. Without
+                        // it, a fast movement lets the cursor outrun the frame,
+                        // motion goes to whatever window is under it, and the
+                        // release can be delivered to a different client — which
+                        // left the dragged window below the one it crossed.
+                        let grabbed = self
+                            .x11
+                            .conn
+                            .grab_pointer(
+                                false,
+                                event.event,
+                                EventMask::POINTER_MOTION
+                                    | EventMask::BUTTON_RELEASE
+                                    | EventMask::BUTTON_PRESS,
+                                x11rb::protocol::xproto::GrabMode::ASYNC,
+                                x11rb::protocol::xproto::GrabMode::ASYNC,
+                                x11rb::NONE,
+                                x11rb::NONE,
+                                x11rb::CURRENT_TIME,
+                            )
+                            .ok()
+                            .and_then(|cookie| cookie.reply().ok())
+                            .is_some_and(|reply| {
+                                reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS
+                            });
+
+                        if grabbed {
+                            self.drag = Some(Drag {
+                                window,
+                                start_pointer: (event.root_x, event.root_y),
+                                start_geometry: (client.x, client.y, client.width, client.height),
+                                mode: DragMode::Move,
+                            });
+                        } else {
+                            tracing::warn!(window, "cannot grab the pointer for a drag");
+                        }
                     }
                 }
             }

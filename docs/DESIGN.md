@@ -78,6 +78,12 @@ the handshake is resized anyway rather than keeping a stale geometry. That is
 what keeps dialogs whose client is slow to acknowledge from covering their own
 title bar.
 
+A title-bar drag takes an active pointer grab and suspends
+focus-follows-mouse until the button is released. Without the grab the cursor
+can outrun the frame, motion and release land on the window underneath, and the
+window being moved can end up below the one it was dragged across. Release
+re-focuses and raises the moved window.
+
 ### Layout
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through
