@@ -194,7 +194,8 @@ impl Dock {
         let mut items: Vec<Item> = Vec::new();
         let mut claimed: HashSet<Window> = HashSet::new();
 
-        for entry in &config.pinned {
+        for query in &config.pinned {
+            let entry = DockEntry::resolve(query);
             let key = entry.key();
             let mut item = Item {
                 key: key.clone(),
@@ -212,7 +213,7 @@ impl Dock {
                 if client.kind == Kind::Dock || client.kind == Kind::Desktop {
                     continue;
                 }
-                if !matches_entry(entry, client) {
+                if !matches_entry(&entry, client) {
                     continue;
                 }
                 item.window = Some(client.window);

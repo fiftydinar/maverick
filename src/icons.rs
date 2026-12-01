@@ -15,6 +15,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use x11rb::protocol::xproto::ConnectionExt as _;
+
 use crate::text::TextEngine;
 use crate::theme::{Raster, Rgba};
 
@@ -35,8 +37,9 @@ impl IconCache {
         if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
             roots.push(PathBuf::from(data).join("icons"));
         } else if let Some(home) = std::env::var_os("HOME") {
-            roots.push(PathBuf::from(home).join(".local/share/icons"));
-            roots.push(PathBuf::from(home).join(".icons"));
+            let home = PathBuf::from(home);
+            roots.push(home.join(".local/share/icons"));
+            roots.push(home.join(".icons"));
         }
 
         if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
@@ -237,7 +240,8 @@ fn rasterise_svg(text: &str, width: u16, height: u16) -> Option<Raster> {
 }
 
 fn rasterise_png(bytes: &[u8], width: u16, height: u16) -> Option<Raster> {
-    let decoder = png::Decoder::new(bytes);
+    let cursor = std::io::Cursor::new(bytes);
+    let decoder = png::Decoder::new(cursor);
     let mut reader = decoder.read_info().ok()?;
     let info = reader.info().clone();
 
