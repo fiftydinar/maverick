@@ -180,7 +180,8 @@ echo "   _NET_CLIENT_LIST: ${client_list#*= }"
 # rather than assumed.
 bar_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick bar"')
 dock_count=$(xwininfo -root -tree 2>/dev/null | grep -c '"maverick dock"')
-output_count=$(xrandr --listmonitors 2>/dev/null | head -1 | sed 's/[^0-9]*//g')
+# Count connected outputs from the plain query, which xrandr always supports.
+output_count=$(xrandr --query 2>/dev/null | grep -c ' connected')
 
 echo "   outputs=$output_count bars=$bar_count docks=$dock_count"
 [ "$bar_count" = "$output_count" ] \
