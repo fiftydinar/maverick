@@ -152,9 +152,10 @@ impl SyncState {
                 x11rb::protocol::xproto::EventMask::NO_EVENT,
                 event,
             )
-            .and_then(|cookie| cookie.check());
+            .ok()
+            .and_then(|cookie| cookie.check().ok());
 
-        sent.is_ok()
+        sent.is_some()
     }
 
     /// The client answered: take the geometry it was waiting for.
