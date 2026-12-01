@@ -12,9 +12,21 @@ set -eu
 DISPLAY_NUM=":99"
 SCREEN="1280x800x24"
 WORK="$(mktemp -d)"
+LOG="/tmp/maverick-session.log"
+TREE="/tmp/maverick-tree.txt"
 
 cleanup() {
     status=$?
+    # Everything is still running here on purpose: the tree is what makes a
+    # failure diagnosable, and it is gone once the WM exits.
+    if [ "$status" -ne 0 ]; then
+        echo "--- maverick log ---"
+        cat "$LOG" 2>/dev/null || true
+        echo "--- window tree ---"
+        DISPLAY="$DISPLAY_NUM" xwininfo -root -tree 2>&1 | tee "$TREE" || true
+        echo "--- root properties ---"
+        DISPLAY="$DISPLAY_NUM" xprop -root 2>&1 | head -40 || true
+    fi
     if [ -n "${MAVERICK_PID:-}" ]; then
         kill "$MAVERICK_PID" 2>/dev/null || true
     fi
@@ -23,12 +35,6 @@ cleanup() {
     fi
     if [ -n "${XVFB_PID:-}" ]; then
         kill "$XVFB_PID" 2>/dev/null || true
-    fi
-    if [ "$status" -ne 0 ]; then
-        echo "--- maverick log ---"
-        cat "$WORK/maverick.log" 2>/dev/null || true
-        echo "--- window tree ---"
-        DISPLAY="$DISPLAY_NUM" xwininfo -root -tree 2>/dev/null || true
     fi
     rm -rf "$WORK"
     exit "$status"
@@ -55,7 +61,7 @@ DISPLAY="$DISPLAY_NUM" xdpyinfo >/dev/null 2>&1 || fail "Xvfb did not start"
 export DISPLAY="$DISPLAY_NUM"
 
 echo "== starting maverick"
-./target/release/maverick --log maverick=debug >"$WORK/maverick.log" 2>&1 &
+./target/release/maverick --log maverick=debug >"$LOG" 2>&1 &
 MAVERICK_PID=$!
 
 # It takes SUBSTRUCTURE_REDIRECT before anything else, so the property appears
@@ -74,8 +80,10 @@ done
 check_window=$(xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | sed 's/.*# //' | tr -d ' ')
 [ -n "$check_window" ] || fail "_NET_SUPPORTING_WM_CHECK is not on the root window"
 
-name=$(xprop -id "$check_window" _NET_WM_NAME 2>/dev/null | sed 's/.*= //; s/"//g')
-[ "$name" = "maverick" ] || fail "_NET_SUPPORTING_WM_CHECK names '$name', expected 'maverick'"
+raw_name=$(xprop -id "$check_window" _NET_WM_NAME 2>&1 || true)
+name=$(printf '%s' "$raw_name" | sed 's/.*= //; s/"//g')
+[ "$name" = "maverick" ] \
+    || fail "_NET_SUPPORTING_WM_CHECK ($check_window) does not name maverick. xprop said: $raw_name"
 echo "   WM check window: $check_window ($name)"
 
 # --- the root advertises what a panel needs ---------------------------------
