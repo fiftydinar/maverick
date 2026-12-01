@@ -1,6 +1,6 @@
 //! A managed window: what we know about it, and how it is laid out.
 
-use x11rb::protocol::xproto::{AtomEnum, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 
 use crate::x11::X11;
 

@@ -229,21 +229,38 @@ impl Theme {
         }
 
         let r = f32::from(radius).min(width / 2.0).min(height / 2.0);
-        let rounded = tiny_skia::PathBuilder::from_round_rect(
-            &tiny_skia::RoundedRect::new(rect.x(), rect.y(), rect.right(), rect.bottom(), r)
-                .unwrap_or_else(|| {
-                    tiny_skia::RoundedRect::new(0.0, 0.0, width, height, 0.0).unwrap()
-                }),
-        );
+        let Some(path) = rounded_rect(0.0, 0.0, width, height, r) else {
+            return;
+        };
 
         pixmap.fill_path(
-            &rounded,
+            &path,
             &paint,
             tiny_skia::FillRule::Winding,
             tiny_skia::Transform::identity(),
             None,
         );
     }
+}
+
+/// A rounded rectangle as a path. tiny-skia has no rounded-rect type, so the
+/// arcs are emitted as quadratics, which is visually identical at these radii.
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let (x0, y0, x1, y1) = (x, y, x + w, y + h);
+
+    let mut builder = tiny_skia::PathBuilder::new();
+    builder.move_to(x0 + r, y0);
+    builder.line_to(x1 - r, y0);
+    builder.quad_to(x1, y0, x1, y0 + r);
+    builder.line_to(x1, y1 - r);
+    builder.quad_to(x1, y1, x1 - r, y1);
+    builder.line_to(x0 + r, y1);
+    builder.quad_to(x0, y1, x0, y1 - r);
+    builder.line_to(x0, y0 + r);
+    builder.quad_to(x0, y0, x0 + r, y0);
+    builder.close();
+    builder.finish()
 }
 
 fn resolve_theme_dir(name: &str) -> Option<PathBuf> {

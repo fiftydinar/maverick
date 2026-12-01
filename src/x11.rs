@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, anyhow};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, AtomEnum, ConnectionExt as _, VisualClass, Window};
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ConnectionExt as _, VisualClass, Window, WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 
 /// DPI that means "no scaling". Every `DPI` value is read as a multiple of it,
@@ -289,7 +291,7 @@ impl X11 {
             width,
             height,
             0,
-            VisualClass::INPUT_OUTPUT,
+            WindowClass::INPUT_OUTPUT,
             visual,
             aux,
         )?;

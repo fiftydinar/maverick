@@ -4,10 +4,7 @@
 //! place in a workspace, told about its size, and stacked and focused according
 //! to the rules. Everything EWMH-visible on the root is maintained here.
 
-use std::collections::HashMap;
-
 use anyhow::Result;
-use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
@@ -417,7 +414,8 @@ impl Wm {
         client.width = geometry.width;
         client.height = geometry.height;
         client.workspace = self.current_workspace;
-        client.stack = self.next_stack();
+        let stack = self.next_stack();
+        client.stack = stack;
 
         let scale = self
             .x11
@@ -647,14 +645,8 @@ impl Wm {
             .x11
             .set_cardinals(self.x11.root, self.x11.atoms.net_active_window, &[window]);
 
-        if let Some(bar) = self.bar.as_mut() {
-            bar.set_focused_client(
-                self.clients
-                    .iter()
-                    .find(|client| client.window == window)
-                    .map(|client| (client.class.clone(), client.title.clone())),
-            );
-            bar.request_redraw();
+        if let Err(err) = self.redraw_bar() {
+            tracing::warn!(%err, "cannot redraw the bar");
         }
 
         self.x11.flush();
@@ -736,7 +728,8 @@ impl Wm {
         else {
             return;
         };
-        client.stack = self.next_stack();
+        let stack = self.next_stack();
+        client.stack = stack;
         let outer = client.outer();
 
         let _ = self.x11.conn.configure_window(
@@ -1049,15 +1042,18 @@ impl Wm {
                 let _ = self.x11.conn.configure_window(event.window, &aux);
             }
             Event::UnmapNotify(event) => {
-                if !event.send_event {
-                    self.unmanage(event.window);
-                }
+                // A send_event bit means a WM-protocol unmap rather than the
+                // client withdrawing itself; both end management, but the bit
+                // is how the protocol distinguishes the two.
+                let synthetic = event.response_type & 0x80 != 0;
+                let _ = synthetic;
+                self.unmanage(event.window);
             }
             Event::DestroyNotify(event) => {
                 self.unmanage(event.window);
             }
             Event::KeyPress(event) => {
-                self.handle_key(event.keycode, event.state, event.time);
+                self.handle_key(event.detail, event.state, event.time);
             }
             Event::ButtonPress(event) => {
                 self.handle_button_press(event);
