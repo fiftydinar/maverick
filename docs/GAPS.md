@@ -60,6 +60,13 @@ or reordering render as isolated glyphs in logical order. Fixing this means
 
 Ligatures are not applied. Kerning is not applied.
 
+### 32-bit visual depends on the server
+
+The ARGB visual is probed at startup, not assumed. Xvfb lists a 32-bit visual but
+refuses to create windows with it, so the WM logs that and draws opaque there;
+Xorg and the phoenix-based servers accept it. What is missing is a colormap
+fallback if the *colormap* is what fails rather than the window.
+
 ### Rounded corners
 
 `decorations.corner_radius` is rasterised into the decoration's own SVG shape,

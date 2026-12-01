@@ -131,6 +131,10 @@ blurs them is whatever compositor is running underneath.
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
 
+The session test in CI starts Xvfb, runs the WM against it, and asserts that it
+owns the display, maps its surfaces, reserves stride in `_NET_WORKAREA`, and
+reparents a client into a frame with `WM_STATE` and `_NET_FRAME_EXTENTS` set.
+
 ## Licence
 
 MIT.
