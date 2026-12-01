@@ -908,13 +908,7 @@ impl Module for TrayModule {
         // Left activates, middle asks for the secondary action, right opens the
         // item's own menu. All three are the item's decision; the bar only
         // reports which button was used.
-        let click = match ctx.tray_button {
-            crate::tray::TrayClick::SecondaryActivate => crate::tray::TrayClick::SecondaryActivate,
-            crate::tray::TrayClick::ContextMenu => crate::tray::TrayClick::ContextMenu,
-            crate::tray::TrayClick::Activate => crate::tray::TrayClick::Activate,
-        };
-
-        self.host.click(index, click);
+        self.host.click(index, ctx.tray_button);
         None
     }
 
