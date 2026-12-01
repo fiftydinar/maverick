@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use resvg::tiny_skia;
@@ -36,6 +36,8 @@ const GLYPH: f64 = 16.0;
 const MENU_ROWS: usize = 10;
 /// `strftime` format used by the clock when the config does not name one.
 const DEFAULT_CLOCK_FORMAT: &str = "%a %d %b %H:%M";
+/// Duration of the small press pulse shown on bar modules.
+const CLICK_FLASH_DURATION: Duration = Duration::from_millis(180);
 
 pub trait Module {
     fn name(&self) -> &'static str;
@@ -124,7 +126,14 @@ pub struct Bar {
     /// the same button closes it instead of reopening it.
     popup_entry: Option<usize>,
     last_paint: Option<SystemTime>,
+    click_flash: Option<ClickFlash>,
     geometry: (i16, i16, u16, u16),
+}
+
+/// A short pulse at the last activated position in the bar.
+struct ClickFlash {
+    point: (i32, i32),
+    started: Instant,
 }
 
 /// The focused application's menu, and where it comes from.
@@ -210,6 +219,7 @@ impl Bar {
             popup: None,
             popup_entry: None,
             last_paint: None,
+            click_flash: None,
             geometry: (0, 0, wm.x11.width, height_px),
         };
 
@@ -317,6 +327,13 @@ impl Bar {
 
     pub fn launcher_open(&self) -> bool {
         self.menu.is_some()
+    }
+
+    /// The WM uses a short poll interval while this pulse is animating.
+    pub fn animation_active(&self) -> bool {
+        self.click_flash
+            .as_ref()
+            .is_some_and(|flash| flash.started.elapsed() < CLICK_FLASH_DURATION)
     }
 
     /// The launcher window, when it is open.
@@ -587,6 +604,13 @@ impl Bar {
             dirty = true;
         }
 
+        if self.animation_active() {
+            dirty = true;
+        } else if self.click_flash.is_some() {
+            self.click_flash = None;
+            dirty = true;
+        }
+
         let stale = self
             .last_paint
             .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(30))
@@ -663,17 +687,20 @@ impl Bar {
         };
 
         let action = self.modules[index].click(offset, width, &ctx);
+        let should_flash = action.is_some() || self.modules[index].name() == "tray";
+        if should_flash {
+            self.click_flash = Some(ClickFlash {
+                point: (x, y),
+                started: Instant::now(),
+            });
+        }
 
         match action {
             Some(ClickAction::ToggleLauncher) => {
                 self.toggle_launcher(&wm.x11);
-                self.paint(wm)?;
             }
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
-                // The bar was taken out of `wm.bars` for this click, so the
-                // redraw performed by `switch_workspace` cannot reach it.
-                self.paint(wm)?;
             }
             Some(ClickAction::Run(command)) => {
                 crate::spawn::command(&command);
@@ -694,6 +721,10 @@ impl Bar {
                 // Any other click on the bar dismisses an open menu.
                 self.close_appmenu(&wm.x11);
             }
+        }
+
+        if should_flash {
+            self.paint(wm)?;
         }
 
         Ok(())
@@ -788,6 +819,20 @@ impl Bar {
             module.draw(&ctx, &mut canvas, x, self.widths[index]);
         }
 
+        if let Some(flash) = self.click_flash.as_ref() {
+            let progress =
+                flash.started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(
+                    &mut canvas,
+                    flash.point,
+                    self.scale,
+                    progress,
+                    wm.theme.accent,
+                );
+            }
+        }
+
         wm.x11.put_rgba(
             self.window,
             wm.x11.frame_depth(),
@@ -814,6 +859,39 @@ impl Bar {
         wm.x11.flush();
         Ok(())
     }
+}
+
+/// A brief expanding accent pulse at a bar click location.
+fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    accent: crate::theme::Rgba,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let alpha = (72.0 * (1.0 - progress)) as u8;
+    let radius = ((3.0 + 9.0 * progress) * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        accent.r, accent.g, accent.b, alpha,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// Scale of one output, or of the desktop when the table is empty.

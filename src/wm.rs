@@ -319,7 +319,12 @@ impl Wm {
                 revents: 0,
             };
 
-            let ready = unsafe { libc::poll(&mut pollfd, 1, TICK_MS) };
+            let timeout = if self.bars.iter().any(Bar::animation_active) {
+                16
+            } else {
+                TICK_MS
+            };
+            let ready = unsafe { libc::poll(&mut pollfd, 1, timeout) };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
