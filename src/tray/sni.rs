@@ -139,9 +139,9 @@ fn run(shared: Arc<Mutex<Shared>>) -> Result<()> {
             shared: Arc::clone(&shared),
         };
 
-        let connection = zbus::connection::Builder::session()?
-            .name("org.kde.StatusNotifierWatcher")?
-            .serve_at("/StatusNotifierWatcher", watcher)?
+        let connection = zbus::connection::Builder::session()
+            .name("org.kde.StatusNotifierWatcher")
+            .serve_at("/StatusNotifierWatcher", watcher)
             .build()
             .await
             .context("cannot own org.kde.StatusNotifierWatcher")?;
