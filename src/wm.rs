@@ -449,7 +449,7 @@ impl Wm {
                 1.0,
             )
         });
-        client.scale = scale;
+        client.decoration_scale = scale;
 
         self.x11
             .conn
@@ -503,6 +503,10 @@ impl Wm {
 
         self.set_frame_extents(&client)?;
 
+        if let Err(err) = self.send_synthetic_configure(&client) {
+            tracing::warn!(window = client.window, %err, "cannot send ConfigureNotify");
+        }
+
         match self.set_wm_state(&client, 1) {
             Ok(()) => tracing::debug!(window = client.window, "WM_STATE written"),
             Err(err) => tracing::warn!(window = client.window, %err, "cannot write WM_STATE"),
@@ -553,7 +557,7 @@ impl Wm {
             return;
         }
 
-        let scale = client.scale;
+        let scale = client.decoration_scale;
         let metrics = self.metrics().scaled(scale);
         let (frame_width, frame_height) = metrics.frame_size(client.width, client.height);
 
@@ -594,19 +598,61 @@ impl Wm {
         );
     }
 
+    /// Publish how much decoration surrounds the client.
+    ///
+    /// The order is `left, right, top, bottom` and the units are **device
+    /// pixels**, because that is the space the client window's own geometry is
+    /// in. A toolkit converts them with its own scale factor, which is how GTK
+    /// reads them: it takes `XGetGeometry` for the client, subtracts and adds
+    /// these numbers, and divides the result by the surface scale.
+    ///
+    /// Getting the order wrong is silent: a toolkit puts its shadow and its
+    /// popups in the wrong place and nothing errors.
     fn set_frame_extents(&self, client: &Client) -> Result<()> {
-        let metrics = self.metrics().scaled(client.scale);
-        let (left, top) = metrics.client_offset();
+        let metrics = self.metrics().scaled(client.decoration_scale);
         let extents = [
-            u32::from(metrics.side),
-            u32::from(metrics.title_height),
-            u32::from(metrics.side),
-            u32::from(metrics.bottom),
+            u32::from(metrics.side),         // left
+            u32::from(metrics.side),         // right
+            u32::from(metrics.title_height), // top
+            u32::from(metrics.bottom),       // bottom
         ];
-        let _ = (left, top);
 
         self.x11
             .set_cardinals(client.window, self.x11.atoms.net_frame_extents, &extents)
+    }
+
+    /// Tell the client where it ended up, as ICCCM 4.1.5 requires.
+    ///
+    /// Reparenting means the client's stored coordinates are wrong, and a
+    /// toolkit that never receives a synthetic ConfigureNotify can keep
+    /// positioning itself against its old parent's origin.
+    fn send_synthetic_configure(&self, client: &Client) -> Result<()> {
+        let event = x11rb::protocol::xproto::ConfigureNotifyEvent {
+            response_type: x11rb::protocol::xproto::CONFIGURE_NOTIFY_EVENT,
+            sequence: 0,
+            event: client.window,
+            window: client.window,
+            above: x11rb::NONE,
+            detail: 0,
+            x: client.x,
+            y: client.y,
+            width: client.width,
+            height: client.height,
+            border_width: 0,
+            override_redirect: 0,
+        };
+
+        self.x11
+            .conn
+            .send_event(
+                false,
+                client.window,
+                x11rb::protocol::xproto::EventMask::STRUCTURE_NOTIFY,
+                event,
+            )?
+            .check()?;
+
+        Ok(())
     }
 
     /// ICCCM 4.1.3.1: `WM_STATE` is a 32-bit property of type `WM_STATE`
@@ -884,7 +930,7 @@ impl Wm {
             return;
         };
 
-        let scale = self.clients[index].scale;
+        let scale = self.clients[index].decoration_scale;
         let metrics = self.metrics().scaled(scale);
         let (offset_x, offset_y) = metrics.client_offset();
 
@@ -1066,7 +1112,7 @@ impl Wm {
             return;
         };
 
-        let scale = client.scale;
+        let scale = client.decoration_scale;
         let metrics = self.metrics().scaled(scale);
         let (width, height) = metrics.frame_size(client.width, client.height);
 
@@ -1287,7 +1333,7 @@ impl Wm {
                     .position(|client| client.window == event.window)
                 {
                     if self.clients[index].frame.is_some() {
-                        let scale = self.clients[index].scale;
+                        let scale = self.clients[index].decoration_scale;
                         let metrics = self.metrics().scaled(scale);
                         let (width, height) = metrics.frame_size(event.width, event.height);
 
@@ -1628,7 +1674,7 @@ impl Wm {
                     .clients
                     .iter()
                     .find(|client| client.window == window)
-                    .map_or(1.0, |client| client.scale);
+                    .map_or(1.0, |client| client.decoration_scale);
                 let metrics = self.metrics().scaled(scale);
 
                 // A press in the title bar starts a move.
@@ -1792,7 +1838,7 @@ impl Wm {
         // rectangle, and re-rasterise the decoration at the new scale rather
         // than stretching the old pixels.
         for index in 0..self.clients.len() {
-            let current = self.clients[index].scale;
+            let current = self.clients[index].decoration_scale;
             let rect = crate::scale::Rect {
                 x: i32::from(self.clients[index].x),
                 y: i32::from(self.clients[index].y),
@@ -1802,7 +1848,7 @@ impl Wm {
             let scale = self.x11.scale_for_window(rect, current);
 
             if (scale - current).abs() > 0.001 {
-                self.clients[index].scale = scale;
+                self.clients[index].decoration_scale = scale;
                 let window = self.clients[index].window;
                 self.redraw_decoration(window);
             }

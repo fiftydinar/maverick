@@ -149,7 +149,20 @@ echo "   client $client is reparented into frame $parent_id"
 # reads to place shadows and popups.
 extents=$(xprop -id "$client" _NET_FRAME_EXTENTS 2>/dev/null)
 echo "$extents" | grep -q "=" || fail "_NET_FRAME_EXTENTS is not set on the managed window"
-echo "   _NET_FRAME_EXTENTS: ${extents#*= }"
+
+# Order is left, right, top, bottom. The sides are symmetric and the top is the
+# titlebar, so left == right and top > bottom. Getting the order wrong is silent
+# -- a toolkit just puts its shadow in the wrong place -- so it is asserted.
+values=$(echo "$extents" | sed 's/.*= //')
+left=$(echo "$values" | cut -d, -f1 | tr -d ' ')
+right=$(echo "$values" | cut -d, -f2 | tr -d ' ')
+top=$(echo "$values" | cut -d, -f3 | tr -d ' ')
+
+[ "$left" = "$right" ] \
+    || fail "_NET_FRAME_EXTENTS left ($left) != right ($right); the order is left, right, top, bottom"
+[ "$top" -gt "$right" ] \
+    || fail "_NET_FRAME_EXTENTS top ($top) is not the titlebar; the order is left, right, top, bottom"
+echo "   _NET_FRAME_EXTENTS: $values (left=$left right=$right top=$top)"
 
 # --- it is in the client list ----------------------------------------------
 # xprop prints CARDINALs in decimal while xwininfo prints ids in hex.

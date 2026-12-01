@@ -128,8 +128,17 @@ pub struct Client {
     /// Set when the client draws its own decorations through `_MOTIF_WM_HINTS`.
     pub decorated: bool,
     pub hints: SizeHints,
-    /// Scale of the output the window is on, frozen when it was last placed.
-    pub scale: f64,
+    /// Scale the *decoration* is drawn at, from the monitor the window is on.
+    ///
+    /// This is not the scale of the client's content. Scaling what an
+    /// application draws is the toolkit's job: the patched GTK and Qt builds
+    /// read the output's `DPI` property and rasterise at that scale themselves.
+    /// A window manager that tried to scale client pixels could not do it on
+    /// X11 anyway, and doing the geometry twice would disagree with the client.
+    ///
+    /// Used only for [`crate::decor::DecorMetrics::scaled`] and the frame
+    /// extents, which are the two things the WM actually draws or measures.
+    pub decoration_scale: f64,
     /// Stacking position, higher is on top. Kept because the X stacking order is
     /// the source of truth but the layout needs a stable order too.
     pub stack: u64,
@@ -173,7 +182,7 @@ impl Client {
             transient_for,
             decorated,
             hints,
-            scale: 1.0,
+            decoration_scale: 1.0,
             stack: 0,
         }
     }
