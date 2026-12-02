@@ -3,77 +3,134 @@
 What this build does not do, why, and what it would take. Written down so that
 "not implemented" is a known state rather than a surprise.
 
-## Implemented: the global application menu
+Two things this file is **not**: it does not describe how the implemented parts
+work (that is [`DESIGN.md`](DESIGN.md)), and it does not list anything as
+impossible without saying why. A feature was listed here once as unimplementable
+and was not; the correction is in the application-menu section below, because
+the wrong reasoning is worth remembering.
 
-The `appmenu` module shows the focused application's own menu bar — File, Edit,
-View and their submenus — and invokes its entries. This was previously listed
-here as unimplementable; that was wrong, and the correction matters.
+## The global application menu
 
-GTK has published a menu bar over D-Bus since 2.32, and GTK 3 and GTK 4 both
-still do. An application that calls `gtk_application_set_menubar()` exports its
-`GMenuModel` as an `org.gtk.Menus` object and stamps the bus name and object
-paths onto every one of its toplevel windows:
+The focused application's own `File` / `Edit` / `View` hierarchy is read over
+`org.gtk.Menus` and its entries are invoked through `org.gtk.Actions`. No
+application is patched, and no toolkit is linked: both are bus protocols, spoken
+by `zbus`, and the properties that point at them are read by `x11rb`.
 
-| property | meaning |
-|---|---|
-| `_GTK_UNIQUE_BUS_NAME` | the `:1.N` name to call |
-| `_GTK_APPLICATION_OBJECT_PATH` | the `org.gtk.Actions` object |
-| `_GTK_MENUBAR_OBJECT_PATH` | the `org.gtk.Menus` object for the menubar |
-| `_GTK_APP_MENU_OBJECT_PATH` | the same for the app menu, when there is one |
+The correction worth keeping: this used to be listed as impossible because X11
+has no protocol for a global menu bar. That is true and beside the point — GTK
+has published one over D-Bus since 2.32, and GTK 3 and GTK 4 both still do. A
+`GtkApplication` that calls `gtk_application_set_menubar()` exports its
+`GMenuModel` and stamps the bus name and object paths onto every one of its
+toplevel windows. See `gtk/gtkapplication-x11.c`,
+`gtk_application_impl_x11_handle_window_realize`, identical in the `gtk-3-24` and
+`main` branches. What is dead is the Unity-era
+`com.canonical.AppMenu.Registrar`, which needed patched toolkits.
 
-Source: `gtk/gtkapplication-x11.c`, `gtk_application_impl_x11_handle_window_realize`,
-identical in the `gtk-3-24` and `main` branches. The WM reads those properties off
-the focused window, calls `org.gtk.Menus.Start(au)`, walks the returned link
-graph, and invokes entries through `org.gtk.Actions.Activate(s, av, a{sv})`.
-See `src/appmenu.rs` and `src/appmenu/dbus.rs`.
+### Applications that publish nothing
 
-**No toolkit is involved.** `org.gtk.Menus` is a name on the bus, not a library:
-the model is read as D-Bus variants by the pure-Rust `zbus`, and the properties
-are read by `x11rb`. Nothing links `libgtk`, `libQt` or any other toolkit.
+**Many GNOME applications set no menubar at all.** They put nothing in
+`set_menubar()` and rely on GNOME Shell's `AppMenu` instead, which is a flat list
+built from the `.desktop` file's `Actions=` key. Those applications get an empty
+`appmenu` module.
 
-### What still does not work
+A `.desktop` fallback — `New Window`, `New Private Window`, `Quit` from
+`Actions=` — is not implemented. It would give those applications a working
+menu, just not a `File` / `Edit` hierarchy.
 
-- **Applications that never set a menubar.** Many GNOME applications put nothing
-  in `set_menubar()` and rely on GNOME Shell's `AppMenu` instead, which is a flat
-  list built from the `.desktop` file's `Actions=` key. Those get an empty bar.
-  A `.desktop` fallback is not implemented.
-- **Applications with only an in-window menubar** (most Qt applications, GTK
-  applications that do not use `GtkApplication`). There is no protocol for those
-  and none is possible without application cooperation.
-- **Qt.** `QGuiApplication` has `set_desktop_file_name` but publishes no menu
-  model; Qt's global menu support went through the dead Unity registrar.
-- **The dead route.** `com.canonical.AppMenu.Registrar` is not implemented and
-  will not be: it needed patched toolkits and never had real adoption.
-- **Keyboard navigation of the cascade.** Clicking works; arrow keys, mnemonics
-  and hover-to-open are not wired up. The mnemonic markers are parsed
-  (`label_and_mnemonic`), so underlines in the bar are the next step.
-- **The app menu as a separate button.** When an application publishes
-  `_GTK_APP_MENU_OBJECT_PATH` the menubar path is preferred; the flat app menu is
-  only used when there is no menubar.
+### Applications with an in-window menubar only
 
-### System tray: XEmbed
+Most Qt applications and any GTK application that does not use
+`GtkApplication`. There is no protocol for those and none is possible without
+the application's cooperation, because the menu exists only as widgets inside
+the client's own window.
 
-StatusNotifierItem over D-Bus is implemented (see below). The old XEmbed tray
+**Qt** is the specific case worth naming: `QGuiApplication` has
+`set_desktop_file_name` but publishes no menu model. Qt's global menu support
+went through the dead Unity registrar and was never replaced.
+
+### Keyboard navigation of the cascade
+
+Clicking works. Arrow keys, mnemonics, `Escape` and hover-to-open do not: a menu
+can be driven with the pointer only.
+
+The mnemonic marker is already parsed (`appmenu::label_and_mnemonic`), so
+`_File` becomes `File` with `F` known as the mnemonic. What is missing is
+drawing that underline and binding the key.
+
+### The app menu as a separate surface
+
+When an application publishes both, the menubar is preferred and the flat app
+menu is only used when there is no menubar. GNOME Shell shows them as one
+combined menu; this does not.
+
+## The system tray
+
+### XEmbed
+
+`StatusNotifierItem` over D-Bus is implemented. The old XEmbed tray
 (`_NET_SYSTEM_TRAY_S0`), which GTK2-era applications still use, is not: those
-applications will not show an icon. Modern toolkits all speak SNI, so this
-affects a shrinking set of programs.
+applications will not show an icon at all. Modern toolkits all speak SNI, so
+this affects a shrinking set of programs, but it is a hard failure rather than a
+degraded one.
 
-### System tray: StatusNotifierItem limits
+### Scrolling
 
-The watcher re-reads each item's properties on a timer rather than subscribing to
-`PropertiesChanged`, and it does not open the item's `Menu` object: a right click
-sends `ContextMenu` and the item positions its own menu, which works for
-libdbusmenu-based items but means the WM never renders the menu itself.
+Only `Activate`, `SecondaryActivate` and `ContextMenu` are sent. `Scroll` is
+not, so scrolling on a tray icon does nothing, and a volume icon cannot be
+adjusted with the wheel.
 
-Only the `Activate`, `SecondaryActivate` and `ContextMenu` calls are made. `Scroll`
-is not, so scrolling on a tray icon does nothing.
+### The item's own menu
+
+The WM does not read a tray item's `Menu` object. A right click sends
+`ContextMenu` and the item positions and draws its own menu window, which is why
+that menu is not themed or scaled like the rest of the desktop.
+
+### The hosting mode is decided once
+
+The tray owns `org.kde.StatusNotifierWatcher` when it can, and attaches to
+whoever holds it otherwise — that is how the same tray appears in a nested
+session and in the shell around it.
+
+But the decision is made at startup and never revisited. If the other watcher
+exits afterwards, the WM does not take the name over: the item list starts
+failing and the tray stays frozen at its last state until the WM is restarted.
+Taking the name over would mean re-owning it and rebuilding the subscriptions,
+which is a lifecycle change rather than a retry.
+
+### What is cached, and what that costs
+
+An item is re-read when it announces a change, and every item is re-read every
+30 seconds in case it does not. Decoded pixels are cached per item and keyed by
+a hash of the bytes the item sent, so an unchanged icon costs nothing after the
+first decode.
+
+The cost of that key: two icons with identical bytes are treated as one, and an
+icon that changes and changes back within one refresh cycle is not noticed. Both
+are correct for what tray icons do.
+
+## Window behaviour
 
 ### Snap and window rules
 
 Listed as `planned` in `plugins.rs`. Neither exists: there is no edge-drag
-tiling and no rule engine for "float this class" or "put that one on workspace 2".
+tiling and no rule engine for "float this class" or "put that one on workspace
+2". `super` + right-drag resizes, which is not the same thing.
+
+### A framed client cannot move its own frame
+
+A framed client's `ConfigureRequest` position is ignored; only its size is
+honoured, and the frame keeps the client at the decoration offset. A client that
+positions its own windows — a dialog that centres itself on the parent, for
+example — cannot move its frame yet.
+
+The size half is enough for what currently launches. Honouring the position
+needs the request translated from root coordinates into the frame before it is
+applied, and applying the root coordinates verbatim is exactly the bug that put
+clients at `0,0` in their own frame.
 
 ## Limitations that are structural
+
+These are not unfinished work. They are properties of the design, or of X11.
 
 ### Text shaping
 
@@ -129,12 +186,9 @@ screen. The server underneath is the one that knows.
 * The launcher keycodes are numeric (`9` Escape, `36` Return, `22` Backspace,
   `111` Up, `116` Down) which is wrong on non-PC layouts. It should go through
   the keysym map like the bindings do.
-* A framed client's `ConfigureRequest` position is ignored; only its size is
-  honoured, and the frame keeps the client at the decoration offset. A client
-  that positions its own windows (a dialog that centres itself on the parent,
-  for example) cannot move its frame yet. The size half is enough for what
-  currently launches, and honouring the position needs the request translated
-  from root coordinates into the frame before it is applied.
 * The event loop wakes once a second for the clock and module refreshes. Events
   wake it immediately, so this is not input latency; a format with `%S` still
   updates at one-second granularity.
+* A module measures in device pixels and holds no reference back into the WM.
+  Everything it reads arrives through one context struct, which is what keeps
+  enabling or reordering modules from being a code change.

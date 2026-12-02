@@ -26,21 +26,49 @@ is meant to sit in:
 
 ```
 src/
-  main.rs      argument parsing, logging, startup
-  config.rs    the TOML schema, with defaults and unknown-key rejection
-  x11.rs       connection, atoms, per-output DPI, ARGB visual, keymap
-  x11/atoms.rs every interned atom, generated from one table
-  client.rs    a managed window: kind, hints, state, title
-  wm.rs        policy: manage/unmanage, focus, stacking, EWMH, keys, events
-  layout.rs    stacking and tiling arrangement, one function each
-  decor.rs     decoration metrics and frame rendering
-  theme.rs     SVG loading, rasterisation cache, colours
-  text.rs      glyph rasterisation and blending
-  bar.rs       the bar window, its modules, and the launcher
-  plugins.rs   the catalogue the config is validated against
-themes/        the default SVG assets
-examples/      a commented configuration
+  main.rs       argument parsing, logging, startup
+  config.rs     the TOML schema, with defaults and unknown-key rejection
+  plugins.rs    the catalogue the config is validated against
+
+  x11.rs        connection, atoms, per-output DPI, ARGB visual, keymap
+  x11/atoms.rs  every interned atom, generated from one table
+  scale.rs      the per-output DPI table and its fallback chain
+  sync.rs       the _NET_WM_SYNC_REQUEST handshake
+
+  wm.rs         policy: manage/unmanage, focus, stacking, EWMH, keys, events
+  client.rs     a managed window: kind, hints, state, title
+  layout.rs     stacking and tiling arrangement, one function each
+  decor.rs      decoration metrics and frame rendering
+
+  theme.rs      SVG loading, rasterisation cache, palette injection
+  text.rs       glyph rasterisation, blending, rotated drawing
+  wallpaper.rs  root background: decode, scale per output, swap
+
+  bar.rs        the bar window, its modules, and the launcher
+  popup.rs      the cascading menu the application menu opens
+  dock.rs       the dock, on its own edge or folded into a bar
+  icons.rs      icon lookup: theme directories and _NET_WM_ICON
+
+  desktop.rs    .desktop parsing, search, and Exec quoting
+  spawn.rs      launching a client pinned to the display we manage
+  caffeine.rs   keeping the screen saver and DPMS away
+
+  appmenu.rs    the focused application's menu bar, over org.gtk.Menus
+  appmenu/dbus.rs  the org.gtk.Menus client
+  appmenu/off.rs   the stub for a build without D-Bus
+  tray.rs       the tray's types, and which backend is compiled
+  tray/sni.rs   the StatusNotifierItem watcher
+  tray/off.rs   the stub for a build without D-Bus
+
+themes/         the default SVG assets and their palette
+examples/       a commented configuration
+tests/          the Xvfb session and the performance harness
 ```
+
+Every `*/off.rs` exists so that both builds compile the same callers. The
+types those callers see are declared once in the parent module, never twice,
+because two hand-maintained copies of a struct are two chances to break one
+build while the other still passes.
 
 ### Coordinate model
 
@@ -112,11 +140,116 @@ it, so the code that moves windows never branches on the mode:
 Switching mode is per workspace (`super+space` by default), and the bar has a
 `layout` module that shows which one is active.
 
-The bar is laid out left to right. A `spacer` module is a flexible gap rather
-than a zero-width entry: one spacer right-aligns the group after it, and two or
-more put the group between the first and the last at the exact centre of the
-bar. The default layout uses two spacers around the clock, which is why the
-clock sits in the middle and the status group stays on the right edge.
+### The bar
+
+The bar can sit on any edge and is one window per output, drawn entirely by the
+WM at that output's scale. On a left or right edge it is a vertical column and
+the module text is rotated clockwise, so a long clock does not widen the bar.
+
+Modules are trait objects picked by name from the config, so enabling,
+disabling and reordering them is a config edit rather than a code change. Three
+kinds of module exist, and they differ in how they get their size:
+
+* **content-sized** ones measure their own text or icons every paint
+* **`spacer`** absorbs the leftover width, and is what turns a left-to-right
+  list into groups
+* **`dock`** measures the running and pinned applications the dock module holds,
+  which is why the bar needs the dock's items before it can lay itself out
+
+Layout is a single pass along the bar's axis — left to right, or top to bottom on
+a vertical bar — over the measured widths, then a second pass that assigns the
+leftover space to the spacers. With two spacers the group between them is centred
+and everything after the last one is pushed to the far edge; with one, the group
+after it is right-aligned. The default configuration uses two spacers with the
+dock between them, so the dock is centred and the clock lands on the right edge
+beside the status group.
+
+That second pass is why a spacer cannot simply report a width: `measure` gives
+the minimum, `layout_modules` gives the position, and hit testing uses the
+rewritten widths so a click lands on what was drawn.
+
+### The dock
+
+`[bar] position` and `[dock] position` are the same enum, and that is the whole
+rule for folding: **when both name the same edge, the bar draws the dock and no
+dock window is created.** Otherwise each reserves its own edge.
+
+A dock with its own window is one of three shapes, and only one of them is
+horizontal:
+
+| position | shape | reserves |
+|---|---|---|
+| `bottom` | horizontal strip, as wide as its items | height |
+| `left` | centred vertical column | width |
+| `right` | the mirror of `left` | width |
+
+A dock that is hidden — no items, or folded into a bar that will not draw it —
+publishes an all-zero strut, so it reserves nothing and maximized windows use
+the whole output. The strut array is positional (`_NET_WM_STRUT_PARTIAL` is
+left, right, top, bottom, then the start and end of each edge's extent), so a
+wrong index is not a compile error: it quietly reserves space on another edge.
+It is therefore built by one function taking plain numbers, and that function is
+unit-tested.
+
+The work area subtracts the bar's own reservation plus every client strut plus
+the dock's reservation on whichever edge it occupies. Missing the dock's right
+edge would leave maximized windows running underneath it.
+
+### The application menu
+
+Two surfaces, deliberately separate:
+
+**The bar module** draws the top-level entries of the focused application's menu
+bar — `File`, `Edit`, `View` — as buttons. It holds no model of its own.
+
+**`popup.rs`** draws what a click on one of those opens: a cascade of
+override-redirect windows, one per level, each rasterised with the same SVG
+background and glyph path as the bar. A row with a nested menu opens the next
+level beside it, flipped to the other side when it would run off the output, and
+the first level is clamped inside the output for the same reason.
+
+Only one cascade is ever open. Moving to a different row of a parent level
+replaces the levels to its right, which is what makes the cascade a path rather
+than a tree of windows. A click on a leaf reports the action; nothing in the WM
+knows what `New Window` means, which is the point of the protocol.
+
+The model is owned by the bar, not by the module. A module is a renderer that
+reads a snapshot out of its context, and the popup needs the same tree that the
+module draws — so the provider lives where both can reach it, and the module
+receives a slice. The model refreshes at one second, re-read on focus change,
+and the popup closes when the model no longer matches what it is showing.
+
+### The system tray
+
+Tray icons are not windows. An item publishes an object on the session bus, and
+the host draws the icon from `IconName` or `IconPixmap` and calls back into the
+item when it is clicked. Everything the WM needs is therefore protocol, and
+`zbus` is the only dependency this adds.
+
+D-Bus is asynchronous and the WM is not, so the tray runs on its own thread with
+its own tokio runtime. The WM sees `TrayHost::snapshot` and `TrayHost::click`,
+neither of which blocks; clicks are queued into the same channel the bus signals
+arrive on, so the thread sleeps until there is work.
+
+Two bus situations, one implementation:
+
+**Owned.** Nobody else holds `org.kde.StatusNotifierWatcher`, so the WM owns it
+and registrations arrive as method calls on its own interface. A registration
+method must not wait on the bus, so it normalises the id and posts it to the
+loop; the read happens there.
+
+**Secondary.** A shell already holds the name, which is the normal case when the
+WM runs nested inside GNOME. A watcher may have several hosts, so the WM
+registers as one and reads the item list from the existing watcher. The
+watcher's list drops the sender of a path-only registration, so the WM also
+subscribes to the registration call itself to recover it — that is what Electron
+and Ayatana need.
+
+Both modes are reconciled by a 30-second timer. In secondary mode the timer asks
+the watcher, which is authoritative. In owned mode there is nobody to ask, so it
+re-reads every id an item has **announced**, whether or not reading it
+succeeded: an item routinely registers before its object can be introspected,
+and a retry list built from what is on screen would lose that icon forever.
 
 ### Damage
 
@@ -151,6 +284,12 @@ full-frame upload per motion event.
   job; this WM only makes its own surfaces translucent for a compositor to blur.
 * **Bitmap themes.** Vector only, on purpose.
 * **Complex text shaping.** Latin-style left-to-right coverage; see `GAPS.md`.
+* **A toolkit dependency.** The two D-Bus protocols are spoken over the wire by
+  `zbus`, and the properties that point at them are read by `x11rb`. Nothing
+  links GTK, Qt or libdbus. `org.gtk.Menus` is a name on the bus, not a library,
+  the same way `org.freedesktop.*` needs no freedesktop code.
+* **Rendering a tray item's menu ourselves.** A right click sends
+  `ContextMenu` and the item positions its own menu.
 
 ## Event loop
 
@@ -160,3 +299,7 @@ events wake it immediately; the timeout exists only for the clock and the
 modules that refresh from outside X (tray, status). The old fixed 200 ms sleep
 is gone: it added up to 200 ms to every key and pointer event, which made a
 nested session feel slower than the server underneath it.
+
+The D-Bus clients are not on this loop at all. Both run on their own thread and
+publish a generation counter, so the bar repaints when something changed rather
+than because the bus was read.

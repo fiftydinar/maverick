@@ -118,12 +118,6 @@ pub const CATALOGUE: &[Plugin] = &[
         description: "drag a window to an edge to tile it",
         planned: true,
     },
-    Plugin {
-        name: "statusnotifier",
-        slot: Slot::Bar,
-        description: "StatusNotifierItem tray over D-Bus",
-        planned: true,
-    },
 ];
 
 pub fn find(name: &str) -> Option<&'static Plugin> {

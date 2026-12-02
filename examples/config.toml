@@ -104,6 +104,9 @@ scaling_range = "all"     # all, per-wallpaper
 enabled = []
 disabled = []
 
+# Defining any [[keys]] entry replaces the whole default set rather than adding
+# to it, so this block is the complete default table. Delete it entirely to get
+# the same bindings with `general.mod_key` as the modifier.
 [[keys]]
 keys = "super+Return"
 action = "spawn:foot"
@@ -135,6 +138,38 @@ action = "workspace:3"
 [[keys]]
 keys = "super+4"
 action = "workspace:4"
+
+[[keys]]
+keys = "super+h"
+action = "focus:left"
+
+[[keys]]
+keys = "super+l"
+action = "focus:right"
+
+[[keys]]
+keys = "super+j"
+action = "focus:down"
+
+[[keys]]
+keys = "super+k"
+action = "focus:up"
+
+[[keys]]
+keys = "super+shift+h"
+action = "move:left"
+
+[[keys]]
+keys = "super+shift+l"
+action = "move:right"
+
+[[keys]]
+keys = "super+shift+j"
+action = "move:down"
+
+[[keys]]
+keys = "super+shift+k"
+action = "move:up"
 
 [[keys]]
 keys = "super+ctrl+h"

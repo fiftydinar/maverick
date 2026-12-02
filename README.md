@@ -9,7 +9,7 @@ honest list of what is missing; read it before expecting a daily driver.
 
 ## What it is for
 
-Three things it does differently from most window managers:
+What it does differently from most window managers:
 
 **It does not composite.** The compositor selection stays free, so the server
 underneath keeps direct scanout, per-output variable refresh and HDR. A WM that
@@ -26,14 +26,14 @@ what makes fractional scales look right instead of fuzzy.
 **The system tray and the global menu bar speak D-Bus, and that dependency is
 optional.** Tray icons come from `org.kde.StatusNotifierItem`, which is what GTK3,
 Qt and Electron all publish. The menu bar comes from `org.gtk.Menus`, which is
-what any `GtkApplication` publishes when it sets a menubar. Both are pure protocol:
-no GTK, Qt or other toolkit is linked, and `zbus` is pulled in only by the two
-features that need it:
+what any `GtkApplication` publishes when it sets a menubar. Both are pure
+protocol: no GTK, Qt, libdbus or other toolkit is linked, and `zbus` is pulled in
+only by the two features that need it:
 
 ```toml
 [features]
 default = ["tray", "appmenu"]
-tray = ["dep:zbus"]
+tray = ["dep:zbus", "dep:futures-util", "dep:tokio"]
 appmenu = ["dep:zbus"]
 ```
 
@@ -46,6 +46,13 @@ File / Edit / View hierarchy is read over `org.gtk.Menus` — the same path GNOM
 Shell and Unity use — and its entries are invoked through `org.gtk.Actions`.
 Nothing is guessed and no application is patched. `docs/GAPS.md` says exactly
 which applications publish a menubar and which do not.
+
+**The tray sleeps when nothing is happening.** One bus match rule delivers
+change notifications, a name-owner watch drops the icons of a departing
+application, and a 30-second timer is the safety net for implementations that do
+not send any. Clicks arrive on the same channel, so the tray thread is idle
+rather than polling. See `docs/DESIGN.md` for the two hosting modes, which are
+how the same tray works both as the session's watcher and as a guest of GNOME's.
 
 ## Build
 
@@ -128,10 +135,20 @@ doing nothing.
 | `super+q` | close focused window |
 | `super+space` | toggle stacking / tiling |
 | `super+1` … `super+4` | workspace |
-| `super+ctrl+h/l/j/k` | resize the focused window |
+| `super+h/j/k/l` | focus the window in that direction |
+| `super+shift+h/j/k/l` | move the focused window in that direction |
+| `super+ctrl+h/j/k/l` | resize the focused window |
 | `super` + right-drag | resize the window under the pointer from its nearest corner |
 | `super+f` | fullscreen; covers the bar and dock until toggled off |
 | `super+r` | reload config |
+
+`super` is `general.mod_key`, so the whole table moves to another modifier with
+one config line.
+
+Defining **any** `[[keys]]` entry replaces this table entirely rather than adding
+to it. That is one line in `grab_keys`, and it is the reason the whole default
+set is a table in `config.rs` instead of being spread through the WM: there is
+exactly one place to copy from when customising.
 
 ## Theme
 
@@ -189,6 +206,8 @@ do too.
 
 * [`docs/DESIGN.md`](docs/DESIGN.md) — architecture and the reasoning behind it
 * [`docs/GAPS.md`](docs/GAPS.md) — what is not implemented, and why
+* [`PERFORMANCE.md`](PERFORMANCE.md) — what it costs, measured, and the method
+* [`examples/config.toml`](examples/config.toml) — every key, commented
 
 ## What is in the box
 
