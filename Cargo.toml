@@ -19,7 +19,7 @@ path = "src/main.rs"
 # `tray`       system tray: StatusNotifierWatcher.
 # `appmenu`    the focused application's own menu bar, over org.gtk.Menus.
 default = ["tray", "appmenu"]
-tray = ["dep:zbus"]
+tray = ["dep:zbus", "dep:futures-util"]
 appmenu = ["dep:zbus"]
 
 [dependencies]
@@ -52,6 +52,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Only with the `tray` or `appmenu` features; see [features]. Pure Rust: no
 # libdbus, no C.
 zbus = { version = "6", optional = true }
+# Streaming the bus monitor that maps path-only tray registrations to senders.
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 
 anyhow = "1"
 # localtime_r for the clock, and nothing else.

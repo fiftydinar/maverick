@@ -27,24 +27,27 @@ clamp_to_work_area = true
 
 [bar]
 enabled = true
-# Logical pixels. Multiplied by the output's scale before drawing.
+# "top", "bottom", "left" or "right". A dock with the same position is folded
+# into this bar; a dock on another edge keeps its own window.
+position = "top"
+# Thickness in logical pixels. Multiplied by the output's scale before drawing.
 height = 32
 margin = 0
 font = ""
 font_size = 11.5
 # Left to right. Remove a name to remove the module; order is the layout.
 # A spacer is a flexible gap: with two of them the group between them is
-# centred, and the last group is pushed to the right edge. The `dock` module
-# between the spacers is what integrates a `position = "top"` dock in the bar.
+# centred, and the last group is pushed to the far edge. The `dock` module
+# draws a dock that has the same position as the bar.
 modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray", "ethernet", "sound", "status", "caffeine", "clock"]
 
 [bar.module_options.clock]
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
 format = "%a %d %b %H:%M"
 
-# `left`, `right`, `bottom`, or `top` (integrated in the bar between the two
-# spacers). `top` is the built-in default. `left` and `right` are centred
-# vertical columns on that edge.
+# `left`, `right`, `bottom`, or `top`. When this matches `[bar] position` the
+# bar draws the dock in its own module; otherwise it is a separate window on
+# this edge. `top` is the built-in default.
 # Pinned entries are desktop ids, application names, or executables; a pinned
 # app that is running shows its window instead of a second icon.
 [dock]

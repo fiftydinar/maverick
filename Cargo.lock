@@ -468,6 +468,7 @@ dependencies = [
  "anyhow",
  "fontdb",
  "fontdue",
+ "futures-util",
  "image",
  "libc",
  "png",

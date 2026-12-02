@@ -75,6 +75,8 @@ pub struct Dock {
     /// Icon rectangles from the last paint, for hit testing.
     slots: Vec<Slot>,
     position: DockPosition,
+    /// True when the bar draws this dock; no dock window is shown.
+    integrated: bool,
     geometry: (i16, i16, u16, u16),
     focused_class: Option<String>,
     click_flash: Option<ClickFlash>,
@@ -146,6 +148,7 @@ impl Dock {
             items: Vec::new(),
             slots: Vec::new(),
             position: config.position,
+            integrated: wm.config.dock_on_bar_edge(),
             geometry: (0, 0, wm.x11.width, height_px),
             focused_class: None,
             click_flash: None,
@@ -217,7 +220,7 @@ impl Dock {
                 .height(u32::from(height)),
         )?;
 
-        if count == 0 || self.position.is_integrated() {
+        if count == 0 || self.integrated {
             let _ = wm.x11.conn.unmap_window(self.window);
         } else {
             let _ = wm.x11.conn.map_window(self.window);
@@ -227,12 +230,16 @@ impl Dock {
     }
 
     fn publish_strut(&self, x11: &X11) -> Result<()> {
-        let strut = strut_for(
-            self.position,
-            self.height_px,
-            self.geometry,
-            self.items.is_empty(),
-        );
+        let strut = if self.integrated {
+            [0; 12]
+        } else {
+            strut_for(
+                self.position,
+                self.height_px,
+                self.geometry,
+                self.items.is_empty(),
+            )
+        };
         x11.set_cardinals(self.window, x11.atoms.net_wm_strut_partial, &strut)?;
         Ok(())
     }
@@ -273,7 +280,7 @@ impl Dock {
 
     /// Thickness the dock reserves at the bottom edge, in device pixels.
     pub fn reserved_bottom(&self) -> u16 {
-        if self.items.is_empty() || self.position != DockPosition::Bottom {
+        if self.integrated || self.items.is_empty() || self.position != DockPosition::Bottom {
             0
         } else {
             self.height_px
@@ -282,7 +289,7 @@ impl Dock {
 
     /// Thickness the dock reserves at the left edge, in device pixels.
     pub fn reserved_left(&self) -> u16 {
-        if self.items.is_empty() || self.position != DockPosition::Left {
+        if self.integrated || self.items.is_empty() || self.position != DockPosition::Left {
             0
         } else {
             self.height_px
@@ -291,7 +298,7 @@ impl Dock {
 
     /// Thickness the dock reserves at the right edge, in device pixels.
     pub fn reserved_right(&self) -> u16 {
-        if self.items.is_empty() || self.position != DockPosition::Right {
+        if self.integrated || self.items.is_empty() || self.position != DockPosition::Right {
             0
         } else {
             self.height_px
@@ -326,6 +333,7 @@ impl Dock {
         self.height_px = scaled(wm.config.dock.height, self.scale);
         self.icon_px = scaled(wm.config.dock.icon_size, self.scale);
         self.position = wm.config.dock.position;
+        self.integrated = wm.config.dock_on_bar_edge();
 
         self.place(wm)?;
         self.publish_strut(&wm.x11)?;
@@ -429,6 +437,7 @@ impl Dock {
 
         self.items = items;
         self.position = config.position;
+        self.integrated = wm.config.dock_on_bar_edge();
         self.focused_class = self
             .items
             .iter()
@@ -444,7 +453,7 @@ impl Dock {
     }
 
     pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
-        if self.items.is_empty() || self.position.is_integrated() {
+        if self.items.is_empty() || self.integrated {
             self.slots.clear();
             return Ok(());
         }
@@ -800,7 +809,7 @@ fn strut_for(
 ) -> [u32; 12] {
     let (x, y, width, height) = geometry;
 
-    if empty || position.is_integrated() {
+    if empty || position == DockPosition::Top {
         return [0; 12];
     }
 

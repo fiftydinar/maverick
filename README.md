@@ -4,7 +4,7 @@ An X11 stacking and tiling window manager, written in Rust directly against
 [`x11rb`](https://github.com/psychon/x11rb). No toolkit, no Xlib, no xcb.
 
 Status: **early**. It starts, manages windows, tiles and stacks, draws its own
-decorations and a top bar, and reads per-output scale. `docs/GAPS.md` is the
+decorations and an edge bar, and reads per-output scale. `docs/GAPS.md` is the
 honest list of what is missing; read it before expecting a daily driver.
 
 ## What it is for
@@ -78,13 +78,15 @@ inner_gap = 6
 outer_gap = 6
 
 [bar]
+position = "top"              # top, bottom, left or right
 height = 32                   # logical pixels
 modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray", "ethernet", "sound", "status", "caffeine", "clock"]
 
 [bar.module_options.clock]
 format = "%a %d %b %H:%M"     # any strftime format
 
-# `left`, `right`, `bottom`, or `top` (integrated in the bar between the spacers).
+# `left`, `right`, `bottom`, or `top`; matching the bar's position puts the
+# dock inside the bar instead of in a separate window.
 [dock]
 position = "top"
 height = 64
@@ -102,13 +104,13 @@ buttons = ["minimize", "maximize", "close", "pin"]
 Modules are listed by name and drawn in that order. Removing a name removes the
 module; `[plugins] disabled = [...]` turns one off without editing the order.
 A `spacer` is a flexible gap: one right-aligns what follows it, and two put the
-group between them in the exact centre of the bar. With `position = "top"` the
-`dock` module goes between the spacers, so the dock is centred and the clock
-lands on the right with the status group.
-
-The other three positions give the dock a window of its own: `bottom` is a
-horizontal strip along the bottom edge, and `left` and `right` are centred
-vertical columns. Each reserves its thickness through `_NET_WM_STRUT_PARTIAL`,
+group between them in the exact centre of the bar. The bar can sit on any edge:
+`top`, `bottom`, `left` or `right`. A left/right bar is a vertical column; its
+text is rotated so it stays readable without widening the bar. When the dock's
+`position` matches the bar's, the `dock` module draws it inside the bar and no
+separate dock window is created. Otherwise the dock keeps its own window:
+`bottom` is a horizontal strip, and `left`/`right` are centred vertical
+columns. Each surface reserves its thickness through `_NET_WM_STRUT_PARTIAL`,
 so maximized and tiled windows stop at it.
 
 The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
@@ -193,15 +195,15 @@ do too.
 | | |
 |---|---|
 | stacking and tiling | per workspace, `super+space` toggles |
-| top bar | one per output, at that output's own scale; the clock opens a month calendar |
+| edge bar | top, bottom, left or right, one per output at that output's own scale; the clock opens a month calendar |
 | wallpaper | per output and per workspace, with image, gradient or solid colour |
-| dock | per output, dynamic length, hidden when empty; `position = "left"`, `"right"`, `"bottom"` or integrated `"top"`; window-count badges and hover thumbnails for multi-window apps |
+| dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; window-count badges and hover thumbnails for multi-window apps |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
 | status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |
 | sound | default sink volume and mute, click to toggle mute |
 | caffeine | keeps the X screen saver and DPMS awake until toggled off |
-| system tray | StatusNotifierItem over D-Bus, optional |
+| system tray | StatusNotifierItem over D-Bus, optional; attaches to an existing GNOME/KDE watcher when nested, and reads Electron `IconThemePath` icons |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |

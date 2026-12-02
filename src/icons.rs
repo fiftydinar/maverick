@@ -72,6 +72,19 @@ impl IconCache {
         }
     }
 
+    /// Add an `IconThemePath` published by a tray item. Chromium/Electron put
+    /// their status icons in a private temporary directory, so the named icon
+    /// is not in any system theme.
+    pub fn add_root(&mut self, root: &str) {
+        if root.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(root);
+        if root.is_dir() && !self.roots.contains(&root) {
+            self.roots.insert(0, root);
+        }
+    }
+
     /// Icon for a named application, sized for the target.
     pub fn themed(&mut self, name: &str, size: u16) -> Option<Raster> {
         if name.is_empty() || size == 0 {

@@ -1,4 +1,4 @@
-//! The top bar, its modules, and the launcher.
+//! The edge bar, its modules, and the launcher.
 //!
 //! The bar is a `_NET_WM_WINDOW_TYPE_DOCK` window owned by the WM. It publishes
 //! `_NET_WM_STRUT_PARTIAL`, so tiled and maximized windows stop below it, and it
@@ -23,7 +23,7 @@ use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
 };
 
-use crate::config::{Config, LayoutMode};
+use crate::config::{Config, DockPosition, LayoutMode};
 use crate::decor::blit;
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
@@ -94,7 +94,13 @@ pub struct ModuleCtx<'a> {
     pub theme: &'a Theme,
     pub bar: &'a BarContext,
     pub scale: f64,
+    /// Bar thickness in device pixels: the window height on a horizontal bar,
+    /// the window width on a vertical one.
     pub height: i32,
+    /// True for a left or right bar, where modules are stacked along y.
+    pub vertical: bool,
+    /// The edge the bar is attached to, for indicators that point inwards.
+    pub position: DockPosition,
     pub clock: String,
     /// Which mouse button started the click, for modules that have more than
     /// one action per item.
@@ -113,8 +119,12 @@ pub struct Bar {
     /// Which output this bar belongs to. Everything it draws is scaled by that
     /// output's own factor, so a bar on a 1x monitor is not drawn at 2x.
     output_index: usize,
+    /// Which edge of the output the bar is attached to.
+    position: DockPosition,
+    /// Thickness of the bar, in device pixels: its height on a horizontal
+    /// edge, or its width on a vertical one.
     height_px: u16,
-    /// Margin between the output's top edge and the bar, in device pixels.
+    /// Margin between the output's edge and the bar, in device pixels.
     margin_px: u16,
     scale: f64,
     modules: Vec<Box<dyn Module>>,
@@ -239,6 +249,7 @@ impl Bar {
         let mut bar = Self {
             window,
             output_index,
+            position: wm.config.bar.position,
             height_px,
             margin_px: 0,
             scale,
@@ -270,20 +281,17 @@ impl Bar {
     fn place(&mut self, wm: &Wm, margin_logical: u16) -> Result<()> {
         let margin = ((f64::from(margin_logical) * self.scale).round() as i16).max(0);
 
-        // Along its own output's top edge, no wider than that output. A bar that
-        // spans the root would be drawn at one density across two monitors.
-        let (ox, oy, ow) = wm
+        let (ox, oy, ow, oh) = wm
             .outputs
             .get(self.output_index)
-            .map(|output| (output.x, output.y, output.width))
-            .unwrap_or((0, 0, wm.x11.width));
+            .map(|output| (output.x, output.y, output.width, output.height))
+            .unwrap_or((0, 0, wm.x11.width, wm.x11.height));
 
-        let x = ox + margin;
-        let y = oy + margin;
-        let width = ow.saturating_sub((margin * 2) as u16);
+        self.position = wm.config.bar.position;
+        let (x, y, width, height) = bar_rect(self.position, ox, oy, ow, oh, margin, self.height_px);
 
         self.margin_px = margin.max(0) as u16;
-        self.geometry = (x, y, width, self.height_px);
+        self.geometry = (x, y, width, height);
 
         wm.x11.conn.configure_window(
             self.window,
@@ -291,32 +299,44 @@ impl Bar {
                 .x(i32::from(x))
                 .y(i32::from(y))
                 .width(u32::from(width))
-                .height(u32::from(self.height_px)),
+                .height(u32::from(height)),
         )?;
 
         Ok(())
     }
 
-    /// Reserve the bar's height so tiled windows start below it.
-    fn publish_strut(&self, x11: &X11) -> Result<()> {
+    fn vertical(&self) -> bool {
+        self.position.is_vertical()
+    }
+
+    /// The point just outside the bar where a popup should start, measured
+    /// along the bar from its origin.
+    fn popup_anchor(&self, along: i32) -> (i16, i16) {
         let (x, y, width, height) = self.geometry;
-        let top = u32::from(y.max(0) as u16) + u32::from(height);
+        match self.position {
+            DockPosition::Top => (
+                x.saturating_add(along as i16),
+                y.saturating_add(height as i16),
+            ),
+            DockPosition::Bottom => (x.saturating_add(along as i16), y),
+            DockPosition::Left => (
+                x.saturating_add(width as i16),
+                y.saturating_add(along as i16),
+            ),
+            DockPosition::Right => (x, y.saturating_add(along as i16)),
+        }
+    }
 
-        let strut = [
-            0,
-            0,
-            top,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            u32::from(x.max(0) as u16),
-            u32::from(x.max(0) as u16) + u32::from(width),
-        ];
+    /// Axis coordinate of a pointer event: x on a horizontal bar, y on a
+    /// vertical one.
+    fn axis(&self, x: i32, y: i32) -> i32 {
+        if self.vertical() { y } else { x }
+    }
 
+    /// Reserve the bar's thickness on its edge. A bar drawn over an existing
+    /// panel still has to make tiled/maximized windows stop at it.
+    fn publish_strut(&self, x11: &X11) -> Result<()> {
+        let strut = bar_strut(self.position, self.geometry, x11.width, x11.height);
         x11.set_cardinals(self.window, x11.atoms.net_wm_strut_partial, &strut)?;
         Ok(())
     }
@@ -365,11 +385,34 @@ impl Bar {
                 .is_some_and(|thumbnails| thumbnails.window == window)
     }
 
-    /// Height the bar reserves from its output's top edge, in device pixels.
-    /// This is relative to the output, not a root coordinate: adding the
-    /// output's own y again would push windows far down on a second monitor.
+    /// Thickness and margin the bar reserves on its edge, in device pixels.
+    /// These are relative to the output, not root coordinates: adding the
+    /// output's own origin again would push windows far down on a second
+    /// monitor.
+    fn reserved(&self) -> (u16, u16, u16, u16) {
+        let thickness = self.height_px.saturating_add(self.margin_px);
+        match self.position {
+            DockPosition::Top => (0, 0, thickness, 0),
+            DockPosition::Bottom => (0, 0, 0, thickness),
+            DockPosition::Left => (thickness, 0, 0, 0),
+            DockPosition::Right => (0, thickness, 0, 0),
+        }
+    }
+
+    pub fn reserved_left(&self) -> u16 {
+        self.reserved().0
+    }
+
+    pub fn reserved_right(&self) -> u16 {
+        self.reserved().1
+    }
+
     pub fn reserved_top(&self) -> u16 {
-        self.height_px.saturating_add(self.margin_px)
+        self.reserved().2
+    }
+
+    pub fn reserved_bottom(&self) -> u16 {
+        self.reserved().3
     }
 
     pub fn launcher_open(&self) -> bool {
@@ -455,15 +498,23 @@ impl Bar {
             return;
         }
 
-        let width = (460.0 * self.scale).round() as u16;
-        let height = ((MENU_ROWS as f64 + 1.5) * 25.0 * self.scale).round() as u16;
-        let (x, y, ..) = self.geometry;
+        let width = (460.0 * self.scale).round().max(1.0) as u16;
+        let height = ((MENU_ROWS as f64 + 1.5) * 25.0 * self.scale)
+            .round()
+            .max(1.0) as u16;
+        let (x, y, bar_width, bar_height) = self.geometry;
+        let (x, y) = match self.position {
+            DockPosition::Top => (x, y.saturating_add(bar_height as i16)),
+            DockPosition::Bottom => (x, y.saturating_sub(height as i16)),
+            DockPosition::Left => (x.saturating_add(bar_width as i16), y),
+            DockPosition::Right => (x.saturating_sub(width as i16), y),
+        };
+        let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
+        let max_y = (i32::from(x11.height) - i32::from(height)).max(0);
+        let x = i32::from(x).clamp(0, max_x) as i16;
+        let y = i32::from(y).clamp(0, max_y) as i16;
 
-        match Menu::open(
-            x11,
-            (x, y + self.height_px as i16, width, height),
-            self.scale,
-        ) {
+        match Menu::open(x11, (x, y, width, height), self.scale) {
             Ok(menu) => self.menu = Some(menu),
             Err(err) => tracing::warn!(%err, "cannot open the launcher"),
         }
@@ -518,7 +569,7 @@ impl Bar {
             return Ok(false);
         }
 
-        let Some((module_index, offset, _)) = self.hit_test(x) else {
+        let Some((module_index, offset, _)) = self.hit_test(x, y) else {
             self.close_thumbnails(&wm.x11);
             return Ok(false);
         };
@@ -562,10 +613,8 @@ impl Bar {
             })
             .collect();
         let left = self.positions.get(module_index).copied().unwrap_or(0);
-        let anchor = (
-            i32::from(self.geometry.0) + left + padding + index as i32 * step + icon / 2,
-            i32::from(self.geometry.1) + i32::from(self.height_px),
-        );
+        let along = left + padding + index as i32 * step + icon / 2;
+        let anchor = self.popup_anchor(along);
 
         self.close_thumbnails(&wm.x11);
         match ThumbPopup::open(
@@ -573,7 +622,7 @@ impl Bar {
             &mut wm.theme,
             &wm.text,
             &windows,
-            (anchor.0 as i16, anchor.1 as i16),
+            anchor,
             self.scale,
         ) {
             Ok(Some(thumbnails)) => {
@@ -1076,7 +1125,7 @@ impl Bar {
             return Ok(());
         }
 
-        let Some((index, offset, width)) = self.hit_test(x) else {
+        let Some((index, offset, width)) = self.hit_test(x, y) else {
             // A click on the bar but outside every module: dismiss the menu,
             // the same as a click anywhere else on the desktop.
             self.close_appmenu(&wm.x11);
@@ -1102,7 +1151,13 @@ impl Bar {
             theme: &wm.theme,
             bar: &context,
             scale: self.scale,
-            height: i32::from(self.height_px),
+            height: i32::from(if self.vertical() {
+                self.geometry.2
+            } else {
+                self.height_px
+            }),
+            vertical: self.vertical(),
+            position: self.position,
             clock,
             tray_button: button,
             glyphs: &glyphs,
@@ -1131,11 +1186,8 @@ impl Bar {
             Some(ClickAction::ToggleCalendar) => {
                 let left = self.positions.get(index).copied().unwrap_or(0);
                 let width = self.widths.get(index).copied().unwrap_or(0);
-                let anchor = (
-                    i32::from(self.geometry.0) + left + i32::from(width) / 2,
-                    i32::from(self.geometry.1) + i32::from(self.height_px),
-                );
-                self.toggle_calendar(wm, (anchor.0 as i16, anchor.1 as i16))?;
+                let anchor = self.popup_anchor(left + i32::from(width) / 2);
+                self.toggle_calendar(wm, anchor)?;
             }
             Some(ClickAction::ToggleCaffeine) => {
                 if let Err(err) = wm.toggle_caffeine() {
@@ -1146,16 +1198,11 @@ impl Bar {
                 wm.activate_dock_window(window);
             }
             Some(ClickAction::OpenAppMenu { entry, offset }) => {
-                // The button's left edge on the screen: the module's offset in
-                // the bar, plus its offset inside the module.
+                // The button's start on the screen: the module's offset in the
+                // bar, plus its offset inside the module.
                 let left = self.positions.get(index).copied().unwrap_or(0);
-
-                let anchor = (
-                    i32::from(self.geometry.0) + left + offset,
-                    i32::from(self.geometry.1) + i32::from(self.height_px),
-                );
-
-                self.open_appmenu(wm, entry, (anchor.0 as i16, anchor.1 as i16))?;
+                let anchor = self.popup_anchor(left + offset);
+                self.open_appmenu(wm, entry, anchor)?;
             }
             None => {
                 // Any other click on the bar dismisses an open menu.
@@ -1171,12 +1218,13 @@ impl Bar {
         Ok(())
     }
 
-    fn hit_test(&self, x: i32) -> Option<(usize, i32, u16)> {
+    fn hit_test(&self, x: i32, y: i32) -> Option<(usize, i32, u16)> {
+        let axis = self.axis(x, y);
         for (index, width) in self.widths.iter().enumerate() {
             let left = self.positions.get(index).copied().unwrap_or(0);
             let width_i32 = i32::from(*width);
-            if x >= left && x < left + width_i32 {
-                return Some((index, x - left, *width));
+            if axis >= left && axis < left + width_i32 {
+                return Some((index, axis - left, *width));
             }
         }
 
@@ -1219,7 +1267,7 @@ impl Bar {
             }
         }
 
-        if wm.config.dock.position.is_integrated() {
+        if wm.config.dock_integrated() {
             let x11 = &wm.x11;
             let text = &wm.text;
             let accent = wm.theme.accent;
@@ -1284,8 +1332,9 @@ impl Bar {
     }
 
     fn paint_bar(&mut self, wm: &mut Wm) -> Result<()> {
-        let width = self.geometry.2;
-        let height = self.height_px;
+        let (width, height) = (self.geometry.2, self.geometry.3);
+        let vertical = self.vertical();
+        let axis_length = i32::from(if vertical { height } else { width });
 
         if width == 0 || height == 0 {
             return Ok(());
@@ -1305,7 +1354,9 @@ impl Bar {
             theme: &wm.theme,
             bar: &context,
             scale: self.scale,
-            height: i32::from(height),
+            height: i32::from(if vertical { width } else { height }),
+            vertical,
+            position: self.position,
             clock,
             tray_button: crate::tray::TrayClick::Activate,
             glyphs: &glyphs,
@@ -1324,7 +1375,7 @@ impl Bar {
             .map(|module| module.name() == "spacer")
             .collect();
 
-        self.positions = layout_modules(&mut self.widths, &spacers, i32::from(width));
+        self.positions = layout_modules(&mut self.widths, &spacers, axis_length);
 
         for (index, module) in self.modules.iter().enumerate() {
             let x = self.positions[index];
@@ -1486,6 +1537,114 @@ fn scaled_height(logical: u16, scale: f64) -> u16 {
     ((f64::from(logical) * scale).round() as u16).max(8)
 }
 
+/// Geometry of a bar on one edge of an output.
+///
+/// `margin` is already in device pixels. The returned tuple is
+/// `(x, y, width, height)` in root coordinates.
+fn bar_rect(
+    position: DockPosition,
+    ox: i16,
+    oy: i16,
+    ow: u16,
+    oh: u16,
+    margin: i16,
+    thickness: u16,
+) -> (i16, i16, u16, u16) {
+    let margin = margin.max(0);
+    let t = i32::from(thickness);
+    let ox = i32::from(ox);
+    let oy = i32::from(oy);
+    let ow = i32::from(ow);
+    let oh = i32::from(oh);
+    let m = i32::from(margin);
+
+    let (x, y, width, height) = match position {
+        DockPosition::Top => (ox + m, oy + m, ow - m * 2, t),
+        DockPosition::Bottom => (ox + m, oy + oh - m - t, ow - m * 2, t),
+        DockPosition::Left => (ox + m, oy + m, t, oh - m * 2),
+        DockPosition::Right => (ox + ow - m - t, oy + m, t, oh - m * 2),
+    };
+
+    (
+        x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        width.clamp(1, i32::from(u16::MAX)) as u16,
+        height.clamp(1, i32::from(u16::MAX)) as u16,
+    )
+}
+
+/// `_NET_WM_STRUT_PARTIAL` for a bar on `position`.
+///
+/// The twelve values are left, right, top and bottom thickness, then the start
+/// and end of each reserved edge's extent. Reserving the whole distance from
+/// the bar to the root edge is what makes a bottom bar on a non-primary output
+/// still stop maximized windows.
+fn bar_strut(
+    position: DockPosition,
+    geometry: (i16, i16, u16, u16),
+    root_width: u16,
+    root_height: u16,
+) -> [u32; 12] {
+    let (x, y, width, height) = geometry;
+    let x = i32::from(x);
+    let y = i32::from(y);
+    let width = i32::from(width);
+    let height = i32::from(height);
+    let root_width = i32::from(root_width);
+    let root_height = i32::from(root_height);
+
+    let x0 = x.max(0) as u32;
+    let x1 = (x + width).max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let y1 = (y + height).max(0) as u32;
+
+    match position {
+        DockPosition::Top => [
+            0,
+            0,
+            (y + height).max(0) as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            x0,
+            x1,
+        ],
+        DockPosition::Bottom => [
+            0,
+            0,
+            0,
+            (root_height - y).max(0) as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            x0,
+            x1,
+        ],
+        DockPosition::Left => [(x + width).max(0) as u32, 0, 0, 0, y0, y1, 0, 0, 0, 0, 0, 0],
+        DockPosition::Right => [
+            0,
+            (root_width - x).max(0) as u32,
+            0,
+            0,
+            0,
+            0,
+            y0,
+            y1,
+            0,
+            0,
+            0,
+            0,
+        ],
+    }
+}
+
 /// Place the modules along the bar.
 ///
 /// A spacer is a flexible gap, not a zero-width module. One spacer pushes
@@ -1641,10 +1800,19 @@ impl Module for StartModule {
         let size = (GLYPH * 1.4 * ctx.scale).round() as u16;
         let padding = (PADDING * ctx.scale) as i32;
 
-        // Centre the glyph inside the module rather than pinning it left, so a
-        // wider module (a taller bar) does not leave the logo stranded.
-        let glyph_x = x + padding + ((i32::from(width) - padding * 2 - i32::from(size)) / 2).max(0);
-        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
+        // Centre the glyph inside the module rather than pinning it left. On a
+        // vertical bar the module's axis is y, so the same rule is transposed.
+        let (glyph_x, y) = if ctx.vertical {
+            (
+                (i32::from(canvas.width) - i32::from(size)) / 2,
+                x + padding + ((i32::from(width) - padding * 2 - i32::from(size)) / 2).max(0),
+            )
+        } else {
+            (
+                x + padding + ((i32::from(width) - padding * 2 - i32::from(size)) / 2).max(0),
+                (i32::from(canvas.height) - i32::from(size)) / 2,
+            )
+        };
 
         if let Some(image) = ctx.glyphs.get("start") {
             blit(canvas, image, glyph_x, y, 1.0);
@@ -1737,14 +1905,26 @@ impl Module for AppMenuModule {
                 continue;
             };
 
-            ctx.text.draw(
-                canvas,
-                entry.label(),
-                (cursor + padding) as f32,
-                baseline,
-                px,
-                ctx.theme.bar_foreground,
-            );
+            if ctx.vertical {
+                let (rotated_width, _) = ctx.text.rotated_size(entry.label(), px);
+                ctx.text.draw_rotated_cw(
+                    canvas,
+                    entry.label(),
+                    (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                    cursor + padding,
+                    px,
+                    ctx.theme.bar_foreground,
+                );
+            } else {
+                ctx.text.draw(
+                    canvas,
+                    entry.label(),
+                    (cursor + padding) as f32,
+                    baseline,
+                    px,
+                    ctx.theme.bar_foreground,
+                );
+            }
 
             cursor += width;
         }
@@ -1779,20 +1959,31 @@ impl Module for LauncherModule {
         ctx.text.measure("Applications", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let px = 11.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
 
-        ctx.text.draw(
-            canvas,
-            "Applications",
-            (x + padding) as f32,
-            baseline,
-            px,
-            ctx.theme.bar_foreground,
-        );
+        if ctx.vertical {
+            let (rotated_width, _) = ctx.text.rotated_size("Applications", px);
+            ctx.text.draw_rotated_cw(
+                canvas,
+                "Applications",
+                (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                x + padding,
+                px,
+                ctx.theme.bar_foreground,
+            );
+        } else {
+            ctx.text.draw(
+                canvas,
+                "Applications",
+                (x + padding) as f32,
+                baseline,
+                px,
+                ctx.theme.bar_foreground,
+            );
+        }
     }
 
     fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
@@ -1811,8 +2002,7 @@ impl Module for WorkspacesModule {
         ((21.0 * ctx.scale) as u16).saturating_mul(ctx.bar.workspaces as u16)
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let pill = (21.0 * ctx.scale) as i32;
         let px = 10.5 * ctx.scale as f32;
 
@@ -1820,7 +2010,11 @@ impl Module for WorkspacesModule {
             let label = (index + 1).to_string();
             let text_width = ctx.text.measure(&label, px).0;
             let centre = x + index as i32 * pill + pill / 2;
-            let baseline = ctx.height as f32 / 2.0 + px * 0.36;
+            let baseline = if ctx.vertical {
+                centre as f32 + px * 0.36
+            } else {
+                ctx.height as f32 / 2.0 + px * 0.36
+            };
 
             let colour = if index == ctx.bar.current_workspace {
                 ctx.theme.accent
@@ -1828,14 +2022,13 @@ impl Module for WorkspacesModule {
                 ctx.theme.bar_foreground.with_alpha(0x90)
             };
 
-            ctx.text.draw_bold(
-                canvas,
-                &label,
-                centre as f32 - text_width / 2.0,
-                baseline,
-                px,
-                colour,
-            );
+            let text_x = if ctx.vertical {
+                (i32::from(canvas.width) as f32 - text_width) / 2.0
+            } else {
+                centre as f32 - text_width / 2.0
+            };
+            ctx.text
+                .draw_bold(canvas, &label, text_x, baseline, px, colour);
         }
     }
 
@@ -1859,20 +2052,32 @@ impl Module for LayoutModule {
             + (PADDING * ctx.scale) as u16 * 2
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let px = 10.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
+        let label = layout_label(ctx.bar.layout);
 
-        ctx.text.draw(
-            canvas,
-            layout_label(ctx.bar.layout),
-            (x + padding) as f32,
-            baseline,
-            px,
-            ctx.theme.bar_foreground.with_alpha(0xb0),
-        );
+        if ctx.vertical {
+            let (rotated_width, _) = ctx.text.rotated_size(label, px);
+            ctx.text.draw_rotated_cw(
+                canvas,
+                label,
+                (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                x + padding,
+                px,
+                ctx.theme.bar_foreground.with_alpha(0xb0),
+            );
+        } else {
+            ctx.text.draw(
+                canvas,
+                label,
+                (x + padding) as f32,
+                baseline,
+                px,
+                ctx.theme.bar_foreground.with_alpha(0xb0),
+            );
+        }
     }
 }
 
@@ -1972,10 +2177,8 @@ impl Module for StatusModule {
         count.saturating_mul((GLYPH * ctx.scale) as u16)
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let size = (GLYPH * ctx.scale).round() as u16;
-        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
         let mut cursor = x;
 
         for (present, name) in [
@@ -1991,7 +2194,12 @@ impl Module for StatusModule {
                 } else {
                     1.0
                 };
-                blit(canvas, image, cursor, y, opacity);
+                let (px, py) = if ctx.vertical {
+                    ((i32::from(canvas.width) - i32::from(size)) / 2, cursor)
+                } else {
+                    (cursor, (i32::from(canvas.height) - i32::from(size)) / 2)
+                };
+                blit(canvas, image, px, py, opacity);
             }
             cursor += i32::from(size);
         }
@@ -2040,8 +2248,6 @@ struct TrayModule {
     host: crate::tray::TrayHost,
     count: usize,
     generation: u64,
-    /// Icon rectangles from the last paint, for hit testing.
-    slots: Vec<(i32, i32, usize)>,
 }
 
 impl TrayModule {
@@ -2052,7 +2258,6 @@ impl TrayModule {
                 .expect("TrayHost::start is infallible by construction"),
             count: 0,
             generation: 0,
-            slots: Vec::new(),
         }
     }
 }
@@ -2067,15 +2272,23 @@ impl Module for TrayModule {
         cell.saturating_mul(self.count as u16)
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let cell = (GLYPH * ctx.scale).round() as u16;
-        let y = (i32::from(canvas.height) - i32::from(cell)) / 2;
 
-        for (index, _) in self.slots.iter().enumerate() {
-            let px = x + index as i32 * i32::from(cell);
+        for index in 0..self.count {
+            let (px, py) = if ctx.vertical {
+                (
+                    (i32::from(canvas.width) - i32::from(cell)) / 2,
+                    x + index as i32 * i32::from(cell),
+                )
+            } else {
+                (
+                    x + index as i32 * i32::from(cell),
+                    (i32::from(canvas.height) - i32::from(cell)) / 2,
+                )
+            };
             if let Some(image) = ctx.glyphs.get(&format!("tray-{index}")) {
-                blit(canvas, image, px, y, 1.0);
+                blit(canvas, image, px, py, 1.0);
             }
         }
     }
@@ -2112,6 +2325,7 @@ impl Module for TrayModule {
         let mut out = Vec::with_capacity(items.len());
 
         for (index, item) in items.iter().enumerate() {
+            cache.add_root(&item.icon_theme_path);
             let raster = item
                 .icon_pixels
                 .as_ref()
@@ -2163,32 +2377,49 @@ impl Module for EthernetModule {
         }
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         if !self.present {
             return;
         }
 
         let size = (GLYPH * ctx.scale).round() as u16;
-        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
         let opacity = if self.up { 1.0 } else { 0.4 };
+        let colour = ctx
+            .theme
+            .bar_foreground
+            .with_alpha(if self.up { 0xff } else { 0x70 });
 
         if let Some(image) = ctx.glyphs.get("status-ethernet") {
-            blit(canvas, image, x, y, opacity);
+            let (px, py) = if ctx.vertical {
+                ((i32::from(canvas.width) - i32::from(size)) / 2, x)
+            } else {
+                (x, (i32::from(canvas.height) - i32::from(size)) / 2)
+            };
+            blit(canvas, image, px, py, opacity);
         } else {
             let px = 10.5 * ctx.scale as f32;
-            let baseline = canvas.height as f32 / 2.0 + px * 0.36;
-            ctx.text.draw(
-                canvas,
-                "ETH",
-                (x + (PADDING * ctx.scale) as i32) as f32,
-                baseline,
-                px,
-                ctx.theme
-                    .bar_foreground
-                    .with_alpha(if self.up { 0xff } else { 0x70 }),
-            );
+            if ctx.vertical {
+                let (rotated_width, _) = ctx.text.rotated_size("ETH", px);
+                ctx.text.draw_rotated_cw(
+                    canvas,
+                    "ETH",
+                    (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                    x + (PADDING * ctx.scale) as i32,
+                    px,
+                    colour,
+                );
+            } else {
+                let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+                ctx.text.draw(
+                    canvas,
+                    "ETH",
+                    (x + (PADDING * ctx.scale) as i32) as f32,
+                    baseline,
+                    px,
+                    colour,
+                );
+            }
         }
-        let _ = width;
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
@@ -2272,14 +2503,20 @@ impl Module for SoundModule {
         let icon = (GLYPH * ctx.scale) as u16;
         let has_icon = ctx.glyphs.contains_key("status-volume")
             || ctx.glyphs.contains_key("status-volume-muted");
-        if has_icon {
+        if ctx.vertical {
+            if has_icon {
+                icon
+            } else {
+                text_width as u16 + (PADDING * ctx.scale) as u16 * 2
+            }
+        } else if has_icon {
             icon + (4.0 * ctx.scale) as u16 + text_width as u16
         } else {
             text_width as u16 + (PADDING * ctx.scale) as u16 * 2
         }
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         if !self.available {
             return;
         }
@@ -2296,8 +2533,37 @@ impl Module for SoundModule {
             .glyphs
             .get(icon_name)
             .or_else(|| ctx.glyphs.get("status-volume"));
-        let mut text_x = x + (PADDING * ctx.scale) as i32;
+        let colour = if self.muted {
+            ctx.theme.bar_foreground.with_alpha(0x70)
+        } else {
+            ctx.theme.bar_foreground
+        };
 
+        if ctx.vertical {
+            if let Some(icon) = icon {
+                let size = (GLYPH * ctx.scale).round() as u16;
+                blit(
+                    canvas,
+                    icon,
+                    (i32::from(canvas.width) - i32::from(size)) / 2,
+                    x,
+                    if self.muted { 0.5 } else { 1.0 },
+                );
+            } else {
+                let (rotated_width, _) = ctx.text.rotated_size(&text, px);
+                ctx.text.draw_rotated_cw(
+                    canvas,
+                    &text,
+                    (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                    x + (PADDING * ctx.scale) as i32,
+                    px,
+                    colour,
+                );
+            }
+            return;
+        }
+
+        let mut text_x = x + (PADDING * ctx.scale) as i32;
         if let Some(icon) = icon {
             let size = (GLYPH * ctx.scale).round() as u16;
             let y = (i32::from(canvas.height) - i32::from(size)) / 2;
@@ -2305,19 +2571,8 @@ impl Module for SoundModule {
             text_x = x + i32::from(size) + (4.0 * ctx.scale) as i32;
         }
 
-        ctx.text.draw(
-            canvas,
-            &text,
-            text_x as f32,
-            baseline,
-            px,
-            if self.muted {
-                ctx.theme.bar_foreground.with_alpha(0x70)
-            } else {
-                ctx.theme.bar_foreground
-            },
-        );
-        let _ = width;
+        ctx.text
+            .draw(canvas, &text, text_x as f32, baseline, px, colour);
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
@@ -2397,28 +2652,46 @@ impl Module for CaffeineModule {
         }
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let size = (GLYPH * ctx.scale).round() as u16;
-        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
         let opacity = if ctx.bar.caffeine { 1.0 } else { 0.45 };
+        let label = if ctx.bar.caffeine { "C" } else { "c" };
+        let colour =
+            ctx.theme
+                .bar_foreground
+                .with_alpha(if ctx.bar.caffeine { 0xff } else { 0x60 });
 
         if let Some(image) = ctx.glyphs.get("status-caffeine") {
-            blit(canvas, image, x, y, opacity);
+            let (px, py) = if ctx.vertical {
+                ((i32::from(canvas.width) - i32::from(size)) / 2, x)
+            } else {
+                (x, (i32::from(canvas.height) - i32::from(size)) / 2)
+            };
+            blit(canvas, image, px, py, opacity);
         } else {
             let px = 10.5 * ctx.scale as f32;
-            let baseline = canvas.height as f32 / 2.0 + px * 0.36;
-            ctx.text.draw(
-                canvas,
-                if ctx.bar.caffeine { "C" } else { "c" },
-                (x + (PADDING * ctx.scale) as i32) as f32,
-                baseline,
-                px,
-                ctx.theme
-                    .bar_foreground
-                    .with_alpha(if ctx.bar.caffeine { 0xff } else { 0x60 }),
-            );
+            if ctx.vertical {
+                let (rotated_width, _) = ctx.text.rotated_size(label, px);
+                ctx.text.draw_rotated_cw(
+                    canvas,
+                    label,
+                    (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                    x + (PADDING * ctx.scale) as i32,
+                    px,
+                    colour,
+                );
+            } else {
+                let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+                ctx.text.draw(
+                    canvas,
+                    label,
+                    (x + (PADDING * ctx.scale) as i32) as f32,
+                    baseline,
+                    px,
+                    colour,
+                );
+            }
         }
-        let _ = width;
     }
 
     fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
@@ -2455,15 +2728,20 @@ impl Module for DockBarModule {
         content.max(0) as u16
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let (icon, gap, padding) = Self::metrics(ctx.scale);
-        let y = (i32::from(canvas.height) - icon) / 2;
         let mut cursor = x + padding;
 
         for (index, item) in ctx.bar.dock_items.iter().enumerate() {
             let opacity = if item.window.is_some() { 1.0 } else { 0.7 };
+            let (px, py) = if ctx.vertical {
+                ((i32::from(canvas.width) - icon) / 2, cursor)
+            } else {
+                (cursor, (i32::from(canvas.height) - icon) / 2)
+            };
+
             if let Some(image) = ctx.glyphs.get(&format!("dock-{index}")) {
-                blit(canvas, image, cursor, y, opacity);
+                blit(canvas, image, px, py, opacity);
             }
 
             let indicator = if item.focused {
@@ -2479,11 +2757,25 @@ impl Module for DockBarModule {
                 } else {
                     ctx.theme.bar_foreground
                 };
-                let x0 = cursor + (icon - indicator) / 2;
-                let y0 = i32::from(canvas.height) - 3;
-                for row in y0..(y0 + 2).min(i32::from(canvas.height)) {
-                    for column in x0..(x0 + indicator).min(i32::from(canvas.width)) {
-                        fill_rect(canvas, column, row, 1, 1, colour);
+                if ctx.vertical {
+                    let x0 = if ctx.position == DockPosition::Right {
+                        1
+                    } else {
+                        i32::from(canvas.width) - 3
+                    };
+                    let y0 = cursor + (icon - indicator) / 2;
+                    for row in y0..(y0 + indicator).min(i32::from(canvas.height)) {
+                        for column in x0..(x0 + 2).min(i32::from(canvas.width)) {
+                            fill_rect(canvas, column, row, 1, 1, colour);
+                        }
+                    }
+                } else {
+                    let x0 = cursor + (icon - indicator) / 2;
+                    let y0 = i32::from(canvas.height) - 3;
+                    for row in y0..(y0 + 2).min(i32::from(canvas.height)) {
+                        for column in x0..(x0 + indicator).min(i32::from(canvas.width)) {
+                            fill_rect(canvas, column, row, 1, 1, colour);
+                        }
                     }
                 }
             }
@@ -2492,8 +2784,8 @@ impl Module for DockBarModule {
                 crate::dock::draw_count_badge(
                     canvas,
                     ctx.text,
-                    cursor,
-                    y,
+                    px,
+                    py,
                     icon,
                     item.windows.len(),
                     ctx.scale,
@@ -2504,7 +2796,6 @@ impl Module for DockBarModule {
 
             cursor += icon + gap;
         }
-        let _ = width;
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
@@ -2551,20 +2842,31 @@ impl Module for ClockModule {
         ctx.text.measure_bold(&ctx.clock, px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
     }
 
-    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
-        let _ = width;
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
         let px = 11.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
 
-        ctx.text.draw_bold(
-            canvas,
-            &ctx.clock,
-            (x + padding) as f32,
-            baseline,
-            px,
-            ctx.theme.bar_foreground,
-        );
+        if ctx.vertical {
+            let (rotated_width, _) = ctx.text.rotated_size(&ctx.clock, px);
+            ctx.text.draw_rotated_cw(
+                canvas,
+                &ctx.clock,
+                (i32::from(canvas.width) - i32::from(rotated_width)) / 2,
+                x + padding,
+                px,
+                ctx.theme.bar_foreground,
+            );
+        } else {
+            ctx.text.draw_bold(
+                canvas,
+                &ctx.clock,
+                (x + padding) as f32,
+                baseline,
+                px,
+                ctx.theme.bar_foreground,
+            );
+        }
     }
 
     fn update(&mut self, _now: SystemTime) -> bool {
@@ -3667,5 +3969,82 @@ mod tests {
 
         assert_eq!(positions, vec![0, 50]);
         assert_eq!(widths, vec![50, 40]);
+    }
+
+    /// A bar on each edge spans that edge and keeps its thickness.
+    #[test]
+    fn bar_rect_moves_to_every_edge() {
+        let output = (100, 50, 1000, 800);
+        let thickness = 32;
+        let margin = 4;
+
+        assert_eq!(
+            bar_rect(
+                DockPosition::Top,
+                output.0,
+                output.1,
+                output.2,
+                output.3,
+                margin,
+                thickness
+            ),
+            (104, 54, 992, 32)
+        );
+        assert_eq!(
+            bar_rect(
+                DockPosition::Bottom,
+                output.0,
+                output.1,
+                output.2,
+                output.3,
+                margin,
+                thickness
+            ),
+            (104, 814, 992, 32)
+        );
+        assert_eq!(
+            bar_rect(
+                DockPosition::Left,
+                output.0,
+                output.1,
+                output.2,
+                output.3,
+                margin,
+                thickness
+            ),
+            (104, 54, 32, 792)
+        );
+        assert_eq!(
+            bar_rect(
+                DockPosition::Right,
+                output.0,
+                output.1,
+                output.2,
+                output.3,
+                margin,
+                thickness
+            ),
+            (1064, 54, 32, 792)
+        );
+    }
+
+    /// The strut array has a fixed field order; a wrong slot reserves the wrong
+    /// edge and is not a compile error.
+    #[test]
+    fn bar_strut_reserves_the_named_edge() {
+        let top = bar_strut(DockPosition::Top, (0, 0, 1280, 32), 1280, 720);
+        assert_eq!((top[0], top[1], top[2], top[3]), (0, 0, 32, 0));
+        assert_eq!((top[10], top[11]), (0, 1280));
+
+        let bottom = bar_strut(DockPosition::Bottom, (0, 688, 1280, 32), 1280, 720);
+        assert_eq!((bottom[0], bottom[1], bottom[2], bottom[3]), (0, 0, 0, 32));
+
+        let left = bar_strut(DockPosition::Left, (0, 0, 32, 720), 1280, 720);
+        assert_eq!((left[0], left[1], left[2], left[3]), (32, 0, 0, 0));
+        assert_eq!((left[4], left[5]), (0, 720));
+
+        let right = bar_strut(DockPosition::Right, (1248, 0, 32, 720), 1280, 720);
+        assert_eq!((right[0], right[1], right[2], right[3]), (0, 32, 0, 0));
+        assert_eq!((right[6], right[7]), (0, 720));
     }
 }

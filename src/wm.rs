@@ -1209,10 +1209,29 @@ impl Wm {
         // Own surfaces first, for *this* output: the bar and dock are not
         // clients, so their reservation is in no `_NET_WM_STRUT_PARTIAL` we
         // manage, and each output has its own.
-        let top = self.struts.top + u32::from(self.bar_reserved_top(output_index));
-        let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom(output_index));
-        let left = self.struts.left + u32::from(self.dock_reserved_left(output_index));
-        let right = self.struts.right + u32::from(self.dock_reserved_right(output_index));
+        let (bar_left, bar_right, bar_top, bar_bottom) = self
+            .bars
+            .iter()
+            .find(|bar| bar.output_index() == output_index)
+            .map_or((0, 0, 0, 0), |bar| {
+                (
+                    bar.reserved_left(),
+                    bar.reserved_right(),
+                    bar.reserved_top(),
+                    bar.reserved_bottom(),
+                )
+            });
+
+        let top = self.struts.top + u32::from(bar_top);
+        let bottom = self.struts.bottom
+            + u32::from(self.dock_reserved_bottom(output_index))
+            + u32::from(bar_bottom);
+        let left = self.struts.left
+            + u32::from(self.dock_reserved_left(output_index))
+            + u32::from(bar_left);
+        let right = self.struts.right
+            + u32::from(self.dock_reserved_right(output_index))
+            + u32::from(bar_right);
 
         Rect {
             x: output.x + left as i16,
@@ -1301,14 +1320,6 @@ impl Wm {
             .iter()
             .position(|output| output.primary)
             .unwrap_or(0)
-    }
-
-    /// Height the bar on `output_index` reserves at the top, in device pixels.
-    fn bar_reserved_top(&self, output_index: usize) -> u16 {
-        self.bars
-            .iter()
-            .find(|bar| bar.output_index() == output_index)
-            .map_or(0, |bar| bar.reserved_top())
     }
 
     /// Thickness the dock on `output_index` reserves at the bottom.
@@ -1841,8 +1852,7 @@ impl Wm {
             self.arrange_current();
         }
 
-        if self.config.dock.enabled
-            && self.config.dock.position.is_integrated()
+        if self.config.dock_integrated()
             && let Err(err) = self.redraw_bar()
         {
             tracing::warn!(%err, "cannot redraw the integrated dock");
@@ -2562,6 +2572,10 @@ impl Wm {
                     self.config = config;
                     let _ = self.grab_keys();
                     let _ = self.grab_buttons();
+                    self.reshape_bars_and_docks();
+                    self.update_work_area().ok();
+                    self.refresh_dock();
+                    self.redraw_bar().ok();
                     self.arrange_current();
                     self.apply_wallpaper();
                 }
@@ -3521,7 +3535,7 @@ impl Wm {
 
     /// Map of everything a bar module needs to know, without borrowing the WM.
     pub fn bar_context(&self, output_index: usize) -> BarContext {
-        let integrated_dock = self.config.dock.enabled && self.config.dock.position.is_integrated();
+        let integrated_dock = self.config.dock_integrated();
         let dock_items = if integrated_dock {
             self.docks
                 .iter()

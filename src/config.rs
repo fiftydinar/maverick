@@ -113,7 +113,10 @@ pub struct Stacking {
 #[serde(default, deny_unknown_fields)]
 pub struct Bar {
     pub enabled: bool,
-    /// Height in logical pixels. Multiplied by the output scale before drawing.
+    /// Which edge the bar sits on. The dock folds into the bar when both name
+    /// the same edge; otherwise each reserves its own edge.
+    pub position: DockPosition,
+    /// Thickness in logical pixels. Multiplied by the output scale before drawing.
     pub height: u16,
     pub margin: u16,
     /// Left to right. Modules that are not listed are not loaded, which is how
@@ -130,6 +133,7 @@ impl Default for Bar {
     fn default() -> Self {
         Self {
             enabled: true,
+            position: DockPosition::Top,
             height: 32,
             margin: 0,
             // Two spacers split the bar into three groups; see
@@ -208,13 +212,15 @@ pub enum Button {
 
 /// The dock: pinned applications and open windows.
 ///
-/// Three placements, all of them optional by position: `top` folds it into the
-/// bar, `bottom` and `left` are their own window.
+/// The dock folds into the bar when both have the same position. Otherwise it
+/// is its own window on `bottom`, `left` or `right`; `top` without a top bar
+/// has nowhere to go.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dock {
     pub enabled: bool,
-    /// Which edge the dock sits on. `left` is the Ubuntu-like centred column.
+    /// Which edge the dock sits on. When this matches `[bar] position`, the
+    /// bar draws the dock and no separate dock window is created.
     pub position: DockPosition,
     /// Thickness in logical pixels.
     pub height: u16,
@@ -241,12 +247,8 @@ pub enum DockPosition {
 }
 
 impl DockPosition {
-    /// `top` is drawn by the bar and has no dock window of its own.
-    pub fn is_integrated(self) -> bool {
-        matches!(self, Self::Top)
-    }
-
-    /// A left or right dock is a vertical column rather than a horizontal strip.
+    /// A left or right bar/dock is a vertical column rather than a horizontal
+    /// strip.
     pub fn is_vertical(self) -> bool {
         matches!(self, Self::Left | Self::Right)
     }
@@ -501,27 +503,53 @@ impl Config {
         Ok(config)
     }
 
-    /// A `top` dock is drawn by the bar, not by its own window.
+    /// The dock belongs to the bar when both name the same edge. The window is
+    /// hidden even if the `dock` module is missing; otherwise it would overlap
+    /// the bar.
+    pub fn dock_on_bar_edge(&self) -> bool {
+        self.bar.enabled && self.dock.enabled && self.bar.position == self.dock.position
+    }
+
+    /// The dock is actually drawn by the bar when both name the same edge and
+    /// the bar has a live `dock` module for it.
+    pub fn dock_integrated(&self) -> bool {
+        self.dock_on_bar_edge()
+            && self.plugins.is_enabled("dock")
+            && self.bar.modules.iter().any(|name| name == "dock")
+    }
+
+    /// A dock folded into the bar needs the bar to draw it.
     ///
     /// That makes it the one placement that can be configured and still be
     /// invisible: with no `dock` module in the bar list, or with the module
     /// disabled, there is nothing to draw it and no dock window either. The
     /// dock's own code cannot catch this, because it only ever sees its items.
     fn warn_about_an_invisible_dock(&self) {
-        if !self.dock.enabled || !self.dock.position.is_integrated() {
+        if !self.dock.enabled {
+            return;
+        }
+
+        if self.bar.position != self.dock.position {
+            if self.dock.position == DockPosition::Top {
+                tracing::warn!(
+                    "dock.position is \"top\", but [bar] position is not; a top \
+                     dock is drawn by the bar. Set both to \"top\" or move the \
+                     dock to \"bottom\", \"left\" or \"right\""
+                );
+            }
             return;
         }
 
         if !self.bar.modules.iter().any(|name| name == "dock") {
             tracing::warn!(
-                "dock.position is \"top\", which the bar draws, but the bar has \
-                 no \"dock\" module; the dock will not be visible. Add \"dock\" \
-                 to [bar] modules, or set dock.position to \"bottom\" or \"left\""
+                "dock.position matches [bar] position, but the bar has no \"dock\" \
+                 module; the dock will not be visible. Add \"dock\" to [bar] modules, \
+                 or give the dock another position"
             );
         } else if !self.plugins.is_enabled("dock") {
             tracing::warn!(
-                "dock.position is \"top\", but the \"dock\" plugin is disabled; \
-                 the dock will not be visible"
+                "dock.position matches [bar] position, but the \"dock\" plugin is \
+                 disabled; the dock will not be visible"
             );
         }
     }
@@ -688,18 +716,61 @@ mod tests {
         }
     }
 
-    /// The two questions the layout code asks about a position.
+    /// The layout code only asks whether an edge is vertical.
     #[test]
-    fn positions_answer_whether_they_are_integrated_and_whether_they_are_vertical() {
-        assert!(DockPosition::Top.is_integrated());
-        assert!(!DockPosition::Bottom.is_integrated());
-        assert!(!DockPosition::Left.is_integrated());
-        assert!(!DockPosition::Right.is_integrated());
-
+    fn left_and_right_are_the_vertical_edges() {
         assert!(DockPosition::Left.is_vertical());
         assert!(DockPosition::Right.is_vertical());
         assert!(!DockPosition::Bottom.is_vertical());
         assert!(!DockPosition::Top.is_vertical());
+    }
+
+    /// A dock folds into the bar only when both name the same edge.
+    #[test]
+    fn the_dock_is_integrated_only_on_the_bars_edge() {
+        let mut config: Config = toml::from_str("").unwrap();
+
+        assert_eq!(config.bar.position, DockPosition::Top);
+        assert_eq!(config.dock.position, DockPosition::Top);
+        assert!(config.dock_integrated());
+
+        for edge in [
+            DockPosition::Bottom,
+            DockPosition::Left,
+            DockPosition::Right,
+        ] {
+            config.bar.position = edge;
+            config.dock.position = edge;
+            assert!(config.dock_integrated(), "{edge:?} should integrate");
+
+            config.dock.position = DockPosition::Top;
+            assert!(!config.dock_integrated(), "{edge:?} with a top dock");
+        }
+    }
+
+    /// The dock module is what the bar draws; without it there is no owner.
+    #[test]
+    fn a_same_edge_dock_without_the_module_is_not_integrated() {
+        let mut config: Config = toml::from_str("").unwrap();
+        config.bar.position = DockPosition::Bottom;
+        config.dock.position = DockPosition::Bottom;
+        config.bar.modules.retain(|name| name != "dock");
+        assert!(!config.dock_integrated());
+    }
+
+    /// All four positions parse on the bar as well as on the dock.
+    #[test]
+    fn every_bar_position_parses_from_its_lowercase_name() {
+        for (name, expected) in [
+            ("bottom", DockPosition::Bottom),
+            ("left", DockPosition::Left),
+            ("right", DockPosition::Right),
+            ("top", DockPosition::Top),
+        ] {
+            let bar: Bar = toml::from_str(&format!("position = \"{name}\""))
+                .unwrap_or_else(|err| panic!("bar position = {name:?} must parse: {err}"));
+            assert_eq!(bar.position, expected, "bar position = {name:?}");
+        }
     }
 
     /// An unknown position is a startup error, not a silently ignored key.

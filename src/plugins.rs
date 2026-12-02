@@ -85,13 +85,13 @@ pub const CATALOGUE: &[Plugin] = &[
     Plugin {
         name: "dock",
         slot: Slot::Wm,
-        description: "bottom/left dock, or a dock integrated in the top bar",
+        description: "top/bottom/left/right dock, or a dock folded into a bar on the same edge",
         planned: false,
     },
     Plugin {
         name: "tray",
         slot: Slot::Bar,
-        description: "XEmbed system tray",
+        description: "StatusNotifierItem tray; hosts or attaches to an existing watcher",
         planned: false,
     },
     Plugin {
