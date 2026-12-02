@@ -276,7 +276,7 @@ fn spawn_event_sources(events: &UnboundedSender<Event>) {
             return;
         };
 
-        while let Some(message) = stream.next().await {
+        while let Some(Ok(message)) = stream.next().await {
             // Every property change on the bus arrives on this rule, so the
             // interface is checked before the item is re-read.
             let interface = message
@@ -311,12 +311,17 @@ fn spawn_event_sources(events: &UnboundedSender<Event>) {
         };
 
         while let Some(signal) = stream.next().await {
-            let Ok(args) = signal.args() else { continue };
-            // A new owner means a name appeared; only disappearance matters.
-            if args.new_owner().is_some() {
+            // The body is read directly instead of through the generated args
+            // accessor: this only needs the two ends of the name, and the third
+            // field's absence is exactly what "the name went away" looks like.
+            let Ok((name, _, new_owner)) = signal.body().deserialize::<(String, String, String)>()
+            else {
+                continue;
+            };
+            if !new_owner.is_empty() {
                 continue;
             }
-            let _ = owner_events.send(Event::OwnerGone(args.name().to_string()));
+            let _ = owner_events.send(Event::OwnerGone(name));
         }
     });
 
@@ -383,7 +388,7 @@ fn spawn_registration_monitor(events: UnboundedSender<Event>) {
 
         tracing::debug!("tray registration monitor running");
         let mut stream = zbus::MessageStream::from(connection);
-        while let Some(message) = stream.next().await {
+        while let Some(Ok(message)) = stream.next().await {
             let Some(sender) = message.header().sender().map(ToString::to_string) else {
                 continue;
             };
