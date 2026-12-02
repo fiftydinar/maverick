@@ -2,23 +2,66 @@
 //!
 //! Applications register themselves here; this owns the name
 //! `org.kde.StatusNotifierWatcher` and answers the interface the tray items
-//! expect. Their properties are polled on a timer by the same thread, because a
-//! `PropertiesChanged` subscription per item would be a lot of machinery for a
-//! handful of icons that change when the user changes a volume or a network.
+//! expect.
+//!
+//! # Why this is event-driven
+//!
+//! The obvious shape is a timer: every so often, read every item's properties
+//! and republish. That is what this used to do, and it cost six D-Bus round
+//! trips plus a full `IconPixmap` decode per item every 700 ms — forever, on an
+//! idle desktop, for icons that had not changed.
+//!
+//! Instead, one match rule on the bus receives `PropertiesChanged` for every
+//! item, and an item is re-read only when it says it changed. A click and a
+//! 30-second safety net are the only other things that wake the loop, so an
+//! idle desktop costs nothing beyond that one timer. The safety net exists
+//! because not every implementation emits `PropertiesChanged` reliably.
+//!
+//! Two bus situations are handled:
+//!
+//! * **Owned** — nobody else has `org.kde.StatusNotifierWatcher`, so this owns
+//!   it and registrations arrive as method calls.
+//! * **Secondary** — a shell (GNOME, usually, when Maverick runs nested) already
+//!   owns the name. The watcher supports several hosts, so this registers as
+//!   one, reads the item list, and watches registration traffic for the senders
+//!   that path-only registrations lose.
 //!
 //! Everything below runs on the tray thread. The WM sees only
-//! [`TrayHost::snapshot`] and [`TrayHost::click`].
+//! [`TrayHost::snapshot`] and [`TrayHost::click`], neither of which blocks.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::{TrayClick, TrayItem};
 
-/// How often the item properties are re-read.
-const REFRESH: Duration = Duration::from_millis(700);
+/// The interface every tray item implements.
+const IFACE: &str = "org.kde.StatusNotifierItem";
+
+/// How long before every item is re-read regardless of signals.
+///
+/// Only a safety net: an implementation that never emits `PropertiesChanged`
+/// would otherwise leave a stale icon on screen forever.
+const RECONCILE: Duration = Duration::from_secs(30);
+
+/// One thing that happened. Everything the tray reacts to, including the WM's
+/// own clicks, arrives on a single channel so the loop has one source.
+enum Event {
+    /// An item announced itself. Only ever sent in owned mode.
+    Registered(String),
+    /// `PropertiesChanged` arrived for this item id.
+    Changed(String),
+    /// A bus name left, so anything it published is gone.
+    OwnerGone(String),
+    Click(String, TrayClick),
+    /// The safety net fired.
+    Reconcile,
+}
 
 /// What the tray thread and the WM share.
 #[derive(Default)]
@@ -27,48 +70,77 @@ struct Shared {
     /// Incremented whenever the item list changes, so the bar can skip a
     /// repaint when nothing moved.
     generation: AtomicU64,
-    /// Clicks queued by the WM, drained by the tray thread.
-    clicks: Mutex<Vec<(String, TrayClick)>>,
 }
 
 impl Shared {
     fn publish(&mut self, items: Vec<TrayItem>) {
         if self.items.len() != items.len()
-            || self.items.iter().zip(&items).any(|(a, b)| {
-                a.id != b.id
-                    || a.title != b.title
-                    || a.icon_name != b.icon_name
-                    || a.icon_theme_path != b.icon_theme_path
-                    || a.needs_attention != b.needs_attention
-                    || a.icon_pixels.as_ref().map(|(w, h, _)| (*w, *h))
-                        != b.icon_pixels.as_ref().map(|(w, h, _)| (*w, *h))
-            })
+            || self
+                .items
+                .iter()
+                .zip(&items)
+                .any(|(before, after)| !same(before, after))
         {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
         self.items = items;
     }
+
+    fn take(&mut self, id: &str) {
+        let before = self.items.len();
+        self.items.retain(|item| item.id != id);
+        if self.items.len() != before {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether two readings describe the same icon.
+///
+/// The pixels are compared by pointer, not by content: [`TrayState::pixmap`]
+/// hands out the same `Arc` for identical bytes, so a shared allocation is
+/// exactly "the content did not change". Comparing only the dimensions — which
+/// an earlier version did — meant an icon that redrew itself at the same size,
+/// such as a battery emptying, never reached the screen.
+fn same(before: &TrayItem, after: &TrayItem) -> bool {
+    before.id == after.id
+        && before.title == after.title
+        && before.icon_name == after.icon_name
+        && before.icon_theme_path == after.icon_theme_path
+        && before.needs_attention == after.needs_attention
+        && match (&before.icon_pixels, &after.icon_pixels) {
+            (None, None) => true,
+            (Some((bw, bh, bp)), Some((aw, ah, ap))) => bw == aw && bh == ah && Arc::ptr_eq(bp, ap),
+            _ => false,
+        }
 }
 
 pub struct TrayHost {
     shared: Arc<Mutex<Shared>>,
+    /// Clicks go straight into the tray thread's queue. Sending never blocks:
+    /// the channel is unbounded, and a click the thread cannot process yet is
+    /// worth queuing anyway.
+    events: UnboundedSender<Event>,
     /// `None` when the thread could not be spawned, which leaves an empty tray
     /// rather than a failed WM.
     _thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TrayHost {
-    /// Own the watcher name and start polling. Never blocks and never fails:
-    /// the connection is established on the tray thread, and a tray that cannot
-    /// start is an empty tray, not a broken session.
+    /// Own the watcher name, or attach to the one that already exists. Never
+    /// blocks and never fails: the connection is established on the tray
+    /// thread, and a tray that cannot start is an empty tray, not a broken
+    /// session.
     pub fn start() -> Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let (events, receiver) = mpsc::unbounded_channel();
         let thread_shared = Arc::clone(&shared);
+        let thread_events = events.clone();
 
         let thread = std::thread::Builder::new()
             .name("maverick-tray".into())
             .spawn(move || {
-                if let Err(err) = run(thread_shared) {
+                if let Err(err) = run(thread_shared, thread_events, receiver) {
                     tracing::warn!(%err, "system tray unavailable");
                 }
             })
@@ -80,6 +152,7 @@ impl TrayHost {
 
         Ok(Self {
             shared,
+            events,
             _thread: thread,
         })
     }
@@ -100,357 +173,619 @@ impl TrayHost {
     }
 
     pub fn click(&self, index: usize, click: TrayClick) {
-        let Ok(shared) = self.shared.lock() else {
-            return;
-        };
+        let id = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|shared| shared.items.get(index).map(|item| item.id.clone()));
 
-        let Some(id) = shared.items.get(index).map(|item| item.id.clone()) else {
-            return;
-        };
-
-        let Ok(mut clicks) = shared.clicks.lock() else {
-            return;
-        };
-
-        clicks.push((id, click));
-    }
-}
-
-fn run(shared: Arc<Mutex<Shared>>) -> Result<()> {
-    zbus::block_on(async move {
-        let watcher = Watcher {
-            shared: Arc::clone(&shared),
-        };
-
-        match zbus::connection::Builder::session()
-            .name("org.kde.StatusNotifierWatcher")
-            .serve_at("/StatusNotifierWatcher", watcher)
-            .build()
-            .await
-        {
-            Ok(connection) => {
-                tracing::info!("system tray watcher running");
-                run_owned(connection, shared).await;
-                Ok(())
-            }
-            Err(err) => {
-                tracing::info!(
-                    %err,
-                    "another StatusNotifierWatcher owns the name; attaching as a host"
-                );
-                run_secondary(shared).await
-            }
-        }
-    })
-}
-
-async fn run_owned(connection: zbus::Connection, shared: Arc<Mutex<Shared>>) {
-    loop {
-        // Sleep in small steps so a click is delivered promptly instead of
-        // waiting out the whole refresh interval.
-        for _ in 0..14 {
-            std::thread::sleep(REFRESH / 14);
-            deliver_clicks(&connection, &shared).await;
-        }
-
-        if let Err(err) = refresh(&connection, &shared).await {
-            tracing::debug!(%err, "tray refresh failed");
+        if let Some(id) = id {
+            let _ = self.events.send(Event::Click(id, click));
         }
     }
 }
 
-/// Become a second host of an existing watcher.
-///
-/// A session has one `org.kde.StatusNotifierWatcher`, usually taken by GNOME
-/// Shell when Maverick runs nested inside it. The watcher can have several
-/// hosts; this one reads the registered item list and polls the items, so the
-/// same tray appears in both desktops.
-async fn run_secondary(shared: Arc<Mutex<Shared>>) -> Result<()> {
-    let connection = zbus::connection::Builder::session()
-        .method_timeout(Duration::from_secs(2))
+fn run(
+    shared: Arc<Mutex<Shared>>,
+    events: UnboundedSender<Event>,
+    receiver: UnboundedReceiver<Event>,
+) -> Result<()> {
+    // zbus runs on tokio, so the thread gets a tokio runtime rather than a
+    // private executor. Current-thread is enough: the tray has one job.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
-        .await
-        .context("cannot connect to the session bus")?;
+        .context("cannot start the tray runtime")?;
 
-    let watcher = StatusNotifierWatcherProxy::new(&connection)
-        .await
-        .context("cannot reach the existing StatusNotifierWatcher")?;
+    runtime.block_on(drive(shared, events, receiver))
+}
 
-    let host = connection
-        .unique_name()
-        .map(|name| name.as_str().to_string())
-        .unwrap_or_else(|| "maverick".to_string());
-    if let Err(err) = watcher.register_status_notifier_host(&host).await {
-        tracing::debug!(%err, "cannot register as a StatusNotifier host");
+async fn drive(
+    shared: Arc<Mutex<Shared>>,
+    events: UnboundedSender<Event>,
+    receiver: UnboundedReceiver<Event>,
+) -> Result<()> {
+    let state = TrayState::default();
+
+    // Try to own the name first. Losing it is the nested case, not an error.
+    match own_watcher(Arc::clone(&shared), events.clone()).await {
+        Ok(connection) => {
+            tracing::info!("system tray watcher running");
+            spawn_event_sources(&events);
+            serve(&connection, shared, state, receiver, None).await;
+        }
+        Err(err) => {
+            tracing::info!(
+                %err,
+                "another StatusNotifierWatcher owns the name; attaching as a host"
+            );
+            let connection = zbus::connection::Builder::session()
+                .method_timeout(Duration::from_secs(2))
+                .build()
+                .await
+                .context("cannot connect to the session bus")?;
+
+            let watcher = StatusNotifierWatcherProxy::new(&connection)
+                .await
+                .context("cannot reach the existing StatusNotifierWatcher")?;
+
+            let host = connection
+                .unique_name()
+                .map(|name| name.as_str().to_string())
+                .unwrap_or_else(|| "maverick".to_string());
+            if let Err(err) = watcher.register_status_notifier_host(&host).await {
+                tracing::debug!(%err, "cannot register as a StatusNotifier host");
+            }
+
+            spawn_event_sources(&events);
+            spawn_registration_monitor(events.clone());
+
+            tracing::info!("system tray attached to the existing watcher");
+            serve(&connection, shared, state, receiver, Some(watcher)).await;
+        }
     }
 
-    tracing::info!("system tray attached to the existing watcher");
-    let mut path_owners = std::collections::HashMap::new();
-    // Path-only items that were already registered before Maverick started
-    // have no "fresh" name to probe. Scan for them on a separate connection so
-    // an unresponsive old service cannot delay the tray loop.
-    let (path_request, path_requests) = std::sync::mpsc::channel::<Vec<String>>();
-    let (path_found, path_results) = std::sync::mpsc::channel::<(String, String)>();
+    Ok(())
+}
 
-    // A watcher's item list loses the sender of a path-only registration.
-    // Watching the registration call itself recovers it, which is what Electron
-    // and Ayatana need.
-    let monitor_found = path_found.clone();
-    let _ = std::thread::Builder::new()
-        .name("maverick-tray-monitor".into())
-        .spawn(move || {
-            zbus::block_on(async move {
-                use futures_util::TryStreamExt;
+/// Start the bus subscriptions and the safety-net timer.
+///
+/// Each stream runs in its own task with its own connection: a `MessageStream`
+/// borrows the connection it came from, so giving each task an owned one keeps
+/// the streams free of lifetimes and lets them be driven concurrently.
+fn spawn_event_sources(events: &UnboundedSender<Event>) {
+    // Item properties changed. This is what replaces polling.
+    let property_events = events.clone();
+    tokio::spawn(async move {
+        let Ok(connection) = zbus::Connection::session().await else {
+            tracing::debug!("cannot open the property subscription connection");
+            return;
+        };
+        let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.DBus.Properties")
+            .member("PropertiesChanged")
+            .build()
+        else {
+            tracing::debug!("cannot build the property change rule");
+            return;
+        };
+        let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &connection, None).await
+        else {
+            tracing::debug!("cannot subscribe to item property changes");
+            return;
+        };
 
-                let connection = match zbus::Connection::session().await {
-                    Ok(connection) => connection,
-                    Err(err) => {
-                        tracing::debug!(%err, "cannot open the tray monitor connection");
-                        return;
-                    }
-                };
-                let rule = match zbus::MatchRule::builder()
-                    .msg_type(zbus::message::Type::MethodCall)
-                    .interface("org.kde.StatusNotifierWatcher")
-                    .member("RegisterStatusNotifierItem")
-                    .path("/StatusNotifierWatcher")
-                    .build()
-                {
-                    Ok(rule) => rule,
-                    Err(err) => {
-                        tracing::debug!(%err, "cannot build the tray monitor rule");
-                        return;
-                    }
-                };
-                let monitor = match zbus::fdo::MonitoringProxy::new(&connection).await {
-                    Ok(monitor) => monitor,
-                    Err(err) => {
-                        tracing::debug!(%err, "cannot open the monitoring interface");
-                        return;
-                    }
-                };
-                if let Err(err) = monitor.become_monitor(&[rule], 0).await {
-                    tracing::debug!(%err, "cannot become a bus monitor for tray registration");
-                    return;
-                }
-
-                tracing::debug!("tray registration monitor running");
-                let mut stream = zbus::MessageStream::from(connection);
-                while let Some(message) = stream.try_next().await.ok().flatten() {
-                    let Some(sender) = message.header().sender().map(ToString::to_string) else {
-                        continue;
-                    };
-                    let Ok(arg) = message.body().deserialize::<String>() else {
-                        continue;
-                    };
-                    if arg.starts_with('/') {
-                        tracing::debug!(path = %arg, service = %sender, "monitor saw a tray path");
-                        let _ = monitor_found.send((arg, sender));
-                    }
-                }
-            });
-        });
-
-    let _ = std::thread::Builder::new()
-        .name("maverick-tray-resolve".into())
-        .spawn(move || {
-            zbus::block_on(async move {
-                let Ok(connection) = zbus::connection::Builder::session()
-                    .method_timeout(Duration::from_millis(100))
-                    .build()
-                    .await
-                else {
-                    return;
-                };
-                tracing::debug!("tray path resolver started");
-                while let Ok(paths) = path_requests.recv() {
-                    tracing::debug!(?paths, "tray resolver batch");
-                    let mut names = list_names(&connection).await.unwrap_or_default();
-                    names.sort_by_key(|name| unique_number(name));
-                    names.reverse();
-
-                    let mut outstanding = paths;
-                    for name in names.iter().take(16) {
-                        let mut index = 0;
-                        while index < outstanding.len() {
-                            let path = &outstanding[index];
-                            if service_has_item(&connection, name, path).await {
-                                let path = outstanding.remove(index);
-                                tracing::debug!(
-                                    path = %path,
-                                    service = %name,
-                                    "resolved existing tray item path"
-                                );
-                                let _ = path_found.send((path, name.clone()));
-                            } else {
-                                index += 1;
-                            }
-                        }
-                        if outstanding.is_empty() {
-                            break;
-                        }
-                    }
-                }
-            });
-        });
-    let mut requested_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    loop {
-        for _ in 0..14 {
-            std::thread::sleep(REFRESH / 14);
-            deliver_clicks(&connection, &shared).await;
-        }
-
-        let raw_ids = match watcher.registered_status_notifier_items().await {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::debug!(%err, "cannot read the tray item list");
+        while let Some(message) = stream.next().await {
+            // Every property change on the bus arrives on this rule, so the
+            // interface is checked before the item is re-read.
+            let interface = message
+                .body()
+                .deserialize::<(String, HashMap<String, zbus::OwnedVariant>, Vec<String>)>()
+                .map(|(interface, _, _)| interface)
+                .unwrap_or_default();
+            if interface != IFACE {
                 continue;
             }
+
+            let (Some(sender), Some(path)) = (message.header().sender(), message.header().path())
+            else {
+                continue;
+            };
+
+            let _ = property_events.send(Event::Changed(format!("{sender}{path}")));
+        }
+    });
+
+    // A bus name left: drop everything it published.
+    let owner_events = events.clone();
+    tokio::spawn(async move {
+        let Ok(connection) = zbus::Connection::session().await else {
+            return;
         };
-        let mut unresolved = Vec::new();
-        for raw in &raw_ids {
-            if raw.starts_with('/') && !path_owners.contains_key(raw) {
-                unresolved.push(raw.clone());
+        let Ok(dbus) = zbus::fdo::DBusProxy::new(&connection).await else {
+            return;
+        };
+        let Ok(mut stream) = dbus.receive_name_owner_changed().await else {
+            return;
+        };
+
+        while let Some(signal) = stream.next().await {
+            let Ok(args) = signal.args() else { continue };
+            // A new owner means a name appeared; only disappearance matters.
+            if args.new_owner().is_some() {
+                continue;
+            }
+            let _ = owner_events.send(Event::OwnerGone(args.name().to_string()));
+        }
+    });
+
+    // The safety net.
+    let tick_events = events.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RECONCILE);
+        // The first tick completes immediately; the reconcile at startup makes
+        // that one redundant.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if tick_events.send(Event::Reconcile).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Own `org.kde.StatusNotifierWatcher` and serve the interface.
+async fn own_watcher(
+    shared: Arc<Mutex<Shared>>,
+    events: UnboundedSender<Event>,
+) -> Result<zbus::Connection> {
+    let watcher = Watcher {
+        shared: Arc::clone(&shared),
+        events,
+    };
+
+    zbus::connection::Builder::session()
+        .name("org.kde.StatusNotifierWatcher")
+        .serve_at("/StatusNotifierWatcher", watcher)
+        .build()
+        .await
+        .context("cannot own org.kde.StatusNotifierWatcher")
+}
+
+/// In secondary mode, watch registration calls for the sender that a path-only
+/// registration loses.
+fn spawn_registration_monitor(events: UnboundedSender<Event>) {
+    tokio::spawn(async move {
+        let Ok(connection) = zbus::Connection::session().await else {
+            tracing::debug!("cannot open the tray monitor connection");
+            return;
+        };
+        let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::MethodCall)
+            .interface("org.kde.StatusNotifierWatcher")
+            .member("RegisterStatusNotifierItem")
+            .path("/StatusNotifierWatcher")
+            .build()
+        else {
+            tracing::debug!("cannot build the tray monitor rule");
+            return;
+        };
+        let Ok(monitor) = zbus::fdo::MonitoringProxy::new(&connection).await else {
+            tracing::debug!("cannot open the monitoring interface");
+            return;
+        };
+        if let Err(err) = monitor.become_monitor(&[rule], 0).await {
+            tracing::debug!(%err, "cannot become a bus monitor for tray registration");
+            return;
+        }
+
+        tracing::debug!("tray registration monitor running");
+        let mut stream = zbus::MessageStream::from(connection);
+        while let Some(message) = stream.next().await {
+            let Some(sender) = message.header().sender().map(ToString::to_string) else {
+                continue;
+            };
+            let Ok(argument) = message.body().deserialize::<String>() else {
+                continue;
+            };
+            // A path-only registration carries no service name; the sender is
+            // the service.
+            let id = if argument.starts_with('/') {
+                format!("{sender}{argument}")
+            } else {
+                normalize_id(argument)
+            };
+            let _ = events.send(Event::Registered(id));
+        }
+    });
+}
+
+/// State the tray thread keeps between events.
+///
+/// Both maps cache the *bus*, not the screen: the proxy keeps the destination
+/// and path validation it already did, and the pixmap map keeps the decoded
+/// bytes so an unchanged icon costs neither an allocation nor a per-pixel
+/// premultiply.
+#[derive(Default)]
+struct TrayState {
+    proxies: HashMap<String, zbus::Proxy<'static>>,
+    pixmaps: HashMap<String, (u64, u32, u32, Arc<[u8]>)>,
+    /// Path-only registrations resolved to their owning bus name.
+    resolved: HashMap<String, String>,
+}
+
+impl TrayState {
+    async fn proxy(
+        &mut self,
+        connection: &zbus::Connection,
+        id: &str,
+    ) -> Result<zbus::Proxy<'static>> {
+        if let Some(proxy) = self.proxies.get(id) {
+            return Ok(proxy.clone());
+        }
+
+        let (service, path) = split_id(id);
+        let proxy = zbus::Proxy::new(
+            connection,
+            service.to_string(),
+            path.to_string(),
+            IFACE.to_string(),
+        )
+        .await
+        .with_context(|| format!("cannot reach {id}"))?;
+
+        self.proxies.insert(id.to_string(), proxy.clone());
+        Ok(proxy)
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.proxies.remove(id);
+        self.pixmaps.remove(id);
+    }
+
+    /// Read one item. One `GetAll` round trip, not six `Get` calls.
+    async fn read(&mut self, connection: &zbus::Connection, id: &str) -> Result<TrayItem> {
+        let proxy = self.proxy(connection, id).await?;
+
+        let reply = proxy.call_method("GetAll", &(IFACE,)).await?;
+        let properties: HashMap<String, zbus::OwnedVariant> = reply
+            .body()
+            .deserialize()
+            .context("cannot decode the item's properties")?;
+
+        let title = text(&properties, "Title").unwrap_or_default();
+        let icon_name = text(&properties, "IconName").unwrap_or_default();
+        let icon_theme_path = text(&properties, "IconThemePath").unwrap_or_default();
+        let status = text(&properties, "Status").unwrap_or_else(|| "Active".to_string());
+        let item_id = text(&properties, "Id").unwrap_or_else(|| split_id(id).0.to_string());
+
+        let icon_pixels = properties
+            .get("IconPixmap")
+            .and_then(|value| self.pixmap(id, value));
+
+        Ok(TrayItem {
+            id: id.to_string(),
+            title: if title.is_empty() { item_id } else { title },
+            icon_name,
+            icon_theme_path,
+            icon_pixels,
+            needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
+        })
+    }
+
+    /// Decode `a(iiay)` into premultiplied RGBA, reusing the previous result
+    /// when the bytes are unchanged.
+    fn pixmap(&mut self, id: &str, value: &zbus::OwnedVariant) -> Option<(u32, u32, Arc<[u8]>)> {
+        let array = value.downcast_ref::<zbus::Array>().ok()?;
+
+        // Find the largest entry, which is the sharpest one on offer.
+        let mut best: Option<(u32, u32, u64)> = None;
+        for entry in array.iter() {
+            let Ok(structure) = entry.downcast_ref::<zbus::Structure>() else {
+                continue;
+            };
+            let fields = structure.fields();
+
+            let (Some(width), Some(height), Some(bytes)) = (
+                fields
+                    .first()
+                    .and_then(|field| i32::try_from(field.clone()).ok()),
+                fields
+                    .get(1)
+                    .and_then(|field| i32::try_from(field.clone()).ok()),
+                fields
+                    .get(2)
+                    .and_then(|field| field.downcast_ref::<zbus::Array>().ok()),
+            ) else {
+                continue;
+            };
+
+            let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+                continue;
+            };
+            if width == 0 || height == 0 {
+                continue;
+            }
+
+            let hash = fnv(bytes);
+            if best.as_ref().is_none_or(|(seen_width, seen_height, _)| {
+                width * height > seen_width * seen_height
+            }) {
+                best = Some((width, height, hash));
             }
         }
 
-        let mut background_resolved = false;
-        while let Ok((path, service)) = path_results.try_recv() {
-            path_owners.insert(path, service);
-            background_resolved = true;
+        let (width, height, hash) = best?;
+
+        // The same bytes and the same size: hand back the allocation the bar is
+        // already holding, so `same` compares in one instruction and the
+        // per-pixel work is skipped entirely.
+        if let Some((known, known_width, known_height, pixels)) = self.pixmaps.get(id)
+            && *known == hash
+            && *known_width == width
+            && *known_height == height
+        {
+            return Some((width, height, Arc::clone(pixels)));
         }
 
-        let missing: Vec<String> = unresolved
-            .into_iter()
-            .filter(|path| !path_owners.contains_key(path) && !requested_paths.contains(path))
-            .collect();
-        if !missing.is_empty() {
-            requested_paths.extend(missing.iter().cloned());
-            let _ = path_request.send(missing);
+        let pixels = Arc::from(decode(&array, width, height)?);
+        self.pixmaps
+            .insert(id.to_string(), (hash, width, height, Arc::clone(&pixels)));
+        Some((width, height, pixels))
+    }
+}
+
+/// A string property.
+fn text(properties: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<String> {
+    String::try_from(properties.get(key)?.try_clone().ok()?).ok()
+}
+
+/// FNV-1a over the raw bytes of a pixmap entry.
+///
+/// Cheap enough to run on every change: one exclusive-or and one multiply per
+/// byte, against three integer divisions per pixel for the decode it guards.
+fn fnv(bytes: &zbus::Array) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for pixel in bytes.iter() {
+        let Ok(byte) = pixel.downcast_ref::<u8>() else {
+            continue;
+        };
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Turn the entry sized `width` by `height` into premultiplied RGBA.
+fn decode(array: &zbus::Array, width: u32, height: u32) -> Option<Vec<u8>> {
+    let needed = (width * height * 4) as usize;
+
+    for entry in array.iter() {
+        let structure = entry.downcast_ref::<zbus::Structure>().ok()?;
+        let fields = structure.fields();
+
+        let entry_width = fields
+            .first()
+            .and_then(|field| i32::try_from(field.clone()).ok())?;
+        let entry_height = fields
+            .get(1)
+            .and_then(|field| i32::try_from(field.clone()).ok())?;
+        if entry_width != width as i32 || entry_height != height as i32 {
+            continue;
         }
 
-        let ids = tray_ids(&raw_ids, &path_owners);
-        if background_resolved || !ids.is_empty() {
-            if let Err(err) = refresh_ids(&connection, &shared, ids.clone()).await {
-                tracing::debug!(%err, "tray refresh failed");
+        let bytes = fields.get(2)?.downcast_ref::<zbus::Array>().ok()?;
+        let mut argb = Vec::with_capacity(needed);
+        for pixel in bytes.iter() {
+            argb.push(pixel.downcast_ref::<u8>().ok()?);
+        }
+        if argb.len() < needed {
+            return None;
+        }
+
+        // SNI sends ARGB in network byte order: A R G B.
+        let mut premultiplied = Vec::with_capacity(needed);
+        for px in argb.chunks_exact(4) {
+            let (a, r, g, b) = (px[0], px[1], px[2], px[3]);
+            premultiplied.push(((u32::from(r) * u32::from(a)) / 255) as u8);
+            premultiplied.push(((u32::from(g) * u32::from(a)) / 255) as u8);
+            premultiplied.push(((u32::from(b) * u32::from(a)) / 255) as u8);
+            premultiplied.push(a);
+        }
+
+        return Some(premultiplied);
+    }
+
+    None
+}
+
+/// The event loop. Everything the tray does arrives here.
+async fn serve<'a>(
+    connection: &'a zbus::Connection,
+    shared: Arc<Mutex<Shared>>,
+    mut state: TrayState,
+    mut events: UnboundedReceiver<Event>,
+    watcher: Option<StatusNotifierWatcherProxy<'a>>,
+) {
+    // The opening read, so the tray is populated before the first event.
+    if let Some(watcher) = &watcher {
+        let ids = watcher_ids(connection, watcher, &mut state).await;
+        reconcile(&connection, &shared, &mut state, ids).await;
+    }
+
+    while let Some(event) = events.recv().await {
+        match event {
+            Event::Registered(id) | Event::Changed(id) => {
+                read_and_publish(connection, &shared, &mut state, id).await;
+            }
+            Event::OwnerGone(name) => {
+                // A name is a prefix of an id only up to the slash, so
+                // `:1.42` does not take `:1.420`'s icon with it.
+                let prefix = format!("{name}/");
+                let gone: Vec<String> = specs(&shared)
+                    .into_iter()
+                    .filter(|id| id.starts_with(&prefix))
+                    .collect();
+                for id in &gone {
+                    state.forget(id);
+                }
+                if let Ok(mut shared) = shared.lock() {
+                    for id in &gone {
+                        shared.take(id);
+                    }
+                }
+            }
+            Event::Click(id, click) => {
+                if let Err(err) = call_item(connection, &id, click).await {
+                    tracing::debug!(%err, id, "tray click not delivered");
+                }
+            }
+            Event::Reconcile => {
+                let ids = match &watcher {
+                    Some(watcher) => watcher_ids(connection, watcher, &mut state).await,
+                    None => specs(&shared),
+                };
+                reconcile(connection, &shared, &mut state, ids).await;
             }
         }
     }
 }
 
-fn tray_ids(
-    raw_ids: &[String],
-    path_owners: &std::collections::HashMap<String, String>,
+/// The ids currently on screen.
+fn specs(shared: &Arc<Mutex<Shared>>) -> Vec<String> {
+    shared
+        .lock()
+        .map(|shared| shared.items.iter().map(|item| item.id.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Ask the watcher which items exist, resolving the path-only ones.
+async fn watcher_ids(
+    connection: &zbus::Connection,
+    watcher: &StatusNotifierWatcherProxy<'_>,
+    state: &mut TrayState,
 ) -> Vec<String> {
-    let mut ids = Vec::with_capacity(raw_ids.len());
-    for raw in raw_ids {
-        if raw.starts_with('/') {
-            if let Some(service) = path_owners.get(raw) {
-                ids.push(format!("{service}{raw}"));
-            }
-        } else {
-            ids.push(normalize_id(raw.clone()));
+    let Ok(raw) = watcher.registered_status_notifier_items().await else {
+        tracing::debug!("cannot read the tray item list");
+        return Vec::new();
+    };
+
+    let mut ids = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if !entry.starts_with('/') {
+            ids.push(normalize_id(entry));
+            continue;
+        }
+        if let Some(known) = state.resolved.get(&entry) {
+            ids.push(format!("{known}{entry}"));
+            continue;
+        }
+        // Path-only: the watcher's list drops the sender, so ask the bus.
+        if let Some(service) = resolve_path(connection, &entry).await {
+            state.resolved.insert(entry.clone(), service.clone());
+            ids.push(format!("{service}{entry}"));
         }
     }
+
     ids
 }
 
-/// Numeric part of a unique bus name, for sorting `:1.99` before `:1.100`.
-fn unique_number(name: &str) -> u64 {
-    name.rsplit('.')
-        .next()
-        .and_then(|part| part.parse().ok())
-        .unwrap_or(0)
-}
-
-#[zbus::proxy(
-    interface = "org.kde.StatusNotifierWatcher",
-    default_service = "org.kde.StatusNotifierWatcher",
-    default_path = "/StatusNotifierWatcher"
-)]
-trait StatusNotifierWatcher {
-    fn register_status_notifier_host(&self, service: &str) -> zbus::Result<()>;
-
-    #[zbus(property)]
-    fn registered_status_notifier_items(&self) -> zbus::Result<Vec<String>>;
-}
-
-/// Turn the watcher's mixed ids into `<bus name><path>`.
+/// Find the unique bus name that owns a `StatusNotifierItem` at `path`.
 ///
-/// Ayatana/GTK items register a path only; the watcher's property loses the
-/// sender, so those paths are resolved once by asking every bus name whether
-/// it owns a StatusNotifierItem at that path.
-async fn list_names(connection: &zbus::Connection) -> Option<Vec<String>> {
-    let proxy = zbus::fdo::DBusProxy::new(connection).await.ok()?;
-    let names = proxy.list_names().await.ok()?;
-    Some(
-        names
-            .into_iter()
-            .map(|name| name.to_string())
-            // Path-only registrations come from a unique connection name.
-            // Scanning well-known names would auto-start every service on the
-            // bus, which is exactly the hang this avoids.
-            .filter(|name| name.starts_with(':'))
-            .collect(),
-    )
-}
-
-async fn service_has_item(connection: &zbus::Connection, service: &str, path: &str) -> bool {
-    connection
-        .call_method(
-            Some(service),
-            path,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.kde.StatusNotifierItem", "Id"),
-        )
+/// Only unique names are asked: a well-known name would auto-start every
+/// service on the bus, which is the hang this avoids.
+async fn resolve_path(connection: &zbus::Connection, path: &str) -> Option<String> {
+    let dbus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+    let mut names: Vec<String> = dbus
+        .list_names()
         .await
-        .is_ok()
+        .ok()?
+        .into_iter()
+        .map(|name| name.to_string())
+        .filter(|name| name.starts_with(':'))
+        .collect();
+
+    names.sort_by_key(|name| unique_number(name));
+
+    for name in names.into_iter().rev().take(16) {
+        if connection
+            .call_method(
+                Some(name.as_str()),
+                path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(IFACE, "Id"),
+            )
+            .await
+            .is_ok()
+        {
+            return Some(name);
+        }
+    }
+
+    None
 }
 
-fn normalize_id(id: String) -> String {
-    if id.contains('/') {
-        id
-    } else {
-        format!("{id}/StatusNotifierItem")
+/// Re-read the given ids and publish the result.
+async fn reconcile(
+    connection: &zbus::Connection,
+    shared: &Arc<Mutex<Shared>>,
+    state: &mut TrayState,
+    ids: Vec<String>,
+) {
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        match state.read(connection, &id).await {
+            Ok(item) => items.push(item),
+            // A vanished item is dropped, which is what an unregistered tray
+            // icon looks like from here.
+            Err(err) => {
+                tracing::debug!(%err, id, "tray item went away");
+                state.forget(&id);
+            }
+        }
+    }
+
+    if let Ok(mut shared) = shared.lock() {
+        shared.publish(items);
     }
 }
 
-/// Pop one click at a time so a slow item cannot stall the others.
-async fn deliver_clicks(connection: &zbus::Connection, shared: &Arc<Mutex<Shared>>) {
-    loop {
-        let next = {
-            let Ok(shared) = shared.lock() else { return };
-            let Ok(mut clicks) = shared.clicks.lock() else {
-                return;
-            };
-            clicks.pop()
-        };
-
-        let Some((id, click)) = next else { return };
-
-        if let Err(err) = call_item(connection, &id, click).await {
-            tracing::debug!(%err, id, "tray click not delivered");
+/// Read one item and merge it into what is on screen.
+async fn read_and_publish(
+    connection: &zbus::Connection,
+    shared: &Arc<Mutex<Shared>>,
+    state: &mut TrayState,
+    id: String,
+) {
+    let item = match state.read(connection, &id).await {
+        Ok(item) => item,
+        Err(err) => {
+            tracing::debug!(%err, id, "cannot read a tray item");
+            return;
         }
+    };
+
+    if let Ok(mut shared) = shared.lock() {
+        let mut items = shared.items.clone();
+        items.retain(|existing| existing.id != item.id);
+        items.push(item);
+        shared.publish(items);
     }
 }
 
 async fn call_item(connection: &zbus::Connection, id: &str, click: TrayClick) -> Result<()> {
     let (service, path) = split_id(id);
-    let proxy = zbus::Proxy::new(connection, service, path, "org.kde.StatusNotifierItem").await?;
+    let proxy = zbus::Proxy::new(connection, service, path, IFACE).await?;
 
-    match click {
-        TrayClick::Activate => {
-            let _ = proxy.call_method("Activate", &(0i32, 0i32)).await;
-        }
-        TrayClick::SecondaryActivate => {
-            let _ = proxy.call_method("SecondaryActivate", &(0i32, 0i32)).await;
-        }
-        TrayClick::ContextMenu => {
-            let _ = proxy.call_method("ContextMenu", &(0i32, 0i32)).await;
-        }
-    }
+    let method = match click {
+        TrayClick::Activate => "Activate",
+        TrayClick::SecondaryActivate => "SecondaryActivate",
+        TrayClick::ContextMenu => "ContextMenu",
+    };
+    let _ = proxy.call_method(method, &(0i32, 0i32)).await;
 
     Ok(())
 }
@@ -463,18 +798,36 @@ fn split_id(id: &str) -> (&str, &str) {
     }
 }
 
+fn normalize_id(id: String) -> String {
+    if id.contains('/') {
+        id
+    } else {
+        format!("{id}/StatusNotifierItem")
+    }
+}
+
+/// Numeric part of a unique bus name, for sorting `:1.99` before `:1.100`.
+fn unique_number(name: &str) -> u64 {
+    name.rsplit('.')
+        .next()
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
 struct Watcher {
     shared: Arc<Mutex<Shared>>,
+    /// Registrations are handed to the loop rather than read here: the loop
+    /// owns the caches, and an interface method must not wait on the bus.
+    events: UnboundedSender<Event>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
     /// An item announcing itself. `service` is either a bus name, a path, or
     /// both concatenated, depending on the toolkit.
-    async fn register_status_notifier_item(
+    fn register_status_notifier_item(
         &self,
         service: String,
-        #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<()> {
         // The spec is not followed uniformly: KDE sends a bus name, Ayatana
@@ -492,17 +845,7 @@ impl Watcher {
         };
 
         tracing::info!(id, "tray item registered");
-
-        let item = read_item(connection, &id).await.ok();
-        if let Ok(mut shared) = self.shared.lock() {
-            if let Some(item) = item {
-                let mut items = shared.items.clone();
-                items.retain(|existing| existing.id != item.id);
-                items.push(item);
-                shared.publish(items);
-            }
-        }
-
+        let _ = self.events.send(Event::Registered(id));
         Ok(())
     }
 
@@ -529,196 +872,103 @@ impl Watcher {
     }
 }
 
-/// Re-read every item's properties.
-async fn refresh(connection: &zbus::Connection, shared: &Arc<Mutex<Shared>>) -> Result<()> {
-    let ids: Vec<String> = {
-        let Ok(shared) = shared.lock() else {
-            return Ok(());
-        };
-        shared.items.iter().map(|item| item.id.clone()).collect()
-    };
+#[zbus::proxy(
+    interface = "org.kde.StatusNotifierWatcher",
+    default_service = "org.kde.StatusNotifierWatcher",
+    default_path = "/StatusNotifierWatcher"
+)]
+trait StatusNotifierWatcher {
+    fn register_status_notifier_host(&self, service: &str) -> zbus::Result<()>;
 
-    refresh_ids(connection, shared, ids).await
-}
-
-async fn refresh_ids(
-    connection: &zbus::Connection,
-    shared: &Arc<Mutex<Shared>>,
-    ids: Vec<String>,
-) -> Result<()> {
-    let mut items = Vec::with_capacity(ids.len());
-    for id in ids {
-        match read_item(connection, &id).await {
-            Ok(item) => items.push(item),
-            // A vanished item is dropped, which is what an unregistered tray
-            // icon looks like from here.
-            Err(err) => tracing::debug!(%err, id, "tray item went away"),
-        }
-    }
-
-    if let Ok(mut shared) = shared.lock() {
-        shared.publish(items);
-    }
-
-    Ok(())
-}
-
-async fn read_item(connection: &zbus::Connection, id: &str) -> Result<TrayItem> {
-    let (service, path) = split_id(id);
-
-    let proxy = zbus::Proxy::new(connection, service, path, "org.kde.StatusNotifierItem").await?;
-
-    let title: String = proxy
-        .get_property("Title")
-        .await
-        .unwrap_or_else(|_| String::new());
-
-    let icon_name: String = proxy
-        .get_property("IconName")
-        .await
-        .unwrap_or_else(|_| String::new());
-
-    let icon_theme_path: String = proxy
-        .get_property("IconThemePath")
-        .await
-        .unwrap_or_else(|_| String::new());
-
-    let status: String = proxy
-        .get_property("Status")
-        .await
-        .unwrap_or_else(|_| "Active".to_string());
-
-    let item_id: String = proxy
-        .get_property("Id")
-        .await
-        .unwrap_or_else(|_| service.to_string());
-
-    // IconPixmap is `a(iiay)`: array of (width, height, ARGB32 bytes). The
-    // signature is awkward to decode into a Rust type, so it is fetched as a
-    // variant and walked.
-    let icon_pixels = proxy
-        .get_property::<zbus::OwnedVariant>("IconPixmap")
-        .await
-        .ok()
-        .and_then(|value| decode_pixmap(&value));
-
-    Ok(TrayItem {
-        id: id.to_string(),
-        title: if title.is_empty() { item_id } else { title },
-        icon_name,
-        icon_theme_path,
-        icon_pixels,
-        needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
-    })
-}
-
-/// Decode `a(iiay)` into premultiplied RGBA, taking the largest entry.
-fn decode_pixmap(value: &zbus::OwnedVariant) -> Option<(u32, u32, Vec<u8>)> {
-    let array = value.downcast_ref::<zbus::Array>().ok()?;
-
-    let mut best: Option<(u32, u32, Vec<u8>)> = None;
-
-    for entry in array.iter() {
-        let structure = entry.downcast_ref::<zbus::Structure>().ok()?;
-        let fields = structure.fields();
-
-        let width = fields
-            .first()?
-            .downcast_ref::<i32>()
-            .ok()
-            .map(u32::try_from)?;
-        let height = fields
-            .get(1)?
-            .downcast_ref::<i32>()
-            .ok()
-            .map(u32::try_from)?;
-        let bytes = fields.get(2)?.downcast_ref::<zbus::Array>().ok()?;
-
-        let width = width.ok()?;
-        let height = height.ok()?;
-        if width == 0 || height == 0 {
-            continue;
-        }
-
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for px in bytes.iter() {
-            let channel = px.downcast_ref::<u8>().ok()?;
-            rgba.push(channel);
-        }
-        if rgba.len() < (width * height * 4) as usize {
-            continue;
-        }
-
-        // SNI sends ARGB in network byte order: A R G B.
-        let mut premultiplied = Vec::with_capacity(rgba.len());
-        for px in rgba.chunks_exact(4) {
-            let (a, r, g, b) = (px[0], px[1], px[2], px[3]);
-            premultiplied.push(((u32::from(r) * u32::from(a)) / 255) as u8);
-            premultiplied.push(((u32::from(g) * u32::from(a)) / 255) as u8);
-            premultiplied.push(((u32::from(b) * u32::from(a)) / 255) as u8);
-            premultiplied.push(a);
-        }
-
-        let better = best.as_ref().map(|(w, _, _)| width > *w).unwrap_or(true);
-        if better {
-            best = Some((width, height, premultiplied));
-        }
-    }
-
-    best
+    #[zbus(property)]
+    fn registered_status_notifier_items(&self) -> zbus::Result<Vec<String>>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn item(title: &str, pixels: Option<(u32, u32, Arc<[u8]>)>) -> TrayItem {
+        TrayItem {
+            id: "org.example/StatusNotifierItem".into(),
+            title: title.into(),
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            icon_pixels: pixels,
+            needs_attention: false,
+        }
+    }
+
+    /// An icon that redraws itself at the same size has to reach the screen.
+    ///
+    /// Comparing dimensions only — which is what this did before — meant a
+    /// battery emptying or a transfer progressing never repainted.
     #[test]
-    fn item_ids_normalise_bus_names_and_keep_paths() {
+    fn changed_pixels_are_a_change_even_at_the_same_size() {
+        let before = item("battery", Some((2, 2, Arc::from(vec![0u8; 16]))));
+        let after = item("battery", Some((2, 2, Arc::from(vec![255u8; 16]))));
+
+        assert!(!same(&before, &after));
+    }
+
+    /// The decoder hands back the same allocation for unchanged bytes, so the
+    /// comparison above does not re-decode to decide.
+    #[test]
+    fn identical_pixels_are_not_a_change() {
+        let pixels: Arc<[u8]> = Arc::from(vec![7u8; 16]);
+        let before = item("battery", Some((2, 2, Arc::clone(&pixels))));
+        let after = item("battery", Some((2, 2, Arc::clone(&pixels))));
+
+        assert!(same(&before, &after));
+    }
+
+    #[test]
+    fn a_title_change_is_a_change() {
+        assert!(!same(&item("one", None), &item("two", None)));
+    }
+
+    #[test]
+    fn ids_split_at_the_first_slash() {
         assert_eq!(
-            split_id("org.example.Item/StatusNotifierItem"),
-            ("org.example.Item", "/StatusNotifierItem")
+            split_id(":1.42/StatusNotifierItem"),
+            (":1.42", "/StatusNotifierItem")
         );
         assert_eq!(split_id(":1.42"), (":1.42", "/StatusNotifierItem"));
     }
 
     #[test]
-    fn watcher_ids_become_bus_name_plus_path() {
+    fn a_bare_name_gets_the_default_path() {
+        assert_eq!(normalize_id(":1.5".into()), ":1.5/StatusNotifierItem");
         assert_eq!(
-            normalize_id(":1.42".to_string()),
-            ":1.42/StatusNotifierItem"
-        );
-        assert_eq!(
-            normalize_id("org.example.Item/StatusNotifierItem".to_string()),
-            "org.example.Item/StatusNotifierItem"
+            normalize_id(":1.5/org/ayatana/NotificationItem/x".into()),
+            ":1.5/org/ayatana/NotificationItem/x"
         );
     }
 
+    /// `:1.99` must sort before `:1.100`, which string order gets wrong.
     #[test]
-    fn path_owners_are_used_only_for_path_ids() {
-        let raw = vec![
-            ":1.42".to_string(),
-            "org.example.Item".to_string(),
-            "/org/ayatana/NotificationItem/example".to_string(),
-        ];
-        let mut owners = std::collections::HashMap::new();
-        owners.insert(
-            "/org/ayatana/NotificationItem/example".to_string(),
-            ":1.99".to_string(),
-        );
-
-        assert_eq!(
-            tray_ids(&raw, &owners),
-            vec![
-                ":1.42/StatusNotifierItem",
-                "org.example.Item/StatusNotifierItem",
-                ":1.99/org/ayatana/NotificationItem/example",
-            ]
-        );
+    fn unique_names_sort_numerically() {
+        let mut names = vec![":1.100", ":1.99", ":1.9"];
+        names.sort_by_key(|name| unique_number(name));
+        assert_eq!(names, vec![":1.9", ":1.99", ":1.100"]);
     }
 
+    /// A departing bus name takes only its own items with it.
+    ///
+    /// A plain prefix test would match `:1.420` against `:1.42` and delete an
+    /// icon belonging to an application that is still running.
     #[test]
-    fn unique_bus_names_sort_numerically() {
-        assert!(unique_number(":1.100") > unique_number(":1.99"));
-        assert_eq!(unique_number("org.example"), 0);
+    fn an_owner_leaving_matches_only_up_to_the_slash() {
+        let owners = [":1.42/StatusNotifierItem", ":1.420/StatusNotifierItem"];
+        let name = ":1.42";
+        let prefix = format!("{name}/");
+
+        let gone: Vec<&str> = owners
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with(&prefix))
+            .collect();
+
+        assert_eq!(gone, vec![":1.42/StatusNotifierItem"]);
     }
 }

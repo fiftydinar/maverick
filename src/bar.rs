@@ -2248,6 +2248,14 @@ struct TrayModule {
     host: crate::tray::TrayHost,
     count: usize,
     generation: u64,
+    /// Rasterised icons, kept between paints.
+    ///
+    /// A fresh `IconCache` per paint was the expensive part: it made every
+    /// `themed()` lookup a miss, so each paint rescanned the icon theme,
+    /// parsed the SVG and rasterised it again, once per item. Keyed by
+    /// generation and size, both of which have to change before the icons can
+    /// be different.
+    glyphs: std::cell::RefCell<Option<(u64, u16, Vec<(String, Raster)>)>>,
 }
 
 impl TrayModule {
@@ -2258,6 +2266,7 @@ impl TrayModule {
                 .expect("TrayHost::start is infallible by construction"),
             count: 0,
             generation: 0,
+            glyphs: std::cell::RefCell::new(None),
         }
     }
 }
@@ -2320,6 +2329,15 @@ impl Module for TrayModule {
     }
 
     fn glyphs(&self, size: u16) -> Vec<(String, Raster)> {
+        // The icons can only differ when the generation or the size does, so a
+        // repaint caused by the clock or a workspace switch reuses them.
+        if let Some((generation, cached_size, cached)) = self.glyphs.borrow().as_ref()
+            && *generation == self.generation
+            && *cached_size == size
+        {
+            return cached.clone();
+        }
+
         let items = self.host.snapshot();
         let mut cache = crate::icons::IconCache::new();
         let mut out = Vec::with_capacity(items.len());
@@ -2339,6 +2357,7 @@ impl Module for TrayModule {
             }
         }
 
+        *self.glyphs.borrow_mut() = Some((self.generation, size, out.clone()));
         out
     }
 }

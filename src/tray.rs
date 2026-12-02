@@ -38,7 +38,12 @@ pub struct TrayItem {
     /// so they ship the directory with themselves and name it here.
     pub icon_theme_path: String,
     /// RGBA, premultiplied, decoded from `IconPixmap`.
-    pub icon_pixels: Option<(u32, u32, Vec<u8>)>,
+    ///
+    /// An `Arc` rather than a `Vec`: the bar clones the whole item list on every
+    /// paint, and copying a 64x64 icon's bytes on each one is pure waste. The
+    /// decoder also keeps the `Arc` it produced, so an unchanged icon is the
+    /// same allocation and can be compared in constant time.
+    pub icon_pixels: Option<(u32, u32, std::sync::Arc<[u8]>)>,
     pub needs_attention: bool,
 }
 
