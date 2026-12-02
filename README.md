@@ -84,7 +84,7 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 [bar.module_options.clock]
 format = "%a %d %b %H:%M"     # any strftime format
 
-# `left`, `bottom`, or `top` (integrated in the bar between the spacers).
+# `left`, `right`, `bottom`, or `top` (integrated in the bar between the spacers).
 [dock]
 position = "top"
 height = 64
@@ -105,6 +105,11 @@ A `spacer` is a flexible gap: one right-aligns what follows it, and two put the
 group between them in the exact centre of the bar. With `position = "top"` the
 `dock` module goes between the spacers, so the dock is centred and the clock
 lands on the right with the status group.
+
+The other three positions give the dock a window of its own: `bottom` is a
+horizontal strip along the bottom edge, and `left` and `right` are centred
+vertical columns. Each reserves its thickness through `_NET_WM_STRUT_PARTIAL`,
+so maximized and tiled windows stop at it.
 
 The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
 weekday, date and time.
@@ -190,7 +195,7 @@ do too.
 | stacking and tiling | per workspace, `super+space` toggles |
 | top bar | one per output, at that output's own scale; the clock opens a month calendar |
 | wallpaper | per output and per workspace, with image, gradient or solid colour |
-| dock | per output, dynamic length, hidden when empty; `position = "left"`, `"bottom"` or integrated `"top"`; window-count badges and hover thumbnails for multi-window apps |
+| dock | per output, dynamic length, hidden when empty; `position = "left"`, `"right"`, `"bottom"` or integrated `"top"`; window-count badges and hover thumbnails for multi-window apps |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
 | status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |

@@ -1,8 +1,12 @@
-//! The bottom dock: pinned applications and open windows, with icons.
+//! The dock: pinned applications and open windows, with icons.
 //!
-//! The dock is a `_NET_WM_WINDOW_TYPE_DOCK` window owned by the WM, laid out at
-//! the bottom of the primary output. It reserves its height with
-//! `_NET_WM_STRUT_PARTIAL`, so tiled and maximized windows stop above it.
+//! The dock is a `_NET_WM_WINDOW_TYPE_DOCK` window owned by the WM, laid out on
+//! one edge of one output. It reserves its thickness with
+//! `_NET_WM_STRUT_PARTIAL`, so tiled and maximized windows stop at it.
+//!
+//! Three placements have a window of their own — `bottom` (a horizontal strip),
+//! and `left` and `right` (centred vertical columns) — and the fourth, `top`,
+//! is drawn inside the bar instead and has no window at all.
 //!
 //! Items come from two places: the pinned list in the config, and the windows
 //! that are currently running. A running window that matches a pinned entry
@@ -62,7 +66,7 @@ impl Item {
 
 pub struct Dock {
     window: Window,
-    /// Which output this dock belongs to: its scale, its bottom edge, its strut.
+    /// Which output this dock belongs to: its scale, its edge, its strut.
     output_index: usize,
     height_px: u16,
     icon_px: u16,
@@ -95,7 +99,7 @@ struct ClickFlash {
 }
 
 impl Dock {
-    /// A dock for one output, placed along that output's bottom edge.
+    /// A dock for one output, placed along that output's edge.
     pub fn new(wm: &mut Wm, output_index: usize) -> Result<Self> {
         let config = wm.config.dock.clone();
         let scale = output_scale(wm, output_index);
@@ -189,6 +193,16 @@ impl Dock {
                 let y = oy + ((i32::from(oh) - i32::from(height)) / 2).max(0) as i16;
                 (width, height, x, y)
             }
+            // `right` is `left` mirrored: the same centred column, hung off the
+            // output's other edge.
+            DockPosition::Right => {
+                let width = if count == 0 { 1 } else { self.height_px };
+                let height = content.min(u32::from(oh)).max(1) as u16;
+                let x = i16::try_from(i32::from(ox) + i32::from(ow) - i32::from(width))
+                    .unwrap_or(i16::MAX);
+                let y = oy + ((i32::from(oh) - i32::from(height)) / 2).max(0) as i16;
+                (width, height, x, y)
+            }
             DockPosition::Top => (1, 1, ox, oy),
         };
 
@@ -203,7 +217,7 @@ impl Dock {
                 .height(u32::from(height)),
         )?;
 
-        if count == 0 || self.position == DockPosition::Top {
+        if count == 0 || self.position.is_integrated() {
             let _ = wm.x11.conn.unmap_window(self.window);
         } else {
             let _ = wm.x11.conn.map_window(self.window);
@@ -213,43 +227,12 @@ impl Dock {
     }
 
     fn publish_strut(&self, x11: &X11) -> Result<()> {
-        let (x, y, width, height) = self.geometry;
-        let strut = if self.items.is_empty() || self.position == DockPosition::Top {
-            [0; 12]
-        } else {
-            match self.position {
-                DockPosition::Bottom => [
-                    0,
-                    0,
-                    0,
-                    u32::from(self.height_px),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    u32::from(x.max(0) as u16),
-                    u32::from(x.max(0) as u16) + u32::from(width),
-                ],
-                DockPosition::Left => [
-                    u32::from(self.height_px),
-                    0,
-                    0,
-                    0,
-                    u32::from(y.max(0) as u16),
-                    u32::from(y.max(0) as u16) + u32::from(height),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                DockPosition::Top => [0; 12],
-            }
-        };
-
+        let strut = strut_for(
+            self.position,
+            self.height_px,
+            self.geometry,
+            self.items.is_empty(),
+        );
         x11.set_cardinals(self.window, x11.atoms.net_wm_strut_partial, &strut)?;
         Ok(())
     }
@@ -290,10 +273,7 @@ impl Dock {
 
     /// Thickness the dock reserves at the bottom edge, in device pixels.
     pub fn reserved_bottom(&self) -> u16 {
-        if self.items.is_empty()
-            || self.position == DockPosition::Top
-            || self.position != DockPosition::Bottom
-        {
+        if self.items.is_empty() || self.position != DockPosition::Bottom {
             0
         } else {
             self.height_px
@@ -302,14 +282,28 @@ impl Dock {
 
     /// Thickness the dock reserves at the left edge, in device pixels.
     pub fn reserved_left(&self) -> u16 {
-        if self.items.is_empty()
-            || self.position == DockPosition::Top
-            || self.position != DockPosition::Left
-        {
+        if self.items.is_empty() || self.position != DockPosition::Left {
             0
         } else {
             self.height_px
         }
+    }
+
+    /// Thickness the dock reserves at the right edge, in device pixels.
+    pub fn reserved_right(&self) -> u16 {
+        if self.items.is_empty() || self.position != DockPosition::Right {
+            0
+        } else {
+            self.height_px
+        }
+    }
+
+    /// Everything the dock reserves, on whichever edge it sits on.
+    ///
+    /// Only one of the three is ever non-zero, but summing them means a caller
+    /// that compares the total before and after a rebuild cannot forget an edge.
+    pub fn reserved_total(&self) -> u16 {
+        self.reserved_bottom() + self.reserved_left() + self.reserved_right()
     }
 
     /// Destroy the dock's window. Called when its output goes away.
@@ -450,7 +444,7 @@ impl Dock {
     }
 
     pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
-        if self.items.is_empty() || self.position == DockPosition::Top {
+        if self.items.is_empty() || self.position.is_integrated() {
             self.slots.clear();
             return Ok(());
         }
@@ -474,7 +468,7 @@ impl Dock {
         let count = self.items.len() as i32;
 
         let total = count * icon_px + (count - 1).max(0) * gap;
-        let vertical = self.position == DockPosition::Left;
+        let vertical = self.position.is_vertical();
         let mut cursor = if vertical {
             (i32::from(height) - total) / 2
         } else {
@@ -513,8 +507,8 @@ impl Dock {
             let opacity = if item.running() { 1.0 } else { 0.7 };
             blit(&mut canvas, &raster, left, top, opacity);
 
-            // Indicator: under the icon on the bottom dock, on the right edge
-            // of the Ubuntu-like left column.
+            // Indicator: under the icon on a bottom dock, beside it on a
+            // left or right column.
             let indicator_width = if item.focused {
                 icon_px * 2 / 3
             } else if item.running() {
@@ -531,7 +525,14 @@ impl Dock {
                 };
 
                 if vertical {
-                    let x0 = i32::from(width) - 3;
+                    // The indicator sits on the edge of the column nearest the
+                    // screen centre: the right side of a left column, the left
+                    // side of a right one.
+                    let x0 = if self.position == DockPosition::Right {
+                        1
+                    } else {
+                        i32::from(width) - 3
+                    };
                     let y0 = cursor + (icon_px - indicator_width) / 2;
                     for y in y0..(y0 + indicator_width).min(i32::from(height)) {
                         for x in x0..(x0 + 2).min(i32::from(width)) {
@@ -781,6 +782,42 @@ fn output_scale(wm: &Wm, output_index: usize) -> f64 {
         .map_or(1.0, |output| output.scale)
 }
 
+/// `_NET_WM_STRUT_PARTIAL` for a dock on `position`.
+///
+/// The twelve values are, in order: the thickness reserved on the left, right,
+/// top and bottom edges, then the start and end of each reserved edge's extent
+/// along that edge. A dock that is drawn inside the bar, or that has no items,
+/// reserves nothing at all — which is what makes an empty dock disappear rather
+/// than leave a strip of dead space.
+///
+/// Kept as a free function taking plain numbers so the field order can be
+/// tested without a display.
+fn strut_for(
+    position: DockPosition,
+    height_px: u16,
+    geometry: (i16, i16, u16, u16),
+    empty: bool,
+) -> [u32; 12] {
+    let (x, y, width, height) = geometry;
+
+    if empty || position.is_integrated() {
+        return [0; 12];
+    }
+
+    let thickness = u32::from(height_px);
+    let x0 = u32::from(x.max(0) as u16);
+    let x1 = x0 + u32::from(width);
+    let y0 = u32::from(y.max(0) as u16);
+    let y1 = y0 + u32::from(height);
+
+    match position {
+        DockPosition::Bottom => [0, 0, 0, thickness, 0, 0, 0, 0, 0, 0, x0, x1],
+        DockPosition::Left => [thickness, 0, 0, 0, y0, y1, 0, 0, 0, 0, 0, 0],
+        DockPosition::Right => [0, thickness, 0, 0, 0, 0, y0, y1, 0, 0, 0, 0],
+        DockPosition::Top => [0; 12],
+    }
+}
+
 fn scaled(logical: u16, scale: f64) -> u16 {
     ((f64::from(logical) * scale).round() as u16).max(1)
 }
@@ -873,5 +910,78 @@ mod tests {
         assert_eq!(scaled(52, 1.5), 78);
         assert_eq!(scaled(52, 2.0), 104);
         assert_eq!(scaled(0, 2.0), 1);
+    }
+
+    /// A right dock reserves the right edge, and only the right edge.
+    ///
+    /// `_NET_WM_STRUT_PARTIAL` is a positional array, so a wrong index is not a
+    /// compile error: it silently reserves space on another edge, and the
+    /// symptom is windows stopping short of nothing.
+    #[test]
+    fn a_right_dock_reserves_the_right_edge_over_the_rows_it_spans() {
+        let strut = strut_for(DockPosition::Right, 64, (1856, 100, 64, 300), false);
+
+        assert_eq!(strut[0], 0, "left thickness");
+        assert_eq!(strut[1], 64, "right thickness");
+        assert_eq!(strut[2], 0, "top thickness");
+        assert_eq!(strut[3], 0, "bottom thickness");
+        assert_eq!(strut[6], 100, "right_start_y");
+        assert_eq!(strut[7], 400, "right_end_y");
+    }
+
+    /// Left and right are mirror images: same shape, opposite edge.
+    #[test]
+    fn left_and_right_reserve_mirrored_edges() {
+        let left = strut_for(DockPosition::Left, 64, (0, 100, 64, 300), false);
+        let right = strut_for(DockPosition::Right, 64, (1856, 100, 64, 300), false);
+
+        assert_eq!((left[0], left[1]), (64, 0));
+        assert_eq!((right[0], right[1]), (0, 64));
+
+        // Both span the same rows, but in the other side's slot pair.
+        assert_eq!((left[4], left[5]), (100, 400));
+        assert_eq!((right[6], right[7]), (100, 400));
+    }
+
+    #[test]
+    fn a_bottom_dock_reserves_the_bottom_edge_over_the_columns_it_spans() {
+        let strut = strut_for(DockPosition::Bottom, 64, (200, 736, 400, 64), false);
+
+        assert_eq!((strut[0], strut[1], strut[2], strut[3]), (0, 0, 0, 64));
+        assert_eq!((strut[10], strut[11]), (200, 600));
+    }
+
+    /// An empty dock, or one drawn by the bar, reserves nothing. Otherwise an
+    /// empty dock would keep a strip of the work area unusable.
+    #[test]
+    fn an_empty_or_integrated_dock_reserves_nothing() {
+        for position in [
+            DockPosition::Bottom,
+            DockPosition::Left,
+            DockPosition::Right,
+        ] {
+            assert_eq!(
+                strut_for(position, 64, (0, 0, 64, 64), true),
+                [0; 12],
+                "{position:?} with no items"
+            );
+        }
+
+        assert_eq!(
+            strut_for(DockPosition::Top, 64, (0, 0, 64, 64), false),
+            [0; 12],
+            "a top dock is drawn by the bar, which publishes its own strut"
+        );
+    }
+
+    /// A dock on the far edge of an output whose origin is not zero.
+    #[test]
+    fn a_right_dock_on_a_second_output_uses_absolute_coordinates() {
+        // The second output starts at x = 1920 and is 2560 wide, so a 64 pixel
+        // dock sits at 1920 + 2560 - 64.
+        let strut = strut_for(DockPosition::Right, 64, (4416, 0, 64, 1440), false);
+
+        assert_eq!(strut[1], 64);
+        assert_eq!((strut[6], strut[7]), (0, 1440));
     }
 }

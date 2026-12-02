@@ -1212,13 +1212,12 @@ impl Wm {
         let top = self.struts.top + u32::from(self.bar_reserved_top(output_index));
         let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom(output_index));
         let left = self.struts.left + u32::from(self.dock_reserved_left(output_index));
+        let right = self.struts.right + u32::from(self.dock_reserved_right(output_index));
 
         Rect {
             x: output.x + left as i16,
             y: output.y + top as i16,
-            width: output
-                .width
-                .saturating_sub((left + self.struts.right) as u16),
+            width: output.width.saturating_sub((left + right) as u16),
             height: output.height.saturating_sub((top + bottom) as u16),
         }
     }
@@ -1326,6 +1325,14 @@ impl Wm {
             .iter()
             .find(|dock| dock.output_index() == output_index)
             .map_or(0, Dock::reserved_left)
+    }
+
+    /// Thickness the dock on `output_index` reserves at the right edge.
+    fn dock_reserved_right(&self, output_index: usize) -> u16 {
+        self.docks
+            .iter()
+            .find(|dock| dock.output_index() == output_index)
+            .map_or(0, Dock::reserved_right)
     }
 
     fn work_area(&self) -> Rect {
@@ -1813,10 +1820,7 @@ impl Wm {
     /// Recompute and repaint every dock.
     fn refresh_dock(&mut self) {
         let mut docks = std::mem::take(&mut self.docks);
-        let before: u16 = docks
-            .iter()
-            .map(|dock| dock.reserved_bottom() + dock.reserved_left())
-            .sum();
+        let before: u16 = docks.iter().map(Dock::reserved_total).sum();
 
         for dock in &mut docks {
             dock.rebuild(&self.config.dock, self);
@@ -1825,10 +1829,7 @@ impl Wm {
             }
         }
 
-        let after: u16 = docks
-            .iter()
-            .map(|dock| dock.reserved_bottom() + dock.reserved_left())
-            .sum();
+        let after: u16 = docks.iter().map(Dock::reserved_total).sum();
         self.docks = docks;
 
         if before != after {
@@ -1841,7 +1842,7 @@ impl Wm {
         }
 
         if self.config.dock.enabled
-            && self.config.dock.position == crate::config::DockPosition::Top
+            && self.config.dock.position.is_integrated()
             && let Err(err) = self.redraw_bar()
         {
             tracing::warn!(%err, "cannot redraw the integrated dock");
@@ -3520,8 +3521,7 @@ impl Wm {
 
     /// Map of everything a bar module needs to know, without borrowing the WM.
     pub fn bar_context(&self, output_index: usize) -> BarContext {
-        let integrated_dock = self.config.dock.enabled
-            && self.config.dock.position == crate::config::DockPosition::Top;
+        let integrated_dock = self.config.dock.enabled && self.config.dock.position.is_integrated();
         let dock_items = if integrated_dock {
             self.docks
                 .iter()

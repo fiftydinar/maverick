@@ -1219,7 +1219,7 @@ impl Bar {
             }
         }
 
-        if wm.config.dock.position == crate::config::DockPosition::Top {
+        if wm.config.dock.position.is_integrated() {
             let x11 = &wm.x11;
             let text = &wm.text;
             let accent = wm.theme.accent;

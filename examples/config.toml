@@ -42,8 +42,9 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
 format = "%a %d %b %H:%M"
 
-# `left`, `bottom`, or `top` (integrated in the bar between the two spacers).
-# `top` is the built-in default.
+# `left`, `right`, `bottom`, or `top` (integrated in the bar between the two
+# spacers). `top` is the built-in default. `left` and `right` are centred
+# vertical columns on that edge.
 # Pinned entries are desktop ids, application names, or executables; a pinned
 # app that is running shows its window instead of a second icon.
 [dock]

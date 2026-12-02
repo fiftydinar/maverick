@@ -236,6 +236,20 @@ pub enum DockPosition {
     /// in the same bar as the clock cannot cover a window or steal a corner.
     #[default]
     Top,
+    /// The mirror of `left`: a centred vertical column on the right edge.
+    Right,
+}
+
+impl DockPosition {
+    /// `top` is drawn by the bar and has no dock window of its own.
+    pub fn is_integrated(self) -> bool {
+        matches!(self, Self::Top)
+    }
+
+    /// A left or right dock is a vertical column rather than a horizontal strip.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
 }
 
 impl Default for Dock {
@@ -494,7 +508,7 @@ impl Config {
     /// disabled, there is nothing to draw it and no dock window either. The
     /// dock's own code cannot catch this, because it only ever sees its items.
     fn warn_about_an_invisible_dock(&self) {
-        if !self.dock.enabled || self.dock.position != DockPosition::Top {
+        if !self.dock.enabled || !self.dock.position.is_integrated() {
             return;
         }
 
@@ -653,6 +667,49 @@ mod tests {
 
         assert_eq!(config.dock.position, DockPosition::Top);
         assert_eq!(config.bar.modules, Bar::default().modules);
+    }
+
+    /// Every dock position is spelled the way the documentation spells it.
+    ///
+    /// `serde` lowercases the variant names, so a new variant is silently
+    /// accepted as whatever its identifier happens to be. Naming them here is
+    /// what keeps `position = "right"` working in a user's config.
+    #[test]
+    fn every_dock_position_parses_from_its_lowercase_name() {
+        for (name, expected) in [
+            ("bottom", DockPosition::Bottom),
+            ("left", DockPosition::Left),
+            ("right", DockPosition::Right),
+            ("top", DockPosition::Top),
+        ] {
+            let config: Dock = toml::from_str(&format!("position = \"{name}\""))
+                .unwrap_or_else(|err| panic!("position = {name:?} must parse: {err}"));
+            assert_eq!(config.position, expected, "position = {name:?}");
+        }
+    }
+
+    /// The two questions the layout code asks about a position.
+    #[test]
+    fn positions_answer_whether_they_are_integrated_and_whether_they_are_vertical() {
+        assert!(DockPosition::Top.is_integrated());
+        assert!(!DockPosition::Bottom.is_integrated());
+        assert!(!DockPosition::Left.is_integrated());
+        assert!(!DockPosition::Right.is_integrated());
+
+        assert!(DockPosition::Left.is_vertical());
+        assert!(DockPosition::Right.is_vertical());
+        assert!(!DockPosition::Bottom.is_vertical());
+        assert!(!DockPosition::Top.is_vertical());
+    }
+
+    /// An unknown position is a startup error, not a silently ignored key.
+    #[test]
+    fn an_unknown_dock_position_is_rejected() {
+        let err = toml::from_str::<Dock>("position = \"middle\"").unwrap_err();
+        assert!(
+            err.to_string().contains("middle"),
+            "the error should name the bad value, got: {err}"
+        );
     }
 
     /// The right-hand group runs tray, status icons, clock.
