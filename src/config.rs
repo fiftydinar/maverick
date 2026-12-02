@@ -134,9 +134,10 @@ impl Default for Bar {
             margin: 0,
             // Two spacers split the bar into three groups; see
             // `bar::layout_modules`. The dock sits in the middle, because the
-            // default dock position is `top`, and everything after the second
-            // spacer is pushed to the right edge, which is where the clock
-            // belongs.
+            // default dock position is `top`. The right group starts with the
+            // tray, so items registering themselves appear at a fixed spot
+            // instead of pushing the status icons around, and ends with the
+            // clock, which belongs on the very right edge.
             modules: vec![
                 "start".into(),
                 "appmenu".into(),
@@ -144,11 +145,11 @@ impl Default for Bar {
                 "spacer".into(),
                 "dock".into(),
                 "spacer".into(),
+                "tray".into(),
                 "ethernet".into(),
                 "sound".into(),
                 "status".into(),
                 "caffeine".into(),
-                "tray".into(),
                 "clock".into(),
             ],
             module_options: BTreeMap::new(),
@@ -652,5 +653,47 @@ mod tests {
 
         assert_eq!(config.dock.position, DockPosition::Top);
         assert_eq!(config.bar.modules, Bar::default().modules);
+    }
+
+    /// The right-hand group runs tray, status icons, clock.
+    ///
+    /// The tray is first so that an item registering itself appears at a fixed
+    /// spot: an icon that pops in at the end would shift every status icon and
+    /// the clock sideways each time an application starts. The clock is last so
+    /// it stays on the very right edge.
+    #[test]
+    fn the_tray_comes_before_the_status_icons_and_the_clock_comes_last() {
+        let bar = Bar::default();
+
+        let index = |name: &str| {
+            bar.modules
+                .iter()
+                .position(|module| module == name)
+                .unwrap_or_else(|| panic!("{name} is missing from the default bar"))
+        };
+
+        let second_spacer = bar
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| *name == "spacer")
+            .map(|(index, _)| index)
+            .nth(1)
+            .expect("the second spacer");
+
+        assert_eq!(index("tray"), second_spacer + 1, "the tray opens the group");
+
+        for status in ["ethernet", "sound", "status", "caffeine"] {
+            assert!(
+                index("tray") < index(status),
+                "the tray must come before {status}"
+            );
+            assert!(
+                index(status) < index("clock"),
+                "the clock must come after {status}"
+            );
+        }
+
+        assert_eq!(bar.modules.last().map(String::as_str), Some("clock"));
     }
 }

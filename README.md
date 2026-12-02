@@ -79,7 +79,7 @@ outer_gap = 6
 
 [bar]
 height = 32                   # logical pixels
-modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "ethernet", "sound", "status", "caffeine", "tray", "clock"]
+modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray", "ethernet", "sound", "status", "caffeine", "clock"]
 
 [bar.module_options.clock]
 format = "%a %d %b %H:%M"     # any strftime format

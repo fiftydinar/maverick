@@ -36,7 +36,7 @@ font_size = 11.5
 # A spacer is a flexible gap: with two of them the group between them is
 # centred, and the last group is pushed to the right edge. The `dock` module
 # between the spacers is what integrates a `position = "top"` dock in the bar.
-modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "ethernet", "sound", "status", "caffeine", "tray", "clock"]
+modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray", "ethernet", "sound", "status", "caffeine", "clock"]
 
 [bar.module_options.clock]
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
