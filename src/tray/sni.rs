@@ -311,17 +311,15 @@ fn spawn_event_sources(events: &UnboundedSender<Event>) {
         };
 
         while let Some(signal) = stream.next().await {
-            // The body is read directly instead of through the generated args
-            // accessor: this only needs the two ends of the name, and the third
-            // field's absence is exactly what "the name went away" looks like.
-            let Ok((name, _, new_owner)) = signal.body().deserialize::<(String, String, String)>()
-            else {
-                continue;
-            };
-            if !new_owner.is_empty() {
+            let Ok(args) = signal.args() else { continue };
+
+            // D-Bus has no null, so a name that went away is an empty string
+            // rather than an absent value.
+            if !args.new_owner().as_str().is_empty() {
                 continue;
             }
-            let _ = owner_events.send(Event::OwnerGone(name));
+
+            let _ = owner_events.send(Event::OwnerGone(args.name().to_string()));
         }
     });
 
@@ -514,7 +512,7 @@ impl TrayState {
                 continue;
             }
 
-            let hash = fnv(bytes);
+            let hash = fnv(&bytes);
             if best.as_ref().is_none_or(|(seen_width, seen_height, _)| {
                 width * height > seen_width * seen_height
             }) {
