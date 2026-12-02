@@ -288,8 +288,10 @@ fn spawn_event_sources(events: &UnboundedSender<Event>) {
                 continue;
             }
 
-            let (Some(sender), Some(path)) = (message.header().sender(), message.header().path())
-            else {
+            // `header()` builds a value tied to the message, so it is bound
+            // before its fields are read.
+            let header = message.header();
+            let (Some(sender), Some(path)) = (header.sender(), header.path()) else {
                 continue;
             };
 
@@ -387,7 +389,8 @@ fn spawn_registration_monitor(events: UnboundedSender<Event>) {
         tracing::debug!("tray registration monitor running");
         let mut stream = zbus::MessageStream::from(connection);
         while let Some(Ok(message)) = stream.next().await {
-            let Some(sender) = message.header().sender().map(ToString::to_string) else {
+            let header = message.header();
+            let Some(sender) = header.sender().map(ToString::to_string) else {
                 continue;
             };
             let Ok(argument) = message.body().deserialize::<String>() else {
