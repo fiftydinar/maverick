@@ -14,13 +14,47 @@
 //! thread with its own runtime. The bar asks [`TrayHost::snapshot`] for a cheap
 //! copy of the current items and sends clicks back through a channel; nothing
 //! in the WM's event loop ever waits on the bus.
+//!
+//! [`TrayItem`] and [`TrayClick`] are defined **here**, once, and not in each
+//! backend. The bar is compiled against them in both builds, so two copies of
+//! the struct meant a field added to the real one broke the stub build with an
+//! error pointing at `bar.rs` rather than at the copy that was missed.
+
+/// One tray icon, as the bar sees it.
+///
+/// Nothing fills this in the build without the `tray` feature, so every field
+/// is unread there; the definition is shared so that adding a field cannot
+/// break one build and not the other.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct TrayItem {
+    /// The bus name the item registered with, which is also its identity.
+    pub id: String,
+    pub title: String,
+    pub icon_name: String,
+    /// Private icon directory the item publishes alongside `icon_name`.
+    ///
+    /// Electron and Chromium do not install their icons into a system theme,
+    /// so they ship the directory with themselves and name it here.
+    pub icon_theme_path: String,
+    /// RGBA, premultiplied, decoded from `IconPixmap`.
+    pub icon_pixels: Option<(u32, u32, Vec<u8>)>,
+    pub needs_attention: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClick {
+    Activate,
+    SecondaryActivate,
+    ContextMenu,
+}
 
 #[cfg(feature = "tray")]
 mod sni;
 #[cfg(feature = "tray")]
-pub use sni::{TrayClick, TrayHost};
+pub use sni::TrayHost;
 
 #[cfg(not(feature = "tray"))]
 mod off;
 #[cfg(not(feature = "tray"))]
-pub use off::{TrayClick, TrayHost};
+pub use off::TrayHost;

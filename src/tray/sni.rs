@@ -15,29 +15,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use super::{TrayClick, TrayItem};
+
 /// How often the item properties are re-read.
 const REFRESH: Duration = Duration::from_millis(700);
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct TrayItem {
-    /// The bus name the item registered with, which is also its identity.
-    pub id: String,
-    pub title: String,
-    pub icon_name: String,
-    /// Private directory Electron/Chromium publishes for `icon_name`.
-    pub icon_theme_path: String,
-    /// RGBA, premultiplied, decoded from `IconPixmap`.
-    pub icon_pixels: Option<(u32, u32, Vec<u8>)>,
-    pub needs_attention: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayClick {
-    Activate,
-    SecondaryActivate,
-    ContextMenu,
-}
 
 /// What the tray thread and the WM share.
 #[derive(Default)]

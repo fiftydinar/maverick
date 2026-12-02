@@ -3,26 +3,14 @@
 //! Same API as the real one, so nothing else has to know which build it is in.
 //! Reporting no items is the honest answer: there is no bus connection, so
 //! there is nothing to report.
+//!
+//! The item and click types are declared once in [`super`], not here. Two
+//! copies of a struct that the bar reads in both builds is what let a field
+//! added to the real one compile in the `tray` build and fail in this one.
 
 use anyhow::Result;
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct TrayItem {
-    pub id: String,
-    pub title: String,
-    pub icon_name: String,
-    /// RGBA, premultiplied, as published by the item.
-    pub icon_pixels: Option<(u32, u32, Vec<u8>)>,
-    pub needs_attention: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayClick {
-    Activate,
-    SecondaryActivate,
-    ContextMenu,
-}
+use super::{TrayClick, TrayItem};
 
 pub struct TrayHost;
 
