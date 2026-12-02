@@ -43,6 +43,7 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "ethern
 format = "%a %d %b %H:%M"
 
 # `left`, `bottom`, or `top` (integrated in the bar between the two spacers).
+# `top` is the built-in default.
 # Pinned entries are desktop ids, application names, or executables; a pinned
 # app that is running shows its window instead of a second icon.
 [dock]

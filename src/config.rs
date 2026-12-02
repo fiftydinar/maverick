@@ -132,20 +132,24 @@ impl Default for Bar {
             enabled: true,
             height: 32,
             margin: 0,
-            // Two spacers put the clock in the centre and the status group on
-            // the right edge; see `bar::layout_modules`.
+            // Two spacers split the bar into three groups; see
+            // `bar::layout_modules`. The dock sits in the middle, because the
+            // default dock position is `top`, and everything after the second
+            // spacer is pushed to the right edge, which is where the clock
+            // belongs.
             modules: vec![
                 "start".into(),
                 "appmenu".into(),
                 "workspaces".into(),
                 "spacer".into(),
-                "clock".into(),
+                "dock".into(),
                 "spacer".into(),
                 "ethernet".into(),
                 "sound".into(),
                 "status".into(),
                 "caffeine".into(),
                 "tray".into(),
+                "clock".into(),
             ],
             module_options: BTreeMap::new(),
             font: String::new(),
@@ -201,7 +205,10 @@ pub enum Button {
     Pin,
 }
 
-/// The bottom dock: pinned applications and open windows.
+/// The dock: pinned applications and open windows.
+///
+/// Three placements, all of them optional by position: `top` folds it into the
+/// bar, `bottom` and `left` are their own window.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dock {
@@ -220,10 +227,13 @@ pub struct Dock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DockPosition {
-    #[default]
     Bottom,
     Left,
     /// Inside the bar, centred; the separate dock window is not shown.
+    ///
+    /// The default: a bar-only desktop needs one edge, and a dock that appears
+    /// in the same bar as the clock cannot cover a window or steal a corner.
+    #[default]
     Top,
 }
 
@@ -231,7 +241,7 @@ impl Default for Dock {
     fn default() -> Self {
         Self {
             enabled: true,
-            position: DockPosition::Bottom,
+            position: DockPosition::default(),
             height: 64,
             icon_size: 46,
             pinned: Vec::new(),
@@ -472,7 +482,33 @@ impl Config {
         };
 
         config.apply_dock_state();
+        config.warn_about_an_invisible_dock();
         Ok(config)
+    }
+
+    /// A `top` dock is drawn by the bar, not by its own window.
+    ///
+    /// That makes it the one placement that can be configured and still be
+    /// invisible: with no `dock` module in the bar list, or with the module
+    /// disabled, there is nothing to draw it and no dock window either. The
+    /// dock's own code cannot catch this, because it only ever sees its items.
+    fn warn_about_an_invisible_dock(&self) {
+        if !self.dock.enabled || self.dock.position != DockPosition::Top {
+            return;
+        }
+
+        if !self.bar.modules.iter().any(|name| name == "dock") {
+            tracing::warn!(
+                "dock.position is \"top\", which the bar draws, but the bar has \
+                 no \"dock\" module; the dock will not be visible. Add \"dock\" \
+                 to [bar] modules, or set dock.position to \"bottom\" or \"left\""
+            );
+        } else if !self.plugins.is_enabled("dock") {
+            tracing::warn!(
+                "dock.position is \"top\", but the \"dock\" plugin is disabled; \
+                 the dock will not be visible"
+            );
+        }
     }
 
     /// Pins changed at runtime live in their own file, so rewriting the user's
@@ -559,4 +595,62 @@ pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
             action: (*action).to_string(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two defaults have to agree with each other.
+    ///
+    /// A `top` dock is drawn by the bar, not by its own window, so the `dock`
+    /// module has to be listed or the dock exists in the config and nowhere on
+    /// screen. The clock is pushed right by being after the last spacer, so
+    /// its place in the list is part of the layout rather than a preference.
+    #[test]
+    fn the_default_bar_shows_the_default_dock_and_ends_with_the_clock() {
+        let bar = Bar::default();
+        let dock = Dock::default();
+
+        assert_eq!(dock.position, DockPosition::Top);
+        assert!(
+            bar.modules.iter().any(|name| name == "dock"),
+            "a top dock is drawn by the bar, so the module must be in the list"
+        );
+        assert_eq!(bar.modules.last().map(String::as_str), Some("clock"));
+    }
+
+    /// Two spacers centre what is between them and right-align what follows.
+    #[test]
+    fn the_default_bar_has_exactly_two_spacers_around_the_dock() {
+        let bar = Bar::default();
+        let spacers: Vec<usize> = bar
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| *name == "spacer")
+            .map(|(index, _)| index)
+            .collect();
+
+        assert_eq!(spacers.len(), 2, "the layout is built around two spacers");
+
+        let dock = bar
+            .modules
+            .iter()
+            .position(|name| name == "dock")
+            .expect("the dock module");
+        assert!(
+            dock > spacers[0] && dock < spacers[1],
+            "the dock is centred, so it sits between the spacers"
+        );
+    }
+
+    /// An empty file is a valid config and produces the defaults above.
+    #[test]
+    fn an_empty_config_is_the_default() {
+        let config: Config = toml::from_str("").expect("an empty config must parse");
+
+        assert_eq!(config.dock.position, DockPosition::Top);
+        assert_eq!(config.bar.modules, Bar::default().modules);
+    }
 }
