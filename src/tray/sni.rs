@@ -313,9 +313,9 @@ fn spawn_event_sources(events: &UnboundedSender<Event>) {
         while let Some(signal) = stream.next().await {
             let Ok(args) = signal.args() else { continue };
 
-            // D-Bus has no null, so a name that went away is an empty string
-            // rather than an absent value.
-            if !args.new_owner().as_str().is_empty() {
+            // `Optional` is D-Bus's stand-in for null: a name that went away
+            // arrives as none, and the signal itself fills that in.
+            if args.new_owner().is_some() {
                 continue;
             }
 
