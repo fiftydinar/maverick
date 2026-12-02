@@ -432,6 +432,13 @@ struct TrayState {
     pixmaps: HashMap<String, CachedPixmap>,
     /// Path-only registrations resolved to their owning bus name.
     resolved: HashMap<String, String>,
+    /// Every id an item has announced, whether or not it could be read.
+    ///
+    /// An item often registers before its object is ready to be introspected,
+    /// so the first read can fail. Keeping the announcement means the reconcile
+    /// retries it; deriving the retry list from what is on screen would lose
+    /// that item forever.
+    announced: Vec<String>,
 }
 
 impl TrayState {
@@ -458,9 +465,16 @@ impl TrayState {
         Ok(proxy)
     }
 
+    fn announce(&mut self, id: &str) {
+        if !self.announced.iter().any(|known| known == id) {
+            self.announced.push(id.to_string());
+        }
+    }
+
     fn forget(&mut self, id: &str) {
         self.proxies.remove(id);
         self.pixmaps.remove(id);
+        self.announced.retain(|known| known != id);
     }
 
     /// Read one item. One `GetAll` round trip, not six `Get` calls.
@@ -642,16 +656,25 @@ async fn serve<'a>(
 
     while let Some(event) = events.recv().await {
         match event {
-            Event::Registered(id) | Event::Changed(id) => {
+            Event::Registered(id) => {
+                // Recorded first: a read that fails now still has to be retried
+                // by the next reconcile.
+                state.announce(&id);
+                read_and_publish(connection, &shared, &mut state, id).await;
+            }
+            Event::Changed(id) => {
+                state.announce(&id);
                 read_and_publish(connection, &shared, &mut state, id).await;
             }
             Event::OwnerGone(name) => {
                 // A name is a prefix of an id only up to the slash, so
                 // `:1.42` does not take `:1.420`'s icon with it.
                 let prefix = format!("{name}/");
-                let gone: Vec<String> = specs(&shared)
-                    .into_iter()
+                let gone: Vec<String> = state
+                    .announced
+                    .iter()
                     .filter(|id| id.starts_with(&prefix))
+                    .cloned()
                     .collect();
                 for id in &gone {
                     state.forget(id);
@@ -669,21 +692,17 @@ async fn serve<'a>(
             }
             Event::Reconcile => {
                 let ids = match &watcher {
+                    // Secondary: the watcher knows the full list, including any
+                    // item whose registration we missed entirely.
                     Some(watcher) => watcher_ids(connection, watcher, &mut state).await,
-                    None => specs(&shared),
+                    // Owned: nothing else knows the list, so retry everything
+                    // that announced itself, read or not.
+                    None => state.announced.clone(),
                 };
                 reconcile(connection, &shared, &mut state, ids).await;
             }
         }
     }
-}
-
-/// The ids currently on screen.
-fn specs(shared: &Arc<Mutex<Shared>>) -> Vec<String> {
-    shared
-        .lock()
-        .map(|shared| shared.items.iter().map(|item| item.id.clone()).collect())
-        .unwrap_or_default()
 }
 
 /// Ask the watcher which items exist, resolving the path-only ones.
@@ -995,5 +1014,45 @@ mod tests {
             .collect();
 
         assert_eq!(gone, vec![":1.42/StatusNotifierItem"]);
+    }
+
+    /// An announcement is remembered even when the first read fails.
+    ///
+    /// Items routinely register before their object is introspectable. If the
+    /// retry list were derived from what is on screen instead, the failed read
+    /// would leave the item out of it and the icon would never appear — which
+    /// is what owned mode used to do while secondary mode recovered.
+    #[test]
+    fn an_announcement_survives_a_failed_read() {
+        let mut state = TrayState::default();
+        state.announce(":1.42/StatusNotifierItem");
+
+        // Nothing was published, and the id is still there to be retried.
+        assert_eq!(state.announced, vec![":1.42/StatusNotifierItem"]);
+
+        // Announcing twice must not retry twice.
+        state.announce(":1.42/StatusNotifierItem");
+        assert_eq!(state.announced.len(), 1);
+    }
+
+    /// A departing owner clears its announcement, so it is not retried forever.
+    #[test]
+    fn forgetting_an_owner_stops_the_retry() {
+        let mut state = TrayState::default();
+        state.announce(":1.42/StatusNotifierItem");
+        state.announce(":1.420/StatusNotifierItem");
+
+        let prefix = ":1.42/";
+        let gone: Vec<String> = state
+            .announced
+            .iter()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
+        for id in &gone {
+            state.forget(id);
+        }
+
+        assert_eq!(state.announced, vec![":1.420/StatusNotifierItem"]);
     }
 }
