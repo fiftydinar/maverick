@@ -408,6 +408,18 @@ fn spawn_registration_monitor(events: UnboundedSender<Event>) {
     });
 }
 
+/// A decoded icon, kept so an unchanged one costs nothing.
+///
+/// The hash is of the raw bytes the item sent; the pixels are the result of
+/// decoding them. An icon whose hash matches is handed back as the same `Arc`,
+/// which is what lets the bar compare two readings in one instruction.
+struct CachedPixmap {
+    hash: u64,
+    width: u32,
+    height: u32,
+    pixels: Arc<[u8]>,
+}
+
 /// State the tray thread keeps between events.
 ///
 /// Both maps cache the *bus*, not the screen: the proxy keeps the destination
@@ -417,7 +429,7 @@ fn spawn_registration_monitor(events: UnboundedSender<Event>) {
 #[derive(Default)]
 struct TrayState {
     proxies: HashMap<String, zbus::Proxy<'static>>,
-    pixmaps: HashMap<String, (u64, u32, u32, Arc<[u8]>)>,
+    pixmaps: HashMap<String, CachedPixmap>,
     /// Path-only registrations resolved to their owning bus name.
     resolved: HashMap<String, String>,
 }
@@ -528,17 +540,24 @@ impl TrayState {
         // The same bytes and the same size: hand back the allocation the bar is
         // already holding, so `same` compares in one instruction and the
         // per-pixel work is skipped entirely.
-        if let Some((known, known_width, known_height, pixels)) = self.pixmaps.get(id)
-            && *known == hash
-            && *known_width == width
-            && *known_height == height
+        if let Some(cached) = self.pixmaps.get(id)
+            && cached.hash == hash
+            && cached.width == width
+            && cached.height == height
         {
-            return Some((width, height, Arc::clone(pixels)));
+            return Some((width, height, Arc::clone(&cached.pixels)));
         }
 
         let pixels = Arc::from(decode(&array, width, height)?);
-        self.pixmaps
-            .insert(id.to_string(), (hash, width, height, Arc::clone(&pixels)));
+        self.pixmaps.insert(
+            id.to_string(),
+            CachedPixmap {
+                hash,
+                width,
+                height,
+                pixels: Arc::clone(&pixels),
+            },
+        );
         Some((width, height, pixels))
     }
 }
@@ -618,7 +637,7 @@ async fn serve<'a>(
     // The opening read, so the tray is populated before the first event.
     if let Some(watcher) = &watcher {
         let ids = watcher_ids(connection, watcher, &mut state).await;
-        reconcile(&connection, &shared, &mut state, ids).await;
+        reconcile(connection, &shared, &mut state, ids).await;
     }
 
     while let Some(event) = events.recv().await {

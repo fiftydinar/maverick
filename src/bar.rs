@@ -2244,6 +2244,16 @@ impl Module for StatusModule {
 /// here, then calls back into the item when it is clicked. That is why this
 /// draws rather than hosting foreign windows, and why the icons scale with the
 /// output like everything else in the bar.
+/// Rasterised tray icons, tagged with what produced them.
+///
+/// Both the generation and the size have to match before the icons can be the
+/// same picture, so both are part of the key rather than being assumed.
+struct CachedGlyphs {
+    generation: u64,
+    size: u16,
+    glyphs: Vec<(String, Raster)>,
+}
+
 struct TrayModule {
     host: crate::tray::TrayHost,
     count: usize,
@@ -2255,7 +2265,7 @@ struct TrayModule {
     /// parsed the SVG and rasterised it again, once per item. Keyed by
     /// generation and size, both of which have to change before the icons can
     /// be different.
-    glyphs: std::cell::RefCell<Option<(u64, u16, Vec<(String, Raster)>)>>,
+    glyphs: std::cell::RefCell<Option<CachedGlyphs>>,
 }
 
 impl TrayModule {
@@ -2331,11 +2341,11 @@ impl Module for TrayModule {
     fn glyphs(&self, size: u16) -> Vec<(String, Raster)> {
         // The icons can only differ when the generation or the size does, so a
         // repaint caused by the clock or a workspace switch reuses them.
-        if let Some((generation, cached_size, cached)) = self.glyphs.borrow().as_ref()
-            && *generation == self.generation
-            && *cached_size == size
+        if let Some(cached) = self.glyphs.borrow().as_ref()
+            && cached.generation == self.generation
+            && cached.size == size
         {
-            return cached.clone();
+            return cached.glyphs.clone();
         }
 
         let items = self.host.snapshot();
@@ -2357,7 +2367,11 @@ impl Module for TrayModule {
             }
         }
 
-        *self.glyphs.borrow_mut() = Some((self.generation, size, out.clone()));
+        *self.glyphs.borrow_mut() = Some(CachedGlyphs {
+            generation: self.generation,
+            size,
+            glyphs: out.clone(),
+        });
         out
     }
 }
