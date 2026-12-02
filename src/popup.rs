@@ -21,15 +21,15 @@ use crate::theme::{Raster, Theme};
 use crate::x11::X11;
 
 /// Row height, in logical pixels.
-const ROW: f64 = 24.0;
+const ROW: f64 = 27.0;
 /// A group break is a gap, not a full row.
-const BREAK: f64 = 7.0;
+const BREAK: f64 = 8.0;
 /// Horizontal padding inside a level.
-const PADDING: f64 = 12.0;
+const PADDING: f64 = 14.0;
 /// Text size, in logical pixels.
-const FONT: f64 = 10.5;
+const FONT: f64 = 12.0;
 /// Space reserved on the right of a row that opens a submenu.
-const ARROW: f64 = 14.0;
+const ARROW: f64 = 16.0;
 /// A level is never narrower than this, in logical pixels.
 const MIN_WIDTH: f64 = 130.0;
 
@@ -57,6 +57,8 @@ struct Level {
 pub struct Popup {
     levels: Vec<Level>,
     scale: f64,
+    flash: Option<(Window, (i32, i32), std::time::Instant)>,
+    close_at: Option<std::time::Instant>,
 }
 
 impl Popup {
@@ -86,6 +88,8 @@ impl Popup {
         Ok(Self {
             levels: vec![level],
             scale,
+            flash: None,
+            close_at: None,
         })
     }
 
@@ -119,6 +123,7 @@ impl Popup {
         theme: &mut Theme,
         text: &TextEngine,
         window: Window,
+        x: i32,
         y: i32,
     ) -> Result<Outcome> {
         let Some(level_index) = self.levels.iter().position(|level| level.window == window) else {
@@ -151,7 +156,12 @@ impl Popup {
         }
 
         match action {
-            Some(action) => Ok(Outcome::Activate { action, target }),
+            Some(action) => {
+                self.flash = Some((window, (x, y), std::time::Instant::now()));
+                self.close_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(360));
+                Ok(Outcome::Activate { action, target })
+            }
             None => Ok(Outcome::Ignored),
         }
     }
@@ -161,8 +171,40 @@ impl Popup {
     pub fn render(&self, theme: &mut Theme, text: &TextEngine) -> Vec<(Window, u16, u16, Raster)> {
         self.levels
             .iter()
-            .map(|level| paint(theme, text, level, self.scale))
+            .map(|level| {
+                let (window, width, height, mut canvas) = paint(theme, text, level, self.scale);
+                if let Some((flash_window, (x, y), started)) = self.flash
+                    && flash_window == window
+                {
+                    let progress = started.elapsed().as_secs_f32() / 0.360;
+                    if progress < 1.0 {
+                        crate::bar::draw_click_flash(
+                            &mut canvas,
+                            (x, y),
+                            self.scale,
+                            progress,
+                            theme.accent,
+                        );
+                    }
+                }
+                (window, width, height, canvas)
+            })
             .collect()
+    }
+
+    pub fn animation_pending(&self) -> bool {
+        self.flash.is_some() || self.close_at.is_some()
+    }
+
+    pub fn flash_active(&self) -> bool {
+        self.flash.is_some_and(|(_, _, started)| {
+            started.elapsed() < std::time::Duration::from_millis(360)
+        })
+    }
+
+    pub fn close_due(&self) -> bool {
+        self.close_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
     }
 
     /// Which row of a level a y coordinate falls on, in device pixels.
@@ -269,6 +311,7 @@ fn level_at(
         &CreateWindowAux::new()
             .background_pixel(0)
             .override_redirect(1)
+            .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
             .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
     )?;
 

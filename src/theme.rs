@@ -133,6 +133,9 @@ impl Rgba {
 pub struct Theme {
     dir: Option<PathBuf>,
     cache: HashMap<(String, u16, u16), Raster>,
+    /// Parsed SVG trees, reused when the same asset is rasterised at many
+    /// widths during a resize. Parsing was the expensive half of the work.
+    svg_trees: HashMap<String, resvg::usvg::Tree>,
     pub bar_background: Rgba,
     pub bar_foreground: Rgba,
     pub menu_background: Rgba,
@@ -177,6 +180,7 @@ impl Theme {
         let mut theme = Self {
             dir,
             cache: HashMap::new(),
+            svg_trees: HashMap::new(),
             bar_background,
             bar_foreground: Rgba::parse(palette_value(
                 config.bar_foreground.as_ref(),
@@ -234,7 +238,7 @@ impl Theme {
             .dir
             .as_ref()
             .and_then(|dir| std::fs::read(dir.join(format!("{name}.svg"))).ok())
-            .and_then(|bytes| self.render_svg(&bytes, &mut raster).ok());
+            .and_then(|bytes| self.render_svg(name, &bytes, &mut raster).ok());
 
         if drawn.is_none() {
             // No asset: draw the shape in code so the WM still has a usable
@@ -253,13 +257,26 @@ impl Theme {
         Some(raster)
     }
 
-    fn render_svg(&self, bytes: &[u8], raster: &mut Raster) -> Result<()> {
-        let text = std::str::from_utf8(bytes).context("theme asset is not UTF-8")?;
-        let text = self.expand_tokens(text);
-        let options = resvg::usvg::Options::default();
-        let tree =
-            resvg::usvg::Tree::from_str(&text, &options).context("cannot parse theme asset")?;
+    fn render_svg(&mut self, name: &str, bytes: &[u8], raster: &mut Raster) -> Result<()> {
+        if !self.svg_trees.contains_key(name) {
+            let text = std::str::from_utf8(bytes).context("theme asset is not UTF-8")?;
+            let text = self.expand_tokens(text);
+            let options = resvg::usvg::Options {
+                // Assets keep valid default colours so they also render in a
+                // browser or editor; the injected classes recolour them from the
+                // active palette at draw time.
+                style_sheet: Some(self.stylesheet()),
+                ..Default::default()
+            };
+            let tree =
+                resvg::usvg::Tree::from_str(&text, &options).context("cannot parse theme asset")?;
+            self.svg_trees.insert(name.to_string(), tree);
+        }
 
+        let tree = self
+            .svg_trees
+            .get(name)
+            .expect("the tree was inserted if it was missing");
         let size = tree.size();
         if size.width() <= 0.0 || size.height() <= 0.0 {
             anyhow::bail!("theme asset has no size");
@@ -270,13 +287,29 @@ impl Theme {
         let transform = tiny_skia::Transform::from_scale(sx, sy);
 
         let mut pixmap = raster.pixmap().context("cannot map raster")?;
-        resvg::render(&tree, transform, &mut pixmap);
+        resvg::render(tree, transform, &mut pixmap);
         Ok(())
+    }
+
+    /// Palette rules injected into every asset. Default colours in the SVG are
+    /// presentation attributes, so these rules override them without making
+    /// the file itself depend on Maverick.
+    fn stylesheet(&self) -> String {
+        format!(
+            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}",
+            bar_bg = self.bar_background.hex6(),
+            bar_fg = self.bar_foreground.hex6(),
+            menu_bg = self.menu_background.hex6(),
+            menu_alpha = self.menu_background.alpha(),
+            accent = self.accent.hex6(),
+            border = self.border.hex6(),
+        )
     }
 
     /// Substitute palette colours into an SVG. Shape, geometry and any
     /// per-surface opacity belong to the asset; every colour a theme owner may
-    /// want to change comes from `[colors]` through these tokens.
+    /// want to change comes from `[colors]` through these tokens. Custom themes
+    /// may use either this or the `mv-*` classes.
     fn expand_tokens(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (name, colour) in [
@@ -296,7 +329,10 @@ impl Theme {
 
     /// Shapes drawn in code, used when the theme has no SVG for something.
     fn draw_fallback(&self, name: &str, raster: &mut Raster) {
-        if matches!(name, "button-close" | "button-maximize" | "button-minimize") {
+        if matches!(
+            name,
+            "button-close" | "button-maximize" | "button-minimize" | "button-pin"
+        ) {
             self.draw_button_glyph(name, raster);
             return;
         }
@@ -387,6 +423,12 @@ impl Theme {
                 builder.line_to(x1, y1);
                 builder.line_to(x0, y1);
                 builder.close();
+            }
+            "button-pin" => {
+                builder.move_to(x0 + (x1 - x0) * 0.55, y0);
+                builder.line_to(x1, y0 + (y1 - y0) * 0.45);
+                builder.move_to(x0, y1);
+                builder.line_to(x0 + (x1 - x0) * 0.55, y0 + (y1 - y0) * 0.45);
             }
             _ => return,
         }
@@ -526,6 +568,30 @@ mod tests {
         assert!(rendered.contains("fill=\"#112233\""));
         assert!(rendered.contains("stroke=\"#abcdef\""));
         assert!(rendered.contains("stop-opacity=\"1.000\""));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn asset_classes_are_recoloured_from_the_palette() {
+        let dir =
+            std::env::temp_dir().join(format!("maverick-theme-class-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("start.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" class="mv-fill-accent" fill="#000000"/></svg>"##,
+        )
+        .unwrap();
+
+        let config = ThemeConfig {
+            name: dir.to_string_lossy().into_owned(),
+            accent: Some("#010203".into()),
+            ..ThemeConfig::default()
+        };
+        let mut theme = Theme::load(&config, 8, true).unwrap();
+        let icon = theme.image("start", 16, 16).unwrap();
+        let pixel = &icon.data[(8 * 16 + 8) * 4..][..4];
+        assert_eq!(pixel, [1, 2, 3, 255]);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

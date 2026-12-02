@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DesktopEntry {
@@ -50,8 +52,32 @@ enum ParsedDesktop {
     Skip,
 }
 
+/// How long the parsed desktop index is reused. A focus change must not rescan
+/// and reparse every desktop file on the machine.
+const INDEX_TTL: Duration = Duration::from_secs(2);
+type IndexCache = Mutex<Option<(Instant, Vec<DesktopEntry>)>>;
+
 /// Every visible application advertised by the user, system or Flatpak.
 pub fn all() -> Vec<DesktopEntry> {
+    static CACHE: OnceLock<IndexCache> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut cache) = cache.lock() {
+        if let Some((at, entries)) = cache.as_ref()
+            && at.elapsed() < INDEX_TTL
+        {
+            return entries.clone();
+        }
+
+        let entries = scan_all();
+        *cache = Some((Instant::now(), entries.clone()));
+        return entries;
+    }
+
+    scan_all()
+}
+
+fn scan_all() -> Vec<DesktopEntry> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
@@ -87,10 +113,10 @@ pub fn all() -> Vec<DesktopEntry> {
 /// Resolve one application by desktop id, by name, or by executable.
 ///
 /// An exact id wins, then a case-insensitive name, then an executable name,
-/// then a partial name.
-pub fn resolve(query: &str) -> Option<DesktopEntry> {
+/// then a partial name. Callers that resolve several queries should build the
+/// index once and use [`resolve_in`].
+pub fn resolve_in(entries: &[DesktopEntry], query: &str) -> Option<DesktopEntry> {
     let needle = query.to_lowercase();
-    let entries = all();
 
     if let Some(found) = entries
         .iter()
@@ -134,12 +160,38 @@ pub fn for_window<'a>(
     let instance = instance.to_lowercase();
 
     entries.iter().find(|entry| {
-        entry
+        if entry
             .wm_class
             .as_deref()
             .is_some_and(|wm_class| wm_class.to_lowercase() == class)
-            || entry.id.to_lowercase() == class
-            || (!instance.is_empty() && entry.id.to_lowercase() == instance)
+        {
+            return true;
+        }
+
+        let id = entry.id.to_lowercase();
+        let base = id.strip_suffix("-am").unwrap_or(&id);
+        let executable = Path::new(&entry.executable)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&entry.executable)
+            .to_lowercase();
+        let icon = Path::new(&entry.icon)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&entry.icon)
+            .to_lowercase();
+        let identities = [id.as_str(), base, executable.as_str(), icon.as_str()];
+
+        if !class.is_empty() && identities.contains(&class.as_str()) {
+            return true;
+        }
+        if !instance.is_empty() && identities.contains(&instance.as_str()) {
+            return true;
+        }
+
+        !instance.is_empty()
+            && !base.is_empty()
+            && (instance == base || instance.ends_with(&format!(".{base}")))
     })
 }
 

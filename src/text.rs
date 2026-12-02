@@ -10,13 +10,14 @@
 //! `docs/GAPS.md`, and it is why the font size is a render-time argument rather
 //! than a cached bitmap.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use fontdue::{Font, FontSettings};
 
 use crate::theme::{Raster, Rgba};
 
 pub struct TextEngine {
     font: Font,
+    bold: Option<Font>,
 }
 
 impl TextEngine {
@@ -36,46 +37,73 @@ impl TextEngine {
             vec![fontdb::Family::Name(family), fontdb::Family::SansSerif]
         };
 
-        let query = fontdb::Query {
-            families: &wanted,
-            weight: fontdb::Weight::NORMAL,
-            stretch: fontdb::Stretch::Normal,
-            style: fontdb::Style::Normal,
-        };
-
-        let id = database
-            .query(&query)
+        let font = load_font(&database, &wanted, fontdb::Weight::NORMAL)
             .ok_or_else(|| anyhow!("no usable font found (tried {wanted:?})"))?;
+        let bold = load_font(&database, &wanted, fontdb::Weight::BOLD).filter(|bold| {
+            // The query may return the regular face when the family has no
+            // bold member; keeping it would silently draw regular text.
+            bold.file_hash() != font.file_hash()
+        });
+        if bold.is_none() {
+            tracing::debug!("no bold face for the selected family; using regular");
+        }
 
-        let (bytes, index) = database
-            .with_face_data(id, |data, index| (data.to_vec(), index))
-            .context("cannot read font file")?;
+        tracing::debug!("text engine ready");
 
-        let font = Font::from_bytes(bytes, FontSettings::default())
-            .map_err(|err| anyhow!("cannot parse font: {err}"))?;
+        Ok(Self { font, bold })
+    }
 
-        tracing::debug!(index, "text engine ready");
-
-        Ok(Self { font })
+    fn font(&self, bold: bool) -> &Font {
+        if bold {
+            self.bold.as_ref().unwrap_or(&self.font)
+        } else {
+            &self.font
+        }
     }
 
     /// Width and height of `text` at `px`, in pixels.
     pub fn measure(&self, text: &str, px: f32) -> (f32, f32) {
-        let mut width = 0.0f32;
-        let mut height = 0.0f32;
+        measure_font(&self.font, text, px)
+    }
+
+    pub fn measure_bold(&self, text: &str, px: f32) -> (f32, f32) {
+        measure_font(self.font(true), text, px)
+    }
+
+    /// Baseline that vertically centres a line of `px` text at `centre`.
+    pub fn baseline_at(&self, centre: f32, px: f32) -> f32 {
+        self.font
+            .horizontal_line_metrics(px)
+            .map_or(centre, |line| centre + (line.ascent - line.descent) / 2.0)
+    }
+
+    /// Baseline that centres the actual glyph bounds of `text` at `centre`.
+    ///
+    /// Line metrics include accents and leading, which makes short UI labels
+    /// look low in a title bar. This uses the rasterised glyph boxes instead.
+    pub fn baseline_for(&self, text: &str, centre: f32, px: f32) -> f32 {
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
 
         for ch in text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
             let (metrics, _) = self.font.rasterize(ch, px);
-            width += metrics.advance_width;
-            height = height.max(metrics.height as f32);
+            if metrics.height == 0 {
+                continue;
+            }
+            let glyph_top = -(metrics.height as f32) - metrics.ymin as f32;
+            let glyph_bottom = -(metrics.ymin as f32);
+            top = top.min(glyph_top);
+            bottom = bottom.max(glyph_bottom);
         }
 
-        let ascent = self
-            .font
-            .horizontal_line_metrics(px)
-            .map_or(px, |line| line.ascent);
-
-        (width, height.max(ascent))
+        if top.is_finite() && bottom.is_finite() {
+            centre - (top + bottom) / 2.0
+        } else {
+            self.baseline_at(centre, px)
+        }
     }
 
     /// Draw `text` with its baseline at `baseline_y`, starting at `x`.
@@ -91,40 +119,99 @@ impl TextEngine {
         px: f32,
         colour: Rgba,
     ) {
-        let mut pen = x;
-        let width = i32::from(raster.width);
-        let height = i32::from(raster.height);
+        draw_font(&self.font, raster, text, x, baseline_y, px, colour);
+    }
 
-        for ch in text.chars() {
-            let (metrics, coverage) = self.font.rasterize(ch, px);
+    pub fn draw_bold(
+        &self,
+        raster: &mut Raster,
+        text: &str,
+        x: f32,
+        baseline_y: f32,
+        px: f32,
+        colour: Rgba,
+    ) {
+        draw_font(self.font(true), raster, text, x, baseline_y, px, colour);
+    }
+}
 
-            let left = pen.round() as i32 + metrics.xmin;
-            let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+fn load_font(
+    database: &fontdb::Database,
+    wanted: &[fontdb::Family<'_>],
+    weight: fontdb::Weight,
+) -> Option<Font> {
+    let query = fontdb::Query {
+        families: wanted,
+        weight,
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
 
-            for row in 0..metrics.height {
-                let y = top + row as i32;
-                if y < 0 || y >= height {
+    let id = database.query(&query)?;
+    let (bytes, index) = database.with_face_data(id, |data, index| (data.to_vec(), index))?;
+    tracing::debug!(index, weight = weight.0, "font face loaded");
+    Font::from_bytes(bytes, FontSettings::default()).ok()
+}
+
+fn measure_font(font: &Font, text: &str, px: f32) -> (f32, f32) {
+    let mut width = 0.0f32;
+    let mut height = 0.0f32;
+
+    for ch in text.chars() {
+        let (metrics, _) = font.rasterize(ch, px);
+        width += metrics.advance_width;
+        height = height.max(metrics.height as f32);
+    }
+
+    let ascent = font
+        .horizontal_line_metrics(px)
+        .map_or(px, |line| line.ascent);
+
+    (width, height.max(ascent))
+}
+
+fn draw_font(
+    font: &Font,
+    raster: &mut Raster,
+    text: &str,
+    x: f32,
+    baseline_y: f32,
+    px: f32,
+    colour: Rgba,
+) {
+    let mut pen = x;
+    let width = i32::from(raster.width);
+    let height = i32::from(raster.height);
+
+    for ch in text.chars() {
+        let (metrics, coverage) = font.rasterize(ch, px);
+
+        let left = pen.round() as i32 + metrics.xmin;
+        let top = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
+
+        for row in 0..metrics.height {
+            let y = top + row as i32;
+            if y < 0 || y >= height {
+                continue;
+            }
+
+            for col in 0..metrics.width {
+                let x = left + col as i32;
+                if x < 0 || x >= width {
                     continue;
                 }
 
-                for col in 0..metrics.width {
-                    let x = left + col as i32;
-                    if x < 0 || x >= width {
-                        continue;
-                    }
-
-                    let alpha = coverage[row * metrics.width + col];
-                    if alpha == 0 {
-                        continue;
-                    }
-
-                    let offset = ((y * width + x) * 4) as usize;
-                    blend(raster, offset, colour, alpha);
+                let alpha = coverage[row * metrics.width + col];
+                if alpha == 0 {
+                    continue;
                 }
-            }
 
-            pen += metrics.advance_width;
+                let offset = ((y * width + x) * 4) as usize;
+                blend(raster, offset, colour, alpha);
+            }
         }
+
+        pen += metrics.advance_width;
     }
 }
 

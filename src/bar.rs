@@ -13,9 +13,11 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use image::imageops;
 use resvg::tiny_skia;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
@@ -29,15 +31,15 @@ use crate::wm::{BarContext, Wm};
 use crate::x11::X11;
 
 /// Horizontal padding a text module keeps on each side, in logical pixels.
-const PADDING: f64 = 8.0;
+const PADDING: f64 = 9.0;
 /// Glyph box for status icons, in logical pixels.
-const GLYPH: f64 = 16.0;
+const GLYPH: f64 = 18.0;
 /// How many launcher rows are shown at once.
 const MENU_ROWS: usize = 10;
 /// `strftime` format used by the clock when the config does not name one.
 const DEFAULT_CLOCK_FORMAT: &str = "%a %d %b %H:%M";
 /// Duration of the small press pulse shown on bar modules.
-const CLICK_FLASH_DURATION: Duration = Duration::from_millis(180);
+const CLICK_FLASH_DURATION: Duration = Duration::from_millis(360);
 
 pub trait Module {
     fn name(&self) -> &'static str;
@@ -79,6 +81,12 @@ pub enum ClickAction {
         entry: usize,
         offset: i32,
     },
+    /// Open the clock's month view under the clock module.
+    ToggleCalendar,
+    /// Keep the display awake, or let the saved timeouts take over again.
+    ToggleCaffeine,
+    /// Focus (or minimize) a running dock window from the integrated dock.
+    DockWindow(Window),
 }
 
 pub struct ModuleCtx<'a> {
@@ -124,6 +132,13 @@ pub struct Bar {
     appmenu: AppMenuState,
     /// The open cascade for one of that menu bar's entries.
     popup: Option<crate::popup::Popup>,
+    /// The month view opened from the clock.
+    calendar: Option<Calendar>,
+    /// Window previews for a multi-window dock item.
+    thumbnails: Option<ThumbPopup>,
+    thumb_item: Option<usize>,
+    launcher_pending: Option<String>,
+    popup_pending: Option<(usize, String)>,
     /// What opened the cascade, so a second click on the same app-menu button
     /// closes it, and a launcher context click knows which desktop entry it is
     /// acting on.
@@ -197,7 +212,11 @@ impl Bar {
                 .background_pixel(0)
                 .override_redirect(1)
                 .event_mask(
-                    EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::PROPERTY_CHANGE,
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::PROPERTY_CHANGE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
                 ),
         )?;
 
@@ -230,6 +249,11 @@ impl Bar {
             menu: None,
             appmenu: AppMenuState::new(),
             popup: None,
+            calendar: None,
+            thumbnails: None,
+            thumb_item: None,
+            launcher_pending: None,
+            popup_pending: None,
             popup_source: None,
             last_paint: None,
             click_flash: None,
@@ -331,6 +355,14 @@ impl Bar {
                 .popup
                 .as_ref()
                 .is_some_and(|popup| popup.contains(window))
+            || self
+                .calendar
+                .as_ref()
+                .is_some_and(|calendar| calendar.contains(window))
+            || self
+                .thumbnails
+                .as_ref()
+                .is_some_and(|thumbnails| thumbnails.window == window)
     }
 
     /// Height the bar reserves from its output's top edge, in device pixels.
@@ -349,6 +381,14 @@ impl Bar {
         self.click_flash
             .as_ref()
             .is_some_and(|flash| flash.started.elapsed() < CLICK_FLASH_DURATION)
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.flash.is_some() || menu.close_at.is_some())
+            || self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.animation_pending())
     }
 
     /// The launcher window, when it is open.
@@ -366,7 +406,8 @@ impl Bar {
             return Ok(false);
         }
 
-        self.paint(wm)?;
+        self.paint_menu(wm)?;
+        wm.x11.flush();
         Ok(true)
     }
 
@@ -380,7 +421,8 @@ impl Bar {
             return Ok(false);
         }
 
-        self.paint(wm)?;
+        self.paint_menu(wm)?;
+        wm.x11.flush();
         Ok(true)
     }
 
@@ -394,24 +436,27 @@ impl Bar {
             return Ok(false);
         }
 
-        self.paint(wm)?;
+        self.paint_menu(wm)?;
+        wm.x11.flush();
         Ok(true)
     }
 
     /// Open or close the launcher. The desktop index is built here, on request,
     /// never in the background.
     pub fn toggle_launcher(&mut self, x11: &X11) {
-        // The launcher and the application menu are two popups over the same
-        // bar; only one of them may be open.
+        // The launcher, the application menu and the calendar are popups over
+        // the same bar; only one may be open.
         self.close_appmenu(x11);
+        self.close_calendar(x11);
+        self.close_thumbnails(x11);
 
         if self.menu.is_some() {
             self.close_launcher(x11);
             return;
         }
 
-        let width = (420.0 * self.scale).round() as u16;
-        let height = ((MENU_ROWS as f64 + 1.5) * 22.0 * self.scale).round() as u16;
+        let width = (460.0 * self.scale).round() as u16;
+        let height = ((MENU_ROWS as f64 + 1.5) * 25.0 * self.scale).round() as u16;
         let (x, y, ..) = self.geometry;
 
         match Menu::open(
@@ -424,7 +469,157 @@ impl Bar {
         }
     }
 
+    fn toggle_calendar(&mut self, wm: &mut Wm, anchor: (i16, i16)) -> Result<()> {
+        self.close_appmenu(&wm.x11);
+        if self.close_calendar(&wm.x11) {
+            return Ok(());
+        }
+        self.close_launcher(&wm.x11);
+
+        match Calendar::open(&wm.x11, anchor, self.scale) {
+            Ok(calendar) => {
+                self.calendar = Some(calendar);
+                self.paint_calendar(wm)?;
+                wm.x11.flush();
+            }
+            Err(err) => tracing::warn!(%err, "cannot open the calendar"),
+        }
+
+        Ok(())
+    }
+
+    fn close_thumbnails(&mut self, x11: &X11) {
+        self.thumb_item = None;
+        if let Some(thumbnails) = self.thumbnails.take() {
+            let _ = x11.conn.destroy_window(thumbnails.window);
+            x11.flush();
+        }
+    }
+
+    pub fn handles_pointer(&self, window: Window) -> bool {
+        window == self.window
+            || self
+                .thumbnails
+                .as_ref()
+                .is_some_and(|thumbnails| thumbnails.window == window)
+    }
+
+    /// Hover over the integrated dock: show previews for app items with more
+    /// than one window.
+    pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            return Ok(true);
+        }
+        if window != self.window {
+            return Ok(false);
+        }
+
+        let Some((module_index, offset, _)) = self.hit_test(x) else {
+            self.close_thumbnails(&wm.x11);
+            return Ok(false);
+        };
+        if self.modules[module_index].name() != "dock" {
+            self.close_thumbnails(&wm.x11);
+            return Ok(false);
+        }
+
+        let (icon, gap, padding) = DockBarModule::metrics(self.scale);
+        let relative = offset - padding;
+        let step = (icon + gap).max(1);
+        if relative < 0 || relative % step >= icon {
+            self.close_thumbnails(&wm.x11);
+            return Ok(false);
+        }
+        let index = (relative / step) as usize;
+        let context = wm.bar_context(self.output_index);
+        let Some(item) = context.dock_items.get(index) else {
+            self.close_thumbnails(&wm.x11);
+            return Ok(false);
+        };
+        if item.windows.len() < 2 {
+            self.close_thumbnails(&wm.x11);
+            return Ok(false);
+        }
+        if self.thumb_item == Some(index) && self.thumbnails.is_some() {
+            return Ok(true);
+        }
+
+        let windows: Vec<(Window, String)> = item
+            .windows
+            .iter()
+            .map(|window| {
+                let title = wm
+                    .clients
+                    .iter()
+                    .find(|client| client.window == *window)
+                    .map(|client| client.title.clone())
+                    .unwrap_or_default();
+                (*window, title)
+            })
+            .collect();
+        let left = self.positions.get(module_index).copied().unwrap_or(0);
+        let anchor = (
+            i32::from(self.geometry.0) + left + padding + index as i32 * step + icon / 2,
+            i32::from(self.geometry.1) + i32::from(self.height_px),
+        );
+
+        self.close_thumbnails(&wm.x11);
+        match ThumbPopup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            &windows,
+            (anchor.0 as i16, anchor.1 as i16),
+            self.scale,
+        ) {
+            Ok(Some(thumbnails)) => {
+                self.thumbnails = Some(thumbnails);
+                self.thumb_item = Some(index);
+                self.paint_thumbnails(wm)?;
+                wm.x11.flush();
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "cannot open dock thumbnails"),
+        }
+        let _ = y;
+        Ok(true)
+    }
+
+    pub fn pointer_leave(&mut self, wm: &mut Wm, window: Window, root_x: i16, root_y: i16) {
+        let point = (i32::from(root_x), i32::from(root_y));
+        let inside = |geometry: (i16, i16, u16, u16)| {
+            let (x, y, width, height) = geometry;
+            point.0 >= i32::from(x)
+                && point.0 < i32::from(x) + i32::from(width)
+                && point.1 >= i32::from(y)
+                && point.1 < i32::from(y) + i32::from(height)
+        };
+
+        if window == self.window {
+            if self
+                .thumbnails
+                .as_ref()
+                .is_some_and(|thumbnails| inside(thumbnails.geometry))
+            {
+                return;
+            }
+            self.close_thumbnails(&wm.x11);
+        } else if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+            && !inside(self.geometry)
+        {
+            self.close_thumbnails(&wm.x11);
+        }
+    }
+
     fn close_launcher(&mut self, x11: &X11) {
+        self.launcher_pending = None;
         if let Some(menu) = self.menu.take() {
             let _ = x11.conn.destroy_window(menu.window);
             x11.flush();
@@ -433,9 +628,18 @@ impl Bar {
 
     fn close_appmenu(&mut self, x11: &X11) {
         self.popup_source = None;
+        self.popup_pending = None;
         if let Some(mut popup) = self.popup.take() {
             popup.close(x11);
         }
+    }
+
+    fn close_calendar(&mut self, x11: &X11) -> bool {
+        let Some(mut calendar) = self.calendar.take() else {
+            return false;
+        };
+        calendar.close(x11);
+        true
     }
 
     /// True when the application menu cascade is open.
@@ -443,11 +647,15 @@ impl Bar {
         self.popup.is_some()
     }
 
-    /// Close the cascade, if one is open. A click outside the bar does this.
+    pub fn calendar_open(&self) -> bool {
+        self.calendar.is_some()
+    }
+
+    /// Close the cascade and the month view, if either is open. A click
+    /// outside the bar does this.
     pub fn close_popup(&mut self, x11: &X11) {
-        if self.popup.is_some() {
-            self.close_appmenu(x11);
-        }
+        self.close_appmenu(x11);
+        self.close_calendar(x11);
     }
 
     /// Re-read which application is focused and what it publishes.
@@ -519,6 +727,7 @@ impl Bar {
     fn open_appmenu(&mut self, wm: &mut Wm, entry: usize, anchor: (i16, i16)) -> Result<()> {
         // Only one popup may hang off the bar at a time.
         self.close_launcher(&wm.x11);
+        self.close_calendar(&wm.x11);
 
         // Clicking the same button again closes the menu, which is what every
         // menu bar does.
@@ -648,6 +857,7 @@ impl Bar {
         &mut self,
         wm: &mut Wm,
         window: Window,
+        x: i32,
         y: i32,
         _button: crate::tray::TrayClick,
     ) -> Result<()> {
@@ -655,13 +865,13 @@ impl Bar {
             return Ok(());
         };
 
-        let outcome = popup.click(&wm.x11, &mut wm.theme, &wm.text, window, y);
+        let outcome = popup.click(&wm.x11, &mut wm.theme, &wm.text, window, x, y);
 
         match outcome {
             Ok(crate::popup::Outcome::Activate { action, target }) => {
                 match self.popup_source {
                     Some(PopupSource::Launcher(index)) => {
-                        self.activate_launcher_context(wm, index, &action);
+                        self.popup_pending = Some((index, action));
                     }
                     Some(PopupSource::AppMenu(_)) => {
                         // The application runs its own action. Nothing here
@@ -672,8 +882,9 @@ impl Bar {
                     }
                     None => {}
                 }
-                self.popup_source = None;
-                popup.close(&wm.x11);
+                self.popup = Some(popup);
+                self.paint_popup(wm)?;
+                wm.x11.flush();
             }
             Ok(crate::popup::Outcome::Changed) => {
                 self.popup = Some(popup);
@@ -742,6 +953,45 @@ impl Bar {
             dirty = true;
         }
 
+        let mut close_launcher = false;
+        if let Some(menu) = self.menu.as_mut() {
+            if let Some((_, _, started)) = menu.flash {
+                if started.elapsed() < CLICK_FLASH_DURATION {
+                    menu.dirty = true;
+                    dirty = true;
+                } else {
+                    menu.flash = None;
+                    menu.dirty = true;
+                    dirty = true;
+                }
+            }
+            if menu.close_at.is_some_and(|at| Instant::now() >= at) {
+                close_launcher = true;
+            }
+        }
+        if close_launcher {
+            if let Some(command) = self.launcher_pending.take() {
+                crate::spawn::command(&command);
+            }
+            self.close_launcher(&wm.x11);
+        }
+
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.flash_active())
+        {
+            self.paint_popup(wm)?;
+            dirty = true;
+        }
+        if self.popup.as_ref().is_some_and(|popup| popup.close_due()) {
+            if let Some((index, action)) = self.popup_pending.take() {
+                self.activate_launcher_context(wm, index, &action);
+            }
+            self.close_appmenu(&wm.x11);
+            dirty = true;
+        }
+
         let stale = self
             .last_paint
             .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(30))
@@ -762,13 +1012,47 @@ impl Bar {
         y: i32,
         button: crate::tray::TrayClick,
     ) -> Result<()> {
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            let target = self
+                .thumbnails
+                .as_ref()
+                .and_then(|thumbnails| thumbnails.click(x, y));
+            self.close_thumbnails(&wm.x11);
+            if let Some(target) = target {
+                wm.activate_dock_window(target);
+            }
+            return Ok(());
+        }
+
         // A click on the cascade belongs to it, not to the bar behind it.
         if self
             .popup
             .as_ref()
             .is_some_and(|popup| popup.contains(window))
         {
-            return self.click_popup(wm, window, y, button);
+            return self.click_popup(wm, window, x, y, button);
+        }
+
+        if self
+            .calendar
+            .as_ref()
+            .is_some_and(|calendar| calendar.contains(window))
+        {
+            let changed = self
+                .calendar
+                .as_mut()
+                .is_some_and(|calendar| calendar.click(x, y));
+            if changed {
+                self.paint_calendar(wm)?;
+                wm.x11.flush();
+            } else {
+                self.close_calendar(&wm.x11);
+            }
+            return Ok(());
         }
 
         if let Some(anchor) = self
@@ -783,10 +1067,11 @@ impl Bar {
             }
 
             self.close_appmenu(&wm.x11);
-            let command = self.menu.as_mut().and_then(|menu| menu.click(y));
+            let command = self.menu.as_mut().and_then(|menu| menu.click(x, y));
             if let Some(command) = command {
-                self.close_launcher(&wm.x11);
-                crate::spawn::command(&command);
+                self.launcher_pending = Some(command);
+                self.paint(wm)?;
+                wm.x11.flush();
             }
             return Ok(());
         }
@@ -795,6 +1080,7 @@ impl Bar {
             // A click on the bar but outside every module: dismiss the menu,
             // the same as a click anywhere else on the desktop.
             self.close_appmenu(&wm.x11);
+            self.close_calendar(&wm.x11);
             return Ok(());
         };
 
@@ -803,11 +1089,12 @@ impl Bar {
         // click is reserved for a real context menu later.
         if button != crate::tray::TrayClick::Activate && self.modules[index].name() != "tray" {
             self.close_appmenu(&wm.x11);
+            self.close_calendar(&wm.x11);
             return Ok(());
         }
 
-        let context = wm.bar_context();
-        let glyphs = self.rasterise_glyphs(&mut wm.theme);
+        let context = wm.bar_context(self.output_index);
+        let glyphs = self.rasterise_glyphs(wm);
         let clock = current_clock(&self.clock_format);
 
         let ctx = ModuleCtx {
@@ -841,6 +1128,23 @@ impl Bar {
             Some(ClickAction::Run(command)) => {
                 crate::spawn::command(&command);
             }
+            Some(ClickAction::ToggleCalendar) => {
+                let left = self.positions.get(index).copied().unwrap_or(0);
+                let width = self.widths.get(index).copied().unwrap_or(0);
+                let anchor = (
+                    i32::from(self.geometry.0) + left + i32::from(width) / 2,
+                    i32::from(self.geometry.1) + i32::from(self.height_px),
+                );
+                self.toggle_calendar(wm, (anchor.0 as i16, anchor.1 as i16))?;
+            }
+            Some(ClickAction::ToggleCaffeine) => {
+                if let Err(err) = wm.toggle_caffeine() {
+                    tracing::warn!(error = %format!("{err:#}"), "cannot toggle caffeine");
+                }
+            }
+            Some(ClickAction::DockWindow(window)) => {
+                wm.activate_dock_window(window);
+            }
             Some(ClickAction::OpenAppMenu { entry, offset }) => {
                 // The button's left edge on the screen: the module's offset in
                 // the bar, plus its offset inside the module.
@@ -856,6 +1160,7 @@ impl Bar {
             None => {
                 // Any other click on the bar dismisses an open menu.
                 self.close_appmenu(&wm.x11);
+                self.close_calendar(&wm.x11);
             }
         }
 
@@ -878,7 +1183,7 @@ impl Bar {
         None
     }
 
-    fn rasterise_glyphs(&self, theme: &mut Theme) -> HashMap<String, Raster> {
+    fn rasterise_glyphs(&self, wm: &mut Wm) -> HashMap<String, Raster> {
         let mut glyphs = HashMap::new();
         let size = (GLYPH * self.scale).round() as u16;
         if size == 0 {
@@ -893,7 +1198,7 @@ impl Bar {
 
         let logo = (GLYPH * 1.4 * self.scale).round() as u16;
         if logo > 0
-            && let Some(image) = theme.image("start", logo, logo)
+            && let Some(image) = wm.theme.image("start", logo, logo)
         {
             glyphs.insert("start".to_string(), image);
         }
@@ -901,16 +1206,84 @@ impl Bar {
         // Only the status glyphs render at the plain glyph size. The start
         // logo has its own, larger box above; overwriting it here made it draw
         // off-centre inside that box.
-        for name in ["status-wifi", "status-bluetooth"] {
-            if let Some(image) = theme.image(name, size, size) {
+        for name in [
+            "status-wifi",
+            "status-bluetooth",
+            "status-ethernet",
+            "status-volume",
+            "status-volume-muted",
+            "status-caffeine",
+        ] {
+            if let Some(image) = wm.theme.image(name, size, size) {
                 glyphs.insert(name.to_string(), image);
+            }
+        }
+
+        if wm.config.dock.position == crate::config::DockPosition::Top {
+            let x11 = &wm.x11;
+            let text = &wm.text;
+            let accent = wm.theme.accent;
+            if let Some(dock) = wm
+                .docks
+                .iter_mut()
+                .find(|dock| dock.output_index() == self.output_index)
+            {
+                for (name, raster) in dock.bar_glyphs(x11, text, accent, size) {
+                    glyphs.insert(name, raster);
+                }
             }
         }
 
         glyphs
     }
 
-    pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
+    /// Repaint one of the bar's windows. An Expose for the launcher or a popup
+    /// must not repaint the bar and the whole menu: dragging a window over an
+    /// open launcher generates those Expose events continuously, and repainting
+    /// all three surfaces on every one made the drag lag.
+    pub fn expose(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
+        if window == self.window {
+            self.paint_bar(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self.menu.as_ref().is_some_and(|menu| menu.window == window) {
+            self.paint_menu(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|popup| popup.contains(window))
+        {
+            self.paint_popup(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self
+            .calendar
+            .as_ref()
+            .is_some_and(|calendar| calendar.contains(window))
+        {
+            self.paint_calendar(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            self.paint_thumbnails(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn paint_bar(&mut self, wm: &mut Wm) -> Result<()> {
         let width = self.geometry.2;
         let height = self.height_px;
 
@@ -923,8 +1296,8 @@ impl Bar {
             blit(&mut canvas, &background, 0, 0, wm.theme.background_opacity);
         }
 
-        let context = wm.bar_context();
-        let glyphs = self.rasterise_glyphs(&mut wm.theme);
+        let context = wm.bar_context(self.output_index);
+        let glyphs = self.rasterise_glyphs(wm);
         let clock = current_clock(&self.clock_format);
 
         let ctx = ModuleCtx {
@@ -980,28 +1353,69 @@ impl Bar {
             &canvas.data,
         )?;
 
-        if let Some(menu) = self.menu.as_mut() {
-            let menu_canvas = menu.render(&mut wm.theme, &wm.text);
-            let (_, _, menu_width, menu_height) = menu.geometry;
-            wm.x11.put_rgba(
-                menu.window,
-                wm.x11.frame_depth(),
-                menu_width,
-                menu_height,
-                &menu_canvas.data,
-            )?;
-        }
-
-        self.paint_popup(wm)?;
-
         self.last_paint = Some(SystemTime::now());
+        Ok(())
+    }
+
+    fn paint_menu(&mut self, wm: &mut Wm) -> Result<()> {
+        let Some(menu) = self.menu.as_mut() else {
+            return Ok(());
+        };
+
+        let menu_window = menu.window;
+        let (_, _, menu_width, menu_height) = menu.geometry;
+        let menu_canvas = menu.render(&mut wm.theme, &wm.text);
+        wm.x11.put_rgba(
+            menu_window,
+            wm.x11.frame_depth(),
+            menu_width,
+            menu_height,
+            &menu_canvas.data,
+        )?;
+        Ok(())
+    }
+
+    fn paint_calendar(&mut self, wm: &mut Wm) -> Result<()> {
+        let Some(calendar) = self.calendar.as_mut() else {
+            return Ok(());
+        };
+
+        let window = calendar.window;
+        let (_, _, width, height) = calendar.geometry;
+        let canvas = calendar.render(&mut wm.theme, &wm.text);
+        wm.x11
+            .put_rgba(window, wm.x11.frame_depth(), width, height, &canvas.data)?;
+        Ok(())
+    }
+
+    fn paint_thumbnails(&self, wm: &mut Wm) -> Result<()> {
+        let Some(thumbnails) = self.thumbnails.as_ref() else {
+            return Ok(());
+        };
+        let (_, _, width, height) = thumbnails.geometry;
+        wm.x11.put_rgba(
+            thumbnails.window,
+            wm.x11.frame_depth(),
+            width,
+            height,
+            &thumbnails.canvas.data,
+        )?;
+        Ok(())
+    }
+
+    pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
+        self.paint_bar(wm)?;
+        self.paint_menu(wm)?;
+        self.paint_popup(wm)?;
+        self.paint_calendar(wm)?;
+        self.paint_thumbnails(wm)?;
         wm.x11.flush();
         Ok(())
     }
 }
 
 /// A brief expanding accent pulse at a bar click location.
-fn draw_click_flash(
+pub(crate) fn draw_click_flash(
     canvas: &mut Raster,
     point: (i32, i32),
     scale: f64,
@@ -1009,8 +1423,9 @@ fn draw_click_flash(
     accent: crate::theme::Rgba,
 ) {
     let progress = progress.clamp(0.0, 1.0);
-    let alpha = (72.0 * (1.0 - progress)) as u8;
-    let radius = ((3.0 + 9.0 * progress) * scale as f32).max(1.0);
+    let fade = (1.0 - progress).powf(1.4);
+    let alpha = (150.0 * fade) as u8;
+    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
     let Some(mut pixmap) = canvas.pixmap() else {
         return;
     };
@@ -1028,6 +1443,33 @@ fn draw_click_flash(
         &path,
         &paint,
         tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+
+    // A brighter ring makes the pulse readable without a compositor.
+    let Some(ring) = tiny_skia::PathBuilder::from_circle(
+        point.0 as f32,
+        point.1 as f32,
+        (radius * 0.72).max(1.0),
+    ) else {
+        return;
+    };
+    let mut stroke = tiny_skia::Paint::default();
+    stroke.set_color(tiny_skia::Color::from_rgba8(
+        accent.r,
+        accent.g,
+        accent.b,
+        (220.0 * fade) as u8,
+    ));
+    stroke.anti_alias = true;
+    pixmap.stroke_path(
+        &ring,
+        &stroke,
+        &tiny_skia::Stroke {
+            width: (2.0 * scale as f32).max(1.0),
+            ..Default::default()
+        },
         tiny_skia::Transform::identity(),
         None,
     );
@@ -1155,6 +1597,10 @@ fn build_modules(config: &Config) -> Vec<Box<dyn Module>> {
             "workspaces" => Some(Box::new(WorkspacesModule)),
             "spacer" => Some(Box::new(SpacerModule)),
             "status" => Some(Box::new(StatusModule::new())),
+            "ethernet" => Some(Box::new(EthernetModule::new())),
+            "sound" => Some(Box::new(SoundModule::new())),
+            "caffeine" => Some(Box::new(CaffeineModule)),
+            "dock" => Some(Box::new(DockBarModule)),
             "tray" => Some(Box::new(TrayModule::new())),
             "clock" => Some(Box::new(ClockModule::new(options))),
             "layout" => Some(Box::new(LayoutModule)),
@@ -1281,7 +1727,7 @@ impl Module for AppMenuModule {
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let px = 10.0 * ctx.scale as f32;
+        let px = 11.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale).round() as i32;
         let mut cursor = x;
@@ -1329,13 +1775,13 @@ impl Module for LauncherModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 10.0 * ctx.scale as f32;
+        let px = 11.5 * ctx.scale as f32;
         ctx.text.measure("Applications", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
         let _ = width;
-        let px = 10.0 * ctx.scale as f32;
+        let px = 11.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
 
@@ -1362,13 +1808,13 @@ impl Module for WorkspacesModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        ((18.0 * ctx.scale) as u16).saturating_mul(ctx.bar.workspaces as u16)
+        ((21.0 * ctx.scale) as u16).saturating_mul(ctx.bar.workspaces as u16)
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
         let _ = width;
-        let pill = (18.0 * ctx.scale) as i32;
-        let px = 9.0 * ctx.scale as f32;
+        let pill = (21.0 * ctx.scale) as i32;
+        let px = 10.5 * ctx.scale as f32;
 
         for index in 0..ctx.bar.workspaces {
             let label = (index + 1).to_string();
@@ -1382,7 +1828,7 @@ impl Module for WorkspacesModule {
                 ctx.theme.bar_foreground.with_alpha(0x90)
             };
 
-            ctx.text.draw(
+            ctx.text.draw_bold(
                 canvas,
                 &label,
                 centre as f32 - text_width / 2.0,
@@ -1394,7 +1840,7 @@ impl Module for WorkspacesModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let pill = (18.0 * ctx.scale) as i32;
+        let pill = (21.0 * ctx.scale) as i32;
         let index = (offset / pill.max(1)).max(0) as usize;
         (index < ctx.bar.workspaces).then_some(ClickAction::FocusWorkspace(index))
     }
@@ -1408,14 +1854,14 @@ impl Module for LayoutModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 9.0 * ctx.scale as f32;
+        let px = 10.5 * ctx.scale as f32;
         ctx.text.measure(layout_label(ctx.bar.layout), px).0 as u16
             + (PADDING * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
         let _ = width;
-        let px = 9.0 * ctx.scale as f32;
+        let px = 10.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
 
@@ -1683,6 +2129,404 @@ impl Module for TrayModule {
     }
 }
 
+struct EthernetModule {
+    present: bool,
+    up: bool,
+    last: Instant,
+}
+
+impl EthernetModule {
+    fn new() -> Self {
+        let (present, up) = ethernet_status();
+        Self {
+            present,
+            up,
+            last: Instant::now(),
+        }
+    }
+}
+
+impl Module for EthernetModule {
+    fn name(&self) -> &'static str {
+        "ethernet"
+    }
+
+    fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        if !self.present {
+            return 0;
+        }
+        if ctx.glyphs.contains_key("status-ethernet") {
+            (GLYPH * ctx.scale) as u16
+        } else {
+            let px = 10.5 * ctx.scale as f32;
+            ctx.text.measure("ETH", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+        }
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        if !self.present {
+            return;
+        }
+
+        let size = (GLYPH * ctx.scale).round() as u16;
+        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
+        let opacity = if self.up { 1.0 } else { 0.4 };
+
+        if let Some(image) = ctx.glyphs.get("status-ethernet") {
+            blit(canvas, image, x, y, opacity);
+        } else {
+            let px = 10.5 * ctx.scale as f32;
+            let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+            ctx.text.draw(
+                canvas,
+                "ETH",
+                (x + (PADDING * ctx.scale) as i32) as f32,
+                baseline,
+                px,
+                ctx.theme
+                    .bar_foreground
+                    .with_alpha(if self.up { 0xff } else { 0x70 }),
+            );
+        }
+        let _ = width;
+    }
+
+    fn update(&mut self, _now: SystemTime) -> bool {
+        if self.last.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.last = Instant::now();
+        let (present, up) = ethernet_status();
+        let changed = present != self.present || up != self.up;
+        self.present = present;
+        self.up = up;
+        changed
+    }
+}
+
+fn ethernet_status() -> (bool, bool) {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return (false, false);
+    };
+
+    let mut present = false;
+    let mut up = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "lo" || name.starts_with("wl") {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("wireless").exists() || path.join("phy80211").exists() {
+            continue;
+        }
+        if !path.join("device").exists() && !name.starts_with("en") && !name.starts_with("eth") {
+            continue;
+        }
+
+        present = true;
+        let carrier = std::fs::read_to_string(path.join("carrier"))
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false);
+        let operstate = std::fs::read_to_string(path.join("operstate"))
+            .map(|value| value.trim() == "up")
+            .unwrap_or(false);
+        up |= carrier || operstate;
+    }
+
+    (present, up)
+}
+
+struct SoundModule {
+    available: bool,
+    volume: u8,
+    muted: bool,
+    last: Instant,
+}
+
+impl SoundModule {
+    fn new() -> Self {
+        let state = read_sound();
+        Self {
+            available: state.is_some(),
+            volume: state.map_or(0, |(volume, _)| volume),
+            muted: state.is_some_and(|(_, muted)| muted),
+            last: Instant::now(),
+        }
+    }
+}
+
+impl Module for SoundModule {
+    fn name(&self) -> &'static str {
+        "sound"
+    }
+
+    fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        if !self.available {
+            return 0;
+        }
+
+        let px = 10.5 * ctx.scale as f32;
+        let text = format!("{}%", self.volume);
+        let text_width = ctx.text.measure(&text, px).0;
+        let icon = (GLYPH * ctx.scale) as u16;
+        let has_icon = ctx.glyphs.contains_key("status-volume")
+            || ctx.glyphs.contains_key("status-volume-muted");
+        if has_icon {
+            icon + (4.0 * ctx.scale) as u16 + text_width as u16
+        } else {
+            text_width as u16 + (PADDING * ctx.scale) as u16 * 2
+        }
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        if !self.available {
+            return;
+        }
+
+        let px = 10.5 * ctx.scale as f32;
+        let text = format!("{}%", self.volume);
+        let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+        let icon_name = if self.muted {
+            "status-volume-muted"
+        } else {
+            "status-volume"
+        };
+        let icon = ctx
+            .glyphs
+            .get(icon_name)
+            .or_else(|| ctx.glyphs.get("status-volume"));
+        let mut text_x = x + (PADDING * ctx.scale) as i32;
+
+        if let Some(icon) = icon {
+            let size = (GLYPH * ctx.scale).round() as u16;
+            let y = (i32::from(canvas.height) - i32::from(size)) / 2;
+            blit(canvas, icon, x, y, if self.muted { 0.5 } else { 1.0 });
+            text_x = x + i32::from(size) + (4.0 * ctx.scale) as i32;
+        }
+
+        ctx.text.draw(
+            canvas,
+            &text,
+            text_x as f32,
+            baseline,
+            px,
+            if self.muted {
+                ctx.theme.bar_foreground.with_alpha(0x70)
+            } else {
+                ctx.theme.bar_foreground
+            },
+        );
+        let _ = width;
+    }
+
+    fn update(&mut self, _now: SystemTime) -> bool {
+        if self.last.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.last = Instant::now();
+
+        match read_sound() {
+            Some((volume, muted)) => {
+                let changed = !self.available || volume != self.volume || muted != self.muted;
+                self.available = true;
+                self.volume = volume;
+                self.muted = muted;
+                changed
+            }
+            None => {
+                let changed = self.available;
+                self.available = false;
+                changed
+            }
+        }
+    }
+
+    fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        self.available
+            .then(|| ClickAction::Run("pactl set-sink-mute @DEFAULT_SINK@ toggle".to_string()))
+    }
+}
+
+fn read_sound() -> Option<(u8, bool)> {
+    let volume = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .output()
+        .ok()?;
+    if !volume.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&volume.stdout);
+    let before_percent = text.split('%').next()?;
+    let digits: String = before_percent
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let volume = digits.parse::<u16>().ok()?.min(150) as u8;
+
+    let mute = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .output()
+        .ok()?;
+    let muted = String::from_utf8_lossy(&mute.stdout)
+        .to_ascii_lowercase()
+        .contains("yes");
+
+    Some((volume, muted))
+}
+
+struct CaffeineModule;
+
+impl Module for CaffeineModule {
+    fn name(&self) -> &'static str {
+        "caffeine"
+    }
+
+    fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        if ctx.glyphs.contains_key("status-caffeine") {
+            (GLYPH * ctx.scale) as u16
+        } else {
+            let px = 10.5 * ctx.scale as f32;
+            ctx.text.measure("C", px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+        }
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        let size = (GLYPH * ctx.scale).round() as u16;
+        let y = (i32::from(canvas.height) - i32::from(size)) / 2;
+        let opacity = if ctx.bar.caffeine { 1.0 } else { 0.45 };
+
+        if let Some(image) = ctx.glyphs.get("status-caffeine") {
+            blit(canvas, image, x, y, opacity);
+        } else {
+            let px = 10.5 * ctx.scale as f32;
+            let baseline = canvas.height as f32 / 2.0 + px * 0.36;
+            ctx.text.draw(
+                canvas,
+                if ctx.bar.caffeine { "C" } else { "c" },
+                (x + (PADDING * ctx.scale) as i32) as f32,
+                baseline,
+                px,
+                ctx.theme
+                    .bar_foreground
+                    .with_alpha(if ctx.bar.caffeine { 0xff } else { 0x60 }),
+            );
+        }
+        let _ = width;
+    }
+
+    fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        Some(ClickAction::ToggleCaffeine)
+    }
+}
+
+struct DockBarModule;
+
+const DOCK_BAR_GAP: f64 = 6.0;
+
+impl DockBarModule {
+    fn metrics(scale: f64) -> (i32, i32, i32) {
+        (
+            (GLYPH * scale).round().max(1.0) as i32,
+            (DOCK_BAR_GAP * scale).round().max(0.0) as i32,
+            (PADDING * scale).round().max(0.0) as i32,
+        )
+    }
+}
+
+impl Module for DockBarModule {
+    fn name(&self) -> &'static str {
+        "dock"
+    }
+
+    fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
+        let count = ctx.bar.dock_items.len();
+        if count == 0 {
+            return 0;
+        }
+        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let content = count as i32 * icon + (count.saturating_sub(1) as i32) * gap + padding * 2;
+        content.max(0) as u16
+    }
+
+    fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
+        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let y = (i32::from(canvas.height) - icon) / 2;
+        let mut cursor = x + padding;
+
+        for (index, item) in ctx.bar.dock_items.iter().enumerate() {
+            let opacity = if item.window.is_some() { 1.0 } else { 0.7 };
+            if let Some(image) = ctx.glyphs.get(&format!("dock-{index}")) {
+                blit(canvas, image, cursor, y, opacity);
+            }
+
+            let indicator = if item.focused {
+                icon * 2 / 3
+            } else if item.window.is_some() {
+                icon / 3
+            } else {
+                0
+            };
+            if indicator > 0 {
+                let colour = if item.focused {
+                    ctx.theme.accent
+                } else {
+                    ctx.theme.bar_foreground
+                };
+                let x0 = cursor + (icon - indicator) / 2;
+                let y0 = i32::from(canvas.height) - 3;
+                for row in y0..(y0 + 2).min(i32::from(canvas.height)) {
+                    for column in x0..(x0 + indicator).min(i32::from(canvas.width)) {
+                        fill_rect(canvas, column, row, 1, 1, colour);
+                    }
+                }
+            }
+
+            if item.windows.len() > 1 {
+                crate::dock::draw_count_badge(
+                    canvas,
+                    ctx.text,
+                    cursor,
+                    y,
+                    icon,
+                    item.windows.len(),
+                    ctx.scale,
+                    ctx.theme.accent,
+                    ctx.theme.bar_background,
+                );
+            }
+
+            cursor += icon + gap;
+        }
+        let _ = width;
+    }
+
+    fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        let (icon, gap, padding) = Self::metrics(ctx.scale);
+        let relative = offset - padding;
+        if relative < 0 {
+            return None;
+        }
+        let step = icon + gap;
+        let index = (relative / step.max(1)) as usize;
+        if relative % step.max(1) >= icon {
+            return None;
+        }
+        let item = ctx.bar.dock_items.get(index)?;
+        if let Some(window) = item.window {
+            Some(ClickAction::DockWindow(window))
+        } else {
+            item.exec.clone().map(ClickAction::Run)
+        }
+    }
+}
+
 struct ClockModule {
     last: String,
     format: String,
@@ -1703,17 +2547,17 @@ impl Module for ClockModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let px = 10.0 * ctx.scale as f32;
-        ctx.text.measure(&ctx.clock, px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
+        let px = 11.5 * ctx.scale as f32;
+        ctx.text.measure_bold(&ctx.clock, px).0 as u16 + (PADDING * ctx.scale) as u16 * 2
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, width: u16) {
         let _ = width;
-        let px = 10.0 * ctx.scale as f32;
+        let px = 11.5 * ctx.scale as f32;
         let baseline = ctx.height as f32 / 2.0 + px * 0.36;
         let padding = (PADDING * ctx.scale) as i32;
 
-        ctx.text.draw(
+        ctx.text.draw_bold(
             canvas,
             &ctx.clock,
             (x + padding) as f32,
@@ -1731,6 +2575,10 @@ impl Module for ClockModule {
         }
         false
     }
+
+    fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
+        Some(ClickAction::ToggleCalendar)
+    }
 }
 
 /// The `strftime` format the clock uses, from `[bar.module_options.clock]`.
@@ -1747,6 +2595,12 @@ fn clock_format(options: Option<&toml::Value>) -> String {
 /// config key. `localtime_r` rather than a timezone crate: one libc call is
 /// cheaper than a dependency and honours the user's locale.
 fn current_clock(format: &str) -> String {
+    local_now()
+        .map(|tm| format_tm(&tm, format))
+        .unwrap_or_default()
+}
+
+fn local_now() -> Option<libc::tm> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as libc::time_t)
@@ -1754,10 +2608,10 @@ fn current_clock(format: &str) -> String {
 
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let result = unsafe { libc::localtime_r(&seconds, &mut tm) };
-    if result.is_null() {
-        return String::new();
-    }
+    (!result.is_null()).then_some(tm)
+}
 
+fn format_tm(tm: &libc::tm, format: &str) -> String {
     let Ok(format) = CString::new(format) else {
         return String::new();
     };
@@ -1768,7 +2622,7 @@ fn current_clock(format: &str) -> String {
             buffer.as_mut_ptr().cast(),
             buffer.len(),
             format.as_ptr(),
-            &tm,
+            tm,
         )
     };
 
@@ -1777,6 +2631,549 @@ fn current_clock(format: &str) -> String {
     }
 
     String::from_utf8_lossy(&buffer[..len]).into_owned()
+}
+
+fn month_tm(year: i32, month: u32) -> libc::tm {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month as i32 - 1;
+    tm.tm_mday = 1;
+    tm.tm_isdst = -1;
+    unsafe { libc::mktime(&mut tm) };
+    tm
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn weekday_labels() -> Vec<String> {
+    let mut labels = Vec::with_capacity(7);
+    for day in 1..=7 {
+        // 2024-01-01 was a Monday; the calendar draws Monday first.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = 124;
+        tm.tm_mon = 0;
+        tm.tm_mday = day;
+        tm.tm_isdst = -1;
+        unsafe { libc::mktime(&mut tm) };
+        labels.push(format_tm(&tm, "%a"));
+    }
+    labels
+}
+
+// ------------------------------------------------------------------ calendar
+
+/// The month view opened by clicking the clock. Like every other WM surface it
+/// is an override-redirect window drawn by us, so it works on any X11 session
+/// without a toolkit or a DBus calendar service.
+struct Calendar {
+    window: Window,
+    geometry: (i16, i16, u16, u16),
+    year: i32,
+    month: u32,
+    scale: f64,
+    canvas: Option<Raster>,
+    dirty: bool,
+}
+
+impl Calendar {
+    fn open(x11: &X11, anchor: (i16, i16), scale: f64) -> Result<Self> {
+        let width = ((7.0 * 36.0 + 20.0) * scale).round().max(1.0) as u16;
+        let height = ((34.0 + 24.0 + 6.0 * 28.0 + 14.0) * scale).round().max(1.0) as u16;
+
+        let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
+        let x = (i32::from(anchor.0) - i32::from(width) / 2).clamp(0, max_x);
+        let mut y = i32::from(anchor.1);
+        if y + i32::from(height) > i32::from(x11.height) {
+            y = (i32::from(anchor.1) - i32::from(height)).max(0);
+        }
+
+        let window = x11.create_window(
+            x11.root,
+            x11.frame_depth(),
+            x11.frame_visual(),
+            x as i16,
+            y as i16,
+            width,
+            height,
+            &CreateWindowAux::new()
+                .background_pixel(0)
+                .override_redirect(1)
+                .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
+                .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+        )?;
+
+        x11.set_string(window, x11.atoms.net_wm_name, "maverick calendar")?;
+        x11.conn.map_window(window)?;
+        x11.flush();
+
+        let now = local_now().unwrap_or_else(|| unsafe { std::mem::zeroed() });
+        Ok(Self {
+            window,
+            geometry: (x as i16, y as i16, width, height),
+            year: now.tm_year + 1900,
+            month: (now.tm_mon + 1).max(1) as u32,
+            scale,
+            canvas: None,
+            dirty: true,
+        })
+    }
+
+    fn contains(&self, window: Window) -> bool {
+        window == self.window
+    }
+
+    fn close(&mut self, x11: &X11) {
+        let _ = x11.conn.destroy_window(self.window);
+        x11.flush();
+    }
+
+    fn header_height(&self) -> i32 {
+        (34.0 * self.scale) as i32
+    }
+
+    fn header_buttons(&self) -> [(i32, i32); 4] {
+        let (_, _, width, _) = self.geometry;
+        let pad = (10.0 * self.scale) as i32;
+        let button = (26.0 * self.scale) as i32;
+        [
+            (pad, button),
+            (pad + button, button),
+            (i32::from(width) - pad - 2 * button, button),
+            (i32::from(width) - pad - button, button),
+        ]
+    }
+
+    /// A click in the header arrows moves a month or a year. `false` means the
+    /// click was elsewhere and the caller should close the calendar.
+    fn click(&mut self, x: i32, y: i32) -> bool {
+        if y < 0 || y >= self.header_height() {
+            return false;
+        }
+
+        for (index, (left, width)) in self.header_buttons().iter().enumerate() {
+            if x < *left || x >= *left + *width {
+                continue;
+            }
+
+            match index {
+                0 => self.year -= 1,
+                1 => self.previous_month(),
+                2 => self.next_month(),
+                _ => self.year += 1,
+            }
+            self.dirty = true;
+            return true;
+        }
+
+        false
+    }
+
+    fn previous_month(&mut self) {
+        if self.month == 1 {
+            self.year -= 1;
+            self.month = 12;
+        } else {
+            self.month -= 1;
+        }
+    }
+
+    fn next_month(&mut self) {
+        if self.month == 12 {
+            self.year += 1;
+            self.month = 1;
+        } else {
+            self.month += 1;
+        }
+    }
+
+    fn render(&mut self, theme: &mut Theme, text: &TextEngine) -> &Raster {
+        if self.dirty || self.canvas.is_none() {
+            self.canvas = Some(self.draw(theme, text));
+            self.dirty = false;
+        }
+        self.canvas
+            .as_ref()
+            .expect("the canvas was just filled when it was missing")
+    }
+
+    fn draw(&self, theme: &mut Theme, text: &TextEngine) -> Raster {
+        let (_, _, width, height) = self.geometry;
+        let mut canvas = match theme.image("menu", width, height) {
+            Some(background) => background,
+            None => Raster::new(width, height),
+        };
+
+        let header_h = (34.0 * self.scale) as i32;
+        let weekday_h = (24.0 * self.scale) as i32;
+        let row_h = (28.0 * self.scale) as i32;
+        let px = 10.0 * self.scale as f32;
+        let small = 9.0 * self.scale as f32;
+        let cell_w = i32::from(width) / 7;
+
+        let month = month_tm(self.year, self.month);
+        let title = format_tm(&month, "%B %Y");
+        draw_centered(
+            &mut canvas,
+            text,
+            &title,
+            i32::from(width) / 2,
+            header_h / 2 + (px * 0.36) as i32,
+            px,
+            theme.menu_foreground,
+            true,
+        );
+
+        for ((left, button_width), glyph) in
+            self.header_buttons().into_iter().zip(["«", "‹", "›", "»"])
+        {
+            draw_centered(
+                &mut canvas,
+                text,
+                glyph,
+                left + button_width / 2,
+                header_h / 2 + (small * 0.36) as i32,
+                small,
+                theme.menu_foreground.with_alpha(0xb0),
+                true,
+            );
+        }
+
+        let today = local_now();
+        let first = (month.tm_wday + 6) % 7;
+        let days = days_in_month(self.year, self.month);
+        let grid_top = header_h;
+        let day_top = grid_top + weekday_h;
+        let muted = theme.menu_foreground.with_alpha(0x55);
+
+        for (index, label) in weekday_labels().iter().enumerate() {
+            let centre = index as i32 * cell_w + cell_w / 2;
+            draw_centered(
+                &mut canvas,
+                text,
+                label,
+                centre,
+                grid_top + weekday_h / 2 + (small * 0.36) as i32,
+                small,
+                theme.menu_foreground.with_alpha(0x90),
+                true,
+            );
+        }
+
+        let (previous_year, previous_month) = if self.month == 1 {
+            (self.year - 1, 12)
+        } else {
+            (self.year, self.month - 1)
+        };
+        let previous_days = days_in_month(previous_year, previous_month);
+        for index in 0..first {
+            let day = previous_days - first as u32 + 1 + index as u32;
+            draw_calendar_day(
+                &mut canvas,
+                text,
+                day,
+                index * cell_w,
+                day_top,
+                cell_w,
+                row_h,
+                px,
+                muted,
+                false,
+            );
+        }
+
+        for day in 1..=days {
+            let index = first + day as i32 - 1;
+            let col = index % 7;
+            let row = index / 7;
+            if row >= 6 {
+                break;
+            }
+
+            let x = col * cell_w;
+            let y = day_top + row * row_h;
+            let is_today = today.as_ref().is_some_and(|tm| {
+                tm.tm_year + 1900 == self.year
+                    && (tm.tm_mon + 1) as u32 == self.month
+                    && tm.tm_mday as u32 == day
+            });
+
+            if is_today {
+                fill_rect(
+                    &mut canvas,
+                    x + 3,
+                    y + 2,
+                    cell_w - 6,
+                    row_h - 4,
+                    theme.accent.with_alpha(0x60),
+                );
+            }
+
+            draw_centered(
+                &mut canvas,
+                text,
+                &day.to_string(),
+                x + cell_w / 2,
+                y + row_h / 2 + (px * 0.36) as i32,
+                px,
+                if is_today {
+                    theme.accent
+                } else {
+                    theme.menu_foreground
+                },
+                true,
+            );
+        }
+
+        let (next_year, next_month) = if self.month == 12 {
+            (self.year + 1, 1)
+        } else {
+            (self.year, self.month + 1)
+        };
+        let next_days = days_in_month(next_year, next_month) as i32;
+        let occupied = first + days as i32;
+        for day in 1..=(42 - occupied).max(0) {
+            let index = occupied + day - 1;
+            let col = index % 7;
+            let row = index / 7;
+            if row >= 6 || day > next_days {
+                break;
+            }
+            draw_calendar_day(
+                &mut canvas,
+                text,
+                day as u32,
+                col * cell_w,
+                day_top + row * row_h,
+                cell_w,
+                row_h,
+                px,
+                muted,
+                false,
+            );
+        }
+
+        let _ = height;
+        canvas
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_calendar_day(
+    canvas: &mut Raster,
+    text: &TextEngine,
+    day: u32,
+    x: i32,
+    y: i32,
+    cell_width: i32,
+    row_height: i32,
+    px: f32,
+    colour: crate::theme::Rgba,
+    bold: bool,
+) {
+    draw_centered(
+        canvas,
+        text,
+        &day.to_string(),
+        x + cell_width / 2,
+        y + row_height / 2 + (px * 0.36) as i32,
+        px,
+        colour,
+        bold,
+    );
+}
+
+struct ThumbPopup {
+    window: Window,
+    geometry: (i16, i16, u16, u16),
+    slots: Vec<(i32, i32, u16, u16, Window)>,
+    canvas: Raster,
+}
+
+impl ThumbPopup {
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        x11: &X11,
+        theme: &mut Theme,
+        text: &TextEngine,
+        windows: &[(Window, String)],
+        anchor: (i16, i16),
+        scale: f64,
+    ) -> Result<Option<Self>> {
+        let thumb_w = (150.0 * scale).round().max(24.0) as u32;
+        let thumb_h = (90.0 * scale).round().max(18.0) as u32;
+        let label_h = (18.0 * scale).round().max(10.0) as i32;
+        let padding = (8.0 * scale).round().max(4.0) as i32;
+        let cell_w = thumb_w as i32 + padding * 2;
+        let cell_h = thumb_h as i32 + label_h + padding * 2;
+
+        let mut previews = Vec::new();
+        for (window, title) in windows {
+            let Some((width, height, rgba)) = x11.read_window_rgba(*window) else {
+                continue;
+            };
+            let Some(image) = image::RgbaImage::from_raw(u32::from(width), u32::from(height), rgba)
+            else {
+                continue;
+            };
+            let ratio = (thumb_w as f32 / f32::from(width)).min(thumb_h as f32 / f32::from(height));
+            let nw = ((f32::from(width) * ratio).round() as u32).max(1);
+            let nh = ((f32::from(height) * ratio).round() as u32).max(1);
+            let resized = imageops::resize(&image, nw, nh, imageops::FilterType::Triangle);
+            previews.push((
+                *window,
+                Raster {
+                    width: nw as u16,
+                    height: nh as u16,
+                    data: resized.into_raw(),
+                },
+                title.clone(),
+            ));
+        }
+
+        if previews.is_empty() {
+            return Ok(None);
+        }
+
+        let width = (previews.len() as i32 * cell_w + padding * 2).max(1) as u16;
+        let height = (cell_h + padding * 2).max(1) as u16;
+        let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
+        let x = (i32::from(anchor.0) - i32::from(width) / 2).clamp(0, max_x);
+        let y = i32::from(anchor.1);
+
+        let window = x11.create_window(
+            x11.root,
+            x11.frame_depth(),
+            x11.frame_visual(),
+            x as i16,
+            y as i16,
+            width,
+            height,
+            &CreateWindowAux::new()
+                .background_pixel(0)
+                .override_redirect(1)
+                .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
+                ),
+        )?;
+        x11.set_string(window, x11.atoms.net_wm_name, "maverick thumbnails")?;
+
+        let mut canvas = match theme.image("menu", width, height) {
+            Some(background) => background,
+            None => Raster::new(width, height),
+        };
+        let mut slots = Vec::with_capacity(previews.len());
+        let label_px = (9.0 * scale) as f32;
+
+        for (index, (target, image, title)) in previews.iter().enumerate() {
+            let cell_x = padding + index as i32 * cell_w;
+            let image_x = cell_x + (cell_w - i32::from(image.width)) / 2;
+            let image_y = padding;
+            blit(&mut canvas, image, image_x, image_y, 1.0);
+
+            let label: String = if title.chars().count() > 22 {
+                let mut value: String = title.chars().take(21).collect();
+                value.push('…');
+                value
+            } else {
+                title.clone()
+            };
+            let baseline = image_y + i32::from(image.height) + label_h / 2;
+            ctx_label(
+                &mut canvas,
+                text,
+                &label,
+                cell_x + padding,
+                baseline,
+                label_px,
+                theme.menu_foreground,
+            );
+            slots.push((cell_x, padding, cell_w as u16, cell_h as u16, *target));
+        }
+
+        x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
+        x11.conn.map_window(window)?;
+        x11.flush();
+
+        Ok(Some(Self {
+            window,
+            geometry: (x as i16, y as i16, width, height),
+            slots,
+            canvas,
+        }))
+    }
+
+    fn click(&self, x: i32, y: i32) -> Option<Window> {
+        self.slots
+            .iter()
+            .find_map(|(left, top, width, height, window)| {
+                (x >= *left
+                    && x < *left + i32::from(*width)
+                    && y >= *top
+                    && y < *top + i32::from(*height))
+                .then_some(*window)
+            })
+    }
+}
+
+fn ctx_label(
+    canvas: &mut Raster,
+    text: &TextEngine,
+    value: &str,
+    x: i32,
+    baseline: i32,
+    px: f32,
+    colour: crate::theme::Rgba,
+) {
+    text.draw(canvas, value, x as f32, baseline as f32, px, colour);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_centered(
+    canvas: &mut Raster,
+    text: &TextEngine,
+    value: &str,
+    centre: i32,
+    baseline: i32,
+    px: f32,
+    colour: crate::theme::Rgba,
+    bold: bool,
+) {
+    let (width, _) = if bold {
+        text.measure_bold(value, px)
+    } else {
+        text.measure(value, px)
+    };
+    if bold {
+        text.draw_bold(
+            canvas,
+            value,
+            centre as f32 - width / 2.0,
+            baseline as f32,
+            px,
+            colour,
+        );
+    } else {
+        text.draw(
+            canvas,
+            value,
+            centre as f32 - width / 2.0,
+            baseline as f32,
+            px,
+            colour,
+        );
+    }
 }
 
 // ------------------------------------------------------------------ launcher
@@ -1805,6 +3202,12 @@ struct Menu {
     query: String,
     scale: f64,
     geometry: (i16, i16, u16, u16),
+    /// Last rendered menu, reused while only an Expose asks for it again.
+    canvas: Option<Raster>,
+    dirty: bool,
+    /// Click pulse after a row is activated.
+    flash: Option<(i32, i32, Instant)>,
+    close_at: Option<Instant>,
 }
 
 enum MenuKey {
@@ -1829,6 +3232,7 @@ impl Menu {
             &CreateWindowAux::new()
                 .background_pixel(0)
                 .override_redirect(1)
+                .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
                 .event_mask(
                     EventMask::EXPOSURE
                         | EventMask::BUTTON_PRESS
@@ -1838,6 +3242,7 @@ impl Menu {
         )?;
 
         x11.set_cardinals(window, x11.atoms.maverick_launcher, &[1])?;
+        x11.set_string(window, x11.atoms.net_wm_name, "maverick launcher")?;
         x11.conn.map_window(window)?;
         x11.flush();
 
@@ -1854,6 +3259,10 @@ impl Menu {
             query: String::new(),
             scale,
             geometry,
+            canvas: None,
+            dirty: true,
+            flash: None,
+            close_at: None,
         })
     }
 
@@ -1872,6 +3281,7 @@ impl Menu {
             .collect();
         self.scroll = 0;
         self.selected = None;
+        self.dirty = true;
     }
 
     /// Keep the selected result inside the visible window.
@@ -1906,6 +3316,9 @@ impl Menu {
 
         let changed = next != self.scroll;
         self.scroll = next;
+        if changed {
+            self.dirty = true;
+        }
         changed
     }
 
@@ -1919,6 +3332,7 @@ impl Menu {
             22 => {
                 self.query.pop();
                 self.refilter();
+                self.dirty = true;
                 MenuKey::Changed
             }
             // Up
@@ -1927,6 +3341,7 @@ impl Menu {
                     let current = self.selected.unwrap_or(self.scroll);
                     self.selected = Some(current.saturating_sub(1));
                     self.ensure_visible();
+                    self.dirty = true;
                 }
                 MenuKey::Changed
             }
@@ -1937,6 +3352,7 @@ impl Menu {
                     let next = (current + 1).min(self.filtered.len() - 1);
                     self.selected = Some(next);
                     self.ensure_visible();
+                    self.dirty = true;
                 }
                 MenuKey::Changed
             }
@@ -1946,6 +3362,7 @@ impl Menu {
                 {
                     self.query.push(ch);
                     self.refilter();
+                    self.dirty = true;
                     return MenuKey::Changed;
                 }
                 MenuKey::Ignored
@@ -1960,7 +3377,7 @@ impl Menu {
 
     /// Row under a y coordinate inside the menu, excluding the search field.
     fn row_at(&self, y: i32) -> Option<usize> {
-        let row_height = (22.0 * self.scale).round() as i32;
+        let row_height = (25.0 * self.scale).round() as i32;
         if y < row_height {
             return None;
         }
@@ -1975,6 +3392,9 @@ impl Menu {
         let row = self.row_at(y);
         let changed = row != self.selected;
         self.selected = row;
+        if changed {
+            self.dirty = true;
+        }
         changed
     }
 
@@ -1982,12 +3402,18 @@ impl Menu {
     fn leave(&mut self) -> bool {
         let changed = self.selected.is_some();
         self.selected = None;
+        if changed {
+            self.dirty = true;
+        }
         changed
     }
 
-    fn click(&mut self, y: i32) -> Option<String> {
+    fn click(&mut self, x: i32, y: i32) -> Option<String> {
         let row = self.row_at(y)?;
         self.selected = Some(row);
+        self.flash = Some((x, y, Instant::now()));
+        self.close_at = Some(Instant::now() + CLICK_FLASH_DURATION);
+        self.dirty = true;
         self.selected_command()
     }
 
@@ -1997,9 +3423,21 @@ impl Menu {
         self.filtered.get(row).copied()
     }
 
+    /// The menu's last render, redrawn only when its state changed.
+    fn render(&mut self, theme: &mut Theme, text: &TextEngine) -> &Raster {
+        if self.dirty || self.canvas.is_none() {
+            let canvas = self.draw(theme, text);
+            self.canvas = Some(canvas);
+            self.dirty = false;
+        }
+        self.canvas
+            .as_ref()
+            .expect("the canvas was just filled when it was missing")
+    }
+
     /// Render the menu into a buffer. The caller uploads it, because the menu
     /// has no connection of its own.
-    fn render(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
+    fn draw(&mut self, theme: &mut Theme, text: &TextEngine) -> Raster {
         let (_, _, width, height) = self.geometry;
 
         let mut canvas = match theme.image("menu", width, height) {
@@ -2007,7 +3445,7 @@ impl Menu {
             None => Raster::new(width, height),
         };
 
-        let row_height = (22.0 * self.scale).round() as i32;
+        let row_height = (25.0 * self.scale).round() as i32;
         let padding = (PADDING * self.scale) as i32;
         let px = 10.0 * self.scale as f32;
 
@@ -2123,6 +3561,13 @@ impl Menu {
             );
         }
 
+        if let Some((x, y, started)) = self.flash {
+            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(&mut canvas, (x, y), self.scale, progress, theme.accent);
+            }
+        }
+
         canvas
     }
 }
@@ -2158,8 +3603,39 @@ fn fill_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::layout_modules;
+    use super::*;
 
+    #[test]
+    fn calendar_navigation_wraps_across_years() {
+        let mut calendar = Calendar {
+            window: 0,
+            geometry: (0, 0, 283, 250),
+            year: 2026,
+            month: 1,
+            scale: 1.0,
+            canvas: None,
+            dirty: false,
+        };
+
+        calendar.previous_month();
+        assert_eq!((calendar.year, calendar.month), (2025, 12));
+        calendar.next_month();
+        assert_eq!((calendar.year, calendar.month), (2026, 1));
+        calendar.next_month();
+        assert_eq!((calendar.year, calendar.month), (2026, 2));
+    }
+    #[test]
+    fn calendar_month_lengths_include_leap_years() {
+        assert_eq!(super::days_in_month(2024, 2), 29);
+        assert_eq!(super::days_in_month(2025, 2), 28);
+        assert_eq!(super::days_in_month(2026, 12), 31);
+        assert_eq!(super::days_in_month(2026, 4), 30);
+    }
+
+    #[test]
+    fn calendar_weekday_labels_cover_a_full_week() {
+        assert_eq!(super::weekday_labels().len(), 7);
+    }
     #[test]
     fn two_spacers_centre_the_middle_group() {
         let mut widths = vec![50, 0, 40, 0, 20];

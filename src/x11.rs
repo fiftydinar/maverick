@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ConnectionExt as _, VisualClass, Window, WindowClass,
 };
@@ -21,8 +21,10 @@ pub use atoms::Atoms;
 
 /// One output, with the scale that output asks for. `scale` is 1.0 unless
 /// something published a `DPI` property for it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Output {
+    /// RandR monitor name, e.g. `DP-1`; empty only for a synthesised output.
+    pub name: String,
     pub x: i16,
     pub y: i16,
     pub width: u16,
@@ -174,6 +176,10 @@ impl X11 {
 
     /// Depth to create frame and bar windows with: 32 when an alpha channel
     /// is available, else the root depth.
+    pub fn root_depth(&self) -> u8 {
+        self.conn.setup().roots[self.screen_num].root_depth
+    }
+
     pub fn frame_depth(&self) -> u8 {
         match self.argb {
             Some((depth, _)) => depth,
@@ -234,8 +240,9 @@ impl X11 {
     pub fn outputs(&self) -> Vec<Output> {
         let mut outputs: Vec<Output> = self
             .monitor_dpi
-            .monitors()
-            .map(|(bounds, dpi)| Output {
+            .named_monitors()
+            .map(|(name, bounds, dpi)| Output {
+                name: name.to_string(),
                 x: bounds.x as i16,
                 y: bounds.y as i16,
                 width: bounds.width as u16,
@@ -249,6 +256,7 @@ impl X11 {
             // No RandR monitors at all: one output over the whole root at the
             // desktop-wide scale, which is still better than assuming 1x.
             outputs.push(Output {
+                name: "screen".to_string(),
                 x: 0,
                 y: 0,
                 width: self.width,
@@ -344,34 +352,126 @@ impl X11 {
         height: u16,
         pixels: &[u8],
     ) -> Result<()> {
+        self.put_rgba_region(drawable, depth, (0, 0), width, height, pixels)
+    }
+
+    /// Upload a rectangle at an offset inside a larger window. The decoration
+    /// uses this to update only the title strip instead of re-uploading a
+    /// full-screen frame behind a client that covers it anyway.
+    pub fn put_rgba_region(
+        &self,
+        drawable: u32,
+        depth: u8,
+        origin: (i16, i16),
+        width: u16,
+        height: u16,
+        pixels: &[u8],
+    ) -> Result<()> {
         let gc = self.conn.generate_id()?;
         self.conn
             .create_gc(gc, drawable, &xproto::CreateGCAux::new())?;
 
-        // X wants BGRA byte order on little-endian for a 32-bit visual.
-        let mut data = Vec::with_capacity(pixels.len());
-        for px in pixels.chunks_exact(4) {
-            data.push(px[2]);
-            data.push(px[1]);
-            data.push(px[0]);
-            data.push(px[3]);
+        let width = usize::from(width);
+        let height = usize::from(height);
+        let expected = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow!("image dimensions overflow"))?;
+        if pixels.len() < expected {
+            return Err(anyhow!(
+                "image buffer is {} bytes, expected {expected}",
+                pixels.len()
+            ));
         }
 
-        self.conn.put_image(
-            xproto::ImageFormat::Z_PIXMAP,
-            drawable,
-            gc,
-            width,
-            height,
-            0,
-            0,
-            0,
-            depth,
-            &data,
-        )?;
+        // A 4K root image is larger than one X request. Split it into row
+        // bands (and, on an extremely wide screen, column bands) that fit the
+        // connection's negotiated maximum. Without this the server rejects the
+        // whole wallpaper with Maximum request length exceeded.
+        let max_bytes = self
+            .conn
+            .maximum_request_bytes()
+            .saturating_sub(1024)
+            .max(4);
+        let max_pixels = (max_bytes / 4).max(1);
+        let mut col = 0;
+        while col < width {
+            let cols = (width - col).min(max_pixels);
+            let rows = (max_pixels / cols).max(1);
+            let mut row = 0;
+            while row < height {
+                let chunk_rows = (height - row).min(rows);
+                let mut data = Vec::with_capacity(cols * chunk_rows * 4);
+                for y in row..row + chunk_rows {
+                    for x in col..col + cols {
+                        let at = (y * width + x) * 4;
+                        data.push(pixels[at + 2]);
+                        data.push(pixels[at + 1]);
+                        data.push(pixels[at]);
+                        data.push(pixels[at + 3]);
+                    }
+                }
+
+                self.conn.put_image(
+                    xproto::ImageFormat::Z_PIXMAP,
+                    drawable,
+                    gc,
+                    cols as u16,
+                    chunk_rows as u16,
+                    origin.0.saturating_add(col as i16),
+                    origin.1.saturating_add(row as i16),
+                    0,
+                    depth,
+                    &data,
+                )?;
+                row += chunk_rows;
+            }
+            col += cols;
+        }
 
         self.conn.free_gc(gc)?;
         Ok(())
+    }
+
+    /// Read a window's pixels as RGBA. Used only for dock thumbnails, where the
+    /// alternative would be a compositor dependency for a small preview.
+    pub fn read_window_rgba(&self, window: Window) -> Option<(u16, u16, Vec<u8>)> {
+        let geometry = self.conn.get_geometry(window).ok()?.reply().ok()?;
+        if geometry.width == 0 || geometry.height == 0 {
+            return None;
+        }
+
+        let reply = self
+            .conn
+            .get_image(
+                xproto::ImageFormat::Z_PIXMAP,
+                window,
+                0,
+                0,
+                geometry.width,
+                geometry.height,
+                !0,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+
+        let pixel_count = usize::from(geometry.width) * usize::from(geometry.height);
+        if reply.data.len() < pixel_count * 4 {
+            return None;
+        }
+
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for pixel in reply.data.chunks_exact(4).take(pixel_count) {
+            rgba.push(pixel[2]);
+            rgba.push(pixel[1]);
+            rgba.push(pixel[0]);
+            // Thumbnails sit on an opaque menu surface; treating window alpha
+            // as opaque avoids double-premultiplied edges from GetImage.
+            rgba.push(0xff);
+        }
+
+        Some((geometry.width, geometry.height, rgba))
     }
 
     pub fn set_atoms(&self, window: Window, property: u32, values: &[u32]) -> Result<()> {

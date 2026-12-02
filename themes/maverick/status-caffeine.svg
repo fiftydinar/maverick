@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path d="M4.5 9h12v6.5a4.5 4.5 0 0 1-4.5 4.5H9a4.5 4.5 0 0 1-4.5-4.5z"
+        class="mv-stroke-bar-fg" stroke="#9fb0c3" stroke-width="2.2"
+        stroke-linejoin="round" fill="none"/>
+  <path d="M16.5 10.5H18a2.5 2.5 0 0 1 0 5h-1.5"
+        class="mv-stroke-bar-fg" stroke="#9fb0c3" stroke-width="2.2"
+        stroke-linecap="round" fill="none"/>
+  <path d="M8 6c0-1.2 1.2-1.5 1.2-2.6M12 6c0-1.2 1.2-1.5 1.2-2.6"
+        class="mv-stroke-bar-fg" stroke="#9fb0c3" stroke-width="2"
+        stroke-linecap="round" fill="none"/>
+  <path d="M3 21h16" class="mv-stroke-bar-fg" stroke="#9fb0c3"
+        stroke-width="2.2" stroke-linecap="round"/>
+</svg>

@@ -22,6 +22,7 @@ pub struct Config {
     pub keys: Vec<KeyBinding>,
     pub plugins: Plugins,
     pub theme: ThemeConfig,
+    pub wallpaper: Wallpaper,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -129,7 +130,7 @@ impl Default for Bar {
     fn default() -> Self {
         Self {
             enabled: true,
-            height: 28,
+            height: 32,
             margin: 0,
             // Two spacers put the clock in the centre and the status group on
             // the right edge; see `bar::layout_modules`.
@@ -140,12 +141,15 @@ impl Default for Bar {
                 "spacer".into(),
                 "clock".into(),
                 "spacer".into(),
+                "ethernet".into(),
+                "sound".into(),
                 "status".into(),
+                "caffeine".into(),
                 "tray".into(),
             ],
             module_options: BTreeMap::new(),
             font: String::new(),
-            font_size: 10.0,
+            font_size: 11.5,
         }
     }
 }
@@ -170,12 +174,19 @@ impl Default for Decorations {
     fn default() -> Self {
         Self {
             enabled: true,
-            title_height: 30,
-            side: 1,
-            bottom: 1,
-            corner_radius: 8,
+            title_height: 34,
+            // The frame owns this band, so a pointer press here reaches the WM
+            // and starts a resize. One pixel was unusably precise.
+            side: 7,
+            bottom: 7,
+            corner_radius: 9,
             show_title: true,
-            buttons: vec![Button::Close, Button::Maximize, Button::Minimize],
+            buttons: vec![
+                Button::Close,
+                Button::Maximize,
+                Button::Minimize,
+                Button::Pin,
+            ],
         }
     }
 }
@@ -186,6 +197,8 @@ pub enum Button {
     Minimize,
     Maximize,
     Close,
+    /// Always-on-top toggle, drawn on the far left of the title bar.
+    Pin,
 }
 
 /// The bottom dock: pinned applications and open windows.
@@ -193,7 +206,9 @@ pub enum Button {
 #[serde(default, deny_unknown_fields)]
 pub struct Dock {
     pub enabled: bool,
-    /// Height in logical pixels, including the inset.
+    /// Which edge the dock sits on. `left` is the Ubuntu-like centred column.
+    pub position: DockPosition,
+    /// Thickness in logical pixels.
     pub height: u16,
     /// Icon edge in logical pixels.
     pub icon_size: u16,
@@ -202,15 +217,113 @@ pub struct Dock {
     pub pinned: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Left,
+    /// Inside the bar, centred; the separate dock window is not shown.
+    Top,
+}
+
 impl Default for Dock {
     fn default() -> Self {
         Self {
             enabled: true,
-            height: 56,
-            icon_size: 40,
+            position: DockPosition::Bottom,
+            height: 64,
+            icon_size: 46,
             pinned: Vec::new(),
         }
     }
+}
+
+/// Root backgrounds, with the same options GNOME exposes but keyed by output
+/// and workspace as well.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Wallpaper {
+    pub enabled: bool,
+    /// Base wallpaper, used when no output/workspace override supplies one.
+    pub image: Option<String>,
+    pub color: Option<String>,
+    pub gradient: Option<WallpaperGradient>,
+    pub scaling: WallpaperScaling,
+    /// `all` uses this one scaling for every wallpaper; `per-wallpaper` lets
+    /// each override pick its own.
+    pub scaling_range: WallpaperScalingRange,
+    /// Keyed by RandR monitor name, e.g. `DP-1`; `primary` also works.
+    pub outputs: BTreeMap<String, WallpaperSpec>,
+    /// Keyed by the user-visible workspace number, 1-based.
+    pub workspaces: BTreeMap<String, WallpaperSpec>,
+    /// Per-workspace, per-output overrides: `[wallpaper.workspace_outputs.2]`.
+    pub workspace_outputs: BTreeMap<String, BTreeMap<String, WallpaperSpec>>,
+}
+
+impl Default for Wallpaper {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            image: None,
+            color: None,
+            gradient: None,
+            scaling: WallpaperScaling::Zoom,
+            scaling_range: WallpaperScalingRange::All,
+            outputs: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            workspace_outputs: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WallpaperSpec {
+    pub image: Option<String>,
+    pub color: Option<String>,
+    pub gradient: Option<WallpaperGradient>,
+    pub scaling: Option<WallpaperScaling>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WallpaperGradient {
+    pub from: String,
+    pub to: String,
+    /// Degrees: 0 is left-to-right, 90 is top-to-bottom.
+    pub angle: f32,
+}
+
+impl Default for WallpaperGradient {
+    fn default() -> Self {
+        Self {
+            from: "#000000".into(),
+            to: "#000000".into(),
+            angle: 90.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperScaling {
+    None,
+    Scaled,
+    Stretched,
+    #[default]
+    Zoom,
+    Centered,
+    Spanned,
+    Mosaic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WallpaperScalingRange {
+    #[default]
+    All,
+    PerWallpaper,
 }
 
 /// A pinned dock entry, after the desktop file behind it was resolved.
@@ -220,6 +333,8 @@ pub struct DockEntry {
     pub id: String,
     pub name: String,
     pub exec: String,
+    /// First Exec argument, used when a window publishes no `StartupWMClass`.
+    pub executable: String,
     pub icon: String,
     pub wm_class: Option<String>,
 }
@@ -234,11 +349,17 @@ impl DockEntry {
     /// file still gets an entry, so a typo is visible in the dock rather than
     /// silently missing.
     pub fn resolve(query: &str) -> Self {
-        match crate::desktop::resolve(query) {
+        Self::resolve_from(query, &crate::desktop::all())
+    }
+
+    /// Resolve against an index the caller already built.
+    pub fn resolve_from(query: &str, entries: &[crate::desktop::DesktopEntry]) -> Self {
+        match crate::desktop::resolve_in(entries, query) {
             Some(entry) => Self {
                 id: entry.id,
                 name: entry.name,
                 exec: entry.exec,
+                executable: entry.executable,
                 icon: entry.icon,
                 wm_class: entry.wm_class,
             },
@@ -246,6 +367,7 @@ impl DockEntry {
                 id: query.to_string(),
                 name: query.to_string(),
                 exec: query.to_string(),
+                executable: query.to_string(),
                 icon: query.to_string(),
                 wm_class: None,
             },

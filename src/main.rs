@@ -7,6 +7,7 @@
 
 mod appmenu;
 mod bar;
+mod caffeine;
 mod client;
 mod config;
 mod decor;
@@ -22,6 +23,7 @@ mod sync;
 mod text;
 mod theme;
 mod tray;
+mod wallpaper;
 mod wm;
 mod x11;
 
@@ -120,6 +122,7 @@ fn main() -> ExitCode {
         }
     };
 
+    init_locale();
     init_logging(cli.log);
 
     if cli.list_plugins {
@@ -132,6 +135,44 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("maverick: {error:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Make `strftime` follow the session locale. Distrobox often has the base
+/// locale generated without the `.UTF-8` suffix the host exports, so try the
+/// stripped form too instead of silently falling back to English.
+fn init_locale() {
+    let raw = ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        .unwrap_or_default();
+    if raw.is_empty() || raw == "C" || raw == "POSIX" {
+        return;
+    }
+
+    let mut candidates = vec![raw.clone()];
+    if let Some((base, modifier)) = raw.split_once('@') {
+        let without_encoding = base.split('.').next().unwrap_or(base);
+        candidates.push(format!("{without_encoding}@{modifier}"));
+        candidates.push(without_encoding.to_string());
+    } else {
+        let without_encoding = raw.split('.').next().unwrap_or(&raw);
+        candidates.push(without_encoding.to_string());
+        candidates.push(format!("{without_encoding}.UTF-8"));
+    }
+    if let Some(language) = raw.split(['.', '_']).next() {
+        candidates.push(language.to_string());
+    }
+    candidates.push("C.UTF-8".to_string());
+
+    for candidate in candidates {
+        let Ok(candidate) = std::ffi::CString::new(candidate) else {
+            continue;
+        };
+        let applied = unsafe { libc::setlocale(libc::LC_TIME, candidate.as_ptr()) };
+        if !applied.is_null() {
+            return;
         }
     }
 }

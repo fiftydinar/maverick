@@ -28,36 +28,38 @@ clamp_to_work_area = true
 [bar]
 enabled = true
 # Logical pixels. Multiplied by the output's scale before drawing.
-height = 28
+height = 32
 margin = 0
 font = ""
-font_size = 10.0
+font_size = 11.5
 # Left to right. Remove a name to remove the module; order is the layout.
-# A spacer is a flexible gap: with two of them the group between them (here the
-# clock) is centred, and the last group is pushed to the right edge.
-modules = ["start", "appmenu", "workspaces", "spacer", "clock", "spacer", "status", "tray"]
+# A spacer is a flexible gap: with two of them the group between them is
+# centred, and the last group is pushed to the right edge. The `dock` module
+# between the spacers is what integrates a `position = "top"` dock in the bar.
+modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "ethernet", "sound", "status", "caffeine", "tray", "clock"]
 
 [bar.module_options.clock]
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
 format = "%a %d %b %H:%M"
 
-# The bottom dock. Pinned entries are desktop ids, application names, or
-# executables; a pinned app that is running shows its window instead of a
-# second icon.
+# `left`, `bottom`, or `top` (integrated in the bar between the two spacers).
+# Pinned entries are desktop ids, application names, or executables; a pinned
+# app that is running shows its window instead of a second icon.
 [dock]
 enabled = true
-height = 56
-icon_size = 40
+position = "top"
+height = 64
+icon_size = 46
 pinned = ["foot", "thunar", "firefox"]
 
 [decorations]
 enabled = true
-title_height = 30
-side = 1
-bottom = 1
-corner_radius = 8
+title_height = 34
+side = 7
+bottom = 7
+corner_radius = 9
 show_title = true
-buttons = ["minimize", "maximize", "close"]
+buttons = ["minimize", "maximize", "close", "pin"]
 
 [theme]
 # A directory name under the XDG/system theme directories, or an explicit path.
@@ -66,6 +68,31 @@ name = "maverick"
 # accent = "#4c9aff"
 # border = "#0a0d10"
 # background_opacity = 0.9
+
+# Root background. Disabled by default so the WM does not fight a desktop shell
+# that already sets one.
+[wallpaper]
+enabled = false
+# image = "/home/user/Pictures/wallpaper.jpg"
+# color = "#101418"
+# gradient = { from = "#101418", to = "#29323c", angle = 135 }
+scaling = "zoom"          # none, scaled, stretched, zoom, centered, spanned, mosaic
+scaling_range = "all"     # all, per-wallpaper
+
+# Per-output overrides are keyed by the RandR monitor name from `xrandr --query`.
+# [wallpaper.outputs."DP-1"]
+# image = "/home/user/Pictures/left.png"
+# scaling = "mosaic"
+
+# Workspace keys are the user-visible numbers, starting at 1.
+# [wallpaper.workspaces."2"]
+# image = "/home/user/Pictures/work.jpg"
+# scaling = "stretched"
+
+# The most specific override wins. `[wallpaper.workspace_outputs."2"]` is keyed
+# by output name below it.
+# [wallpaper.workspace_outputs."2"."DP-1"]
+# color = "#202830"
 
 [plugins]
 # Empty `enabled` means "everything that exists". Listing names there narrows it.

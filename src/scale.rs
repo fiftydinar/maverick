@@ -83,6 +83,7 @@ impl Rect {
 
 #[derive(Debug, Clone)]
 struct Monitor {
+    name: String,
     bounds: Rect,
     dpi: Option<f32>,
 }
@@ -112,7 +113,15 @@ impl MonitorDpi {
                 .and_then(|cookie| cookie.reply().ok())
                 .into_iter()
                 .flat_map(|reply| reply.monitors)
-                .map(|monitor| Monitor {
+                .enumerate()
+                .map(|(index, monitor)| Monitor {
+                    name: connection
+                        .get_atom_name(monitor.name)
+                        .ok()
+                        .and_then(|cookie| cookie.reply().ok())
+                        .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| format!("monitor{index}")),
                     bounds: Rect {
                         x: i32::from(monitor.x),
                         y: i32::from(monitor.y),
@@ -222,11 +231,15 @@ impl MonitorDpi {
         f64::from(dpi) / f64::from(BASE_DPI)
     }
 
-    /// Monitor rectangles with their DPI resolved, for the output table.
-    pub fn monitors(&self) -> impl Iterator<Item = (Rect, f32)> + '_ {
-        self.monitors
-            .iter()
-            .map(|monitor| (monitor.bounds, monitor.dpi.unwrap_or(self.fallback)))
+    /// Monitor rectangles with their names, for output-keyed configuration.
+    pub fn named_monitors(&self) -> impl Iterator<Item = (&str, Rect, f32)> + '_ {
+        self.monitors.iter().map(|monitor| {
+            (
+                monitor.name.as_str(),
+                monitor.bounds,
+                monitor.dpi.unwrap_or(self.fallback),
+            )
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -514,6 +527,7 @@ mod tests {
             monitors: monitors
                 .iter()
                 .map(|(bounds, dpi)| Monitor {
+                    name: String::new(),
                     bounds: *bounds,
                     dpi: *dpi,
                 })

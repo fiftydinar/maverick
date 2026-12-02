@@ -32,6 +32,7 @@ x11rb = { version = "0.14", features = [
     "render",
     "shape",
     "composite",
+    "dpms",
 ] }
 
 # Vector-only theming. Every image the WM paints is rasterised from SVG at the
@@ -43,6 +44,10 @@ resvg = "0.50"
 fontdue = "0.9"
 # Locating the user's font file by family name.
 fontdb = "0.24"
+
+# Wallpaper decoding. Only the formats a desktop wallpaper actually uses; the
+# scaler is ours so every output can get its own crop.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 # Only with the `tray` or `appmenu` features; see [features]. Pure Rust: no
 # libdbus, no C.

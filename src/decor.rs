@@ -9,7 +9,8 @@
 //! into the device pixels for the output the window sits on.
 
 use anyhow::Result;
-use x11rb::protocol::xproto::Window;
+use resvg::tiny_skia;
+use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, Window};
 
 use crate::client::Client;
 use crate::config::{Button, Decorations};
@@ -95,8 +96,16 @@ pub fn button_at(
         return None;
     }
 
+    // The pin lives on the far left, independently of the right-hand strip.
+    if buttons.contains(&Button::Pin) && x >= side && x < side + size {
+        return Some(Button::Pin);
+    }
+
     let mut button_x = i32::from(frame_width) - i32::from(metrics.side) - size;
     for button in buttons {
+        if *button == Button::Pin {
+            continue;
+        }
         if x >= button_x && x < button_x + size {
             return Some(*button);
         }
@@ -123,6 +132,8 @@ pub struct FrameSpec<'a> {
     pub buttons: &'a [Button],
     pub show_title: bool,
     pub font_size: f32,
+    pub scale: f64,
+    pub flash: Option<(i32, i32, f32)>,
 }
 
 pub fn draw_frame(
@@ -141,30 +152,85 @@ pub fn draw_frame(
         buttons,
         show_title,
         font_size,
+        scale,
+        flash,
     } = spec;
 
     if width == 0 || height == 0 {
         return Ok(());
     }
 
-    let mut canvas = Raster::new(width, height);
+    // The client covers everything below the title bar. Painting a full-frame
+    // background there made a 4K maximise rasterise and upload tens of megabytes
+    // behind a window nobody sees. Fill the frame with the solid surface colour
+    // and draw only the title strip.
+    let background = theme.bar_background;
+    let pixel =
+        (u32::from(background.r) << 16) | (u32::from(background.g) << 8) | u32::from(background.b);
+    let _ = x11.conn.change_window_attributes(
+        frame,
+        &ChangeWindowAttributesAux::new().background_pixel(pixel),
+    );
+    let strip_height = metrics.title_height.min(height);
+    // Everything below the strip is behind the client. Clearing the whole 4K
+    // frame there was another full-screen write per redraw; the server already
+    // fills newly exposed border pixels from `background_pixel`.
+    let _ = x11
+        .conn
+        .clear_area(false, frame, 0, 0, width, strip_height.max(1));
+    let mut canvas = Raster::new(width, strip_height.max(1));
 
-    // Background. The asset is stretched to the frame size, which is what a
-    // vector title bar is for: one SVG, any width, no tiling seam.
-    if let Some(background) = theme.image("title", width, height) {
+    // Background for the visible title strip. The asset is stretched to the
+    // strip size, which is what a vector title bar is for: one SVG, any width,
+    // no tiling seam.
+    if strip_height > 0
+        && let Some(background) = theme.image("title", width, strip_height)
+    {
         blit(&mut canvas, &background, 0, 0, theme.background_opacity);
     }
 
-    // Button strip on the right, right to left, in the order the config lists.
+    // Pin on the far left; the other buttons stay right-to-left on the right.
     let button_size = metrics.button_size();
     let mut button_x = i32::from(width) - i32::from(metrics.side) - button_size;
+    let pin = buttons.contains(&Button::Pin);
 
     if button_size > 0 {
+        if pin
+            && let Some(image) = theme.image("button-pin", button_size as u16, button_size as u16)
+        {
+            let y = i32::from(metrics.side);
+            blit(
+                &mut canvas,
+                &image,
+                i32::from(metrics.side),
+                y,
+                if client.above { 1.0 } else { 0.55 },
+            );
+            if client.above {
+                for row in y + button_size - 2..y + button_size {
+                    for col in i32::from(metrics.side)..i32::from(metrics.side) + button_size {
+                        if row < 0 || col < 0 {
+                            continue;
+                        }
+                        let offset = ((row * i32::from(width) + col) * 4) as usize;
+                        canvas.data[offset] = theme.accent.r;
+                        canvas.data[offset + 1] = theme.accent.g;
+                        canvas.data[offset + 2] = theme.accent.b;
+                        canvas.data[offset + 3] = 0xff;
+                    }
+                }
+            }
+        }
+
         for button in buttons {
+            if *button == Button::Pin {
+                continue;
+            }
             let name = match button {
                 Button::Close => "button-close",
                 Button::Maximize => "button-maximize",
                 Button::Minimize => "button-minimize",
+                Button::Pin => continue,
             };
 
             if let Some(image) = theme.image(name, button_size as u16, button_size as u16) {
@@ -186,17 +252,22 @@ pub fn draw_frame(
         let px = font_size * (f64::from(metrics.title_height) / 30.0).max(0.6) as f32;
         let (text_width, _) = text.measure(&client.title, px);
 
-        let available = (button_x - i32::from(metrics.side)).max(0) as f32;
+        let pin_width = if pin {
+            button_size + i32::from(metrics.side)
+        } else {
+            0
+        };
+        let title_left = i32::from(metrics.side)
+            + pin_width
+            + (8.0 * f64::from(metrics.side).clamp(1.0, 2.0)) as i32;
+        let available = (button_x - title_left).max(0) as f32;
         let title = if text_width > available {
             ellipsize(text, &client.title, px, available)
         } else {
             client.title.clone()
         };
 
-        let ascent = px * 0.75;
-        let baseline = f64::from(metrics.side)
-            + f64::from(metrics.title_height) / 2.0
-            + f64::from(ascent) / 2.0;
+        let baseline = text.baseline_for(&title, f64::from(metrics.title_height) as f32 / 2.0, px);
 
         let colour = if focused {
             theme.bar_foreground
@@ -204,20 +275,84 @@ pub fn draw_frame(
             theme.bar_foreground.with_alpha(0xa0)
         };
 
-        text.draw(
-            &mut canvas,
-            &title,
-            (f64::from(metrics.side) + 8.0 * f64::from(metrics.side).clamp(1.0, 2.0)) as f32,
-            baseline as f32,
-            px,
-            colour,
-        );
+        text.draw(&mut canvas, &title, title_left as f32, baseline, px, colour);
+    }
+
+    if let Some((x, y, progress)) = flash {
+        draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
     }
 
     let depth = x11.frame_depth();
-    x11.put_rgba(frame, depth, width, height, &canvas.data)?;
+    x11.put_rgba_region(
+        frame,
+        depth,
+        (0, 0),
+        width,
+        strip_height.max(1),
+        &canvas.data,
+    )?;
 
     Ok(())
+}
+
+fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    accent: crate::theme::Rgba,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - progress).powf(1.4);
+    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) = tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        accent.r,
+        accent.g,
+        accent.b,
+        (150.0 * fade) as u8,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+
+    let Some(ring) = tiny_skia::PathBuilder::from_circle(
+        point.0 as f32,
+        point.1 as f32,
+        (radius * 0.72).max(1.0),
+    ) else {
+        return;
+    };
+    let mut stroke = tiny_skia::Paint::default();
+    stroke.set_color(tiny_skia::Color::from_rgba8(
+        accent.r,
+        accent.g,
+        accent.b,
+        (220.0 * fade) as u8,
+    ));
+    stroke.anti_alias = true;
+    pixmap.stroke_path(
+        &ring,
+        &stroke,
+        &tiny_skia::Stroke {
+            width: (2.0 * scale as f32).max(1.0),
+            ..Default::default()
+        },
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn ellipsize(text: &TextEngine, value: &str, px: f32, available: f32) -> String {

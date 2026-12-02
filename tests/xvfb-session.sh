@@ -73,7 +73,7 @@ MAVERICK_PID=$!
 # It takes SUBSTRUCTURE_REDIRECT before anything else, so the property appears
 # only once it is the window manager.
 for _ in $(seq 1 50); do
-    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; then
+    if xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q '0x'; then
         break
     fi
     if ! kill -0 "$MAVERICK_PID" 2>/dev/null; then
@@ -109,6 +109,12 @@ echo "   bar and dock are mapped"
 # The bar and the dock reserve vertical space; if the work area equals the
 # screen, the struts are not being applied.
 screen_height=$(xdpyinfo | awk '/dimensions:/ {split($2, d, "x"); print d[2]}')
+# A client may see the WM check window before the rest of startup has finished;
+# wait for the work area instead of racing it.
+for _ in $(seq 1 100); do
+    xprop -root _NET_WORKAREA 2>/dev/null | grep -q '=' && break
+    sleep 0.05
+done
 workarea=$(xprop -root _NET_WORKAREA 2>/dev/null | sed 's/.*= //' | tr -d ',')
 work_height=$(echo "$workarea" | awk '{print $4}')
 [ -n "$work_height" ] || fail "_NET_WORKAREA is not set"
@@ -116,18 +122,32 @@ work_height=$(echo "$workarea" | awk '{print $4}')
     || fail "_NET_WORKAREA height $work_height equals the screen height $screen_height; the bar and dock reserve nothing"
 echo "   work area height $work_height < screen height $screen_height"
 
-# --- the work area ends exactly at the dock's top edge ----------------------
-# Reserving one height but placing the dock at another leaves maximized windows
-# a few pixels under the dock. Both numbers come from the live windows, so this
-# catches a mismatch between the strut and the reserved inset.
+# --- the work area ends exactly at the dock edge ----------------------------
+# A bottom dock must meet the work area's bottom, a left dock its left edge.
+# Reserving one thickness but placing the dock elsewhere leaves maximized
+# windows under it. Both numbers come from the live windows, so this catches a
+# mismatch between the strut and the reserved thickness.
+work_x=$(echo "$workarea" | awk '{print $1}')
 work_y=$(echo "$workarea" | awk '{print $2}')
-dock_geometry=$(xwininfo -root -tree 2>/dev/null | awk '/"maverick dock"/ {print $NF; exit}')
-dock_y=$(echo "$dock_geometry" | awk -F'+' '{print $3}')
-[ -n "$dock_y" ] || fail "cannot read the dock's y coordinate from: $dock_geometry"
+work_width=$(echo "$workarea" | awk '{print $3}')
+dock_id=$(xwininfo -root -tree 2>/dev/null | awk '/"maverick dock"/ {print $1; exit}')
+[ -n "$dock_id" ] || fail "cannot find the dock window"
+dock_info=$(xwininfo -id "$dock_id")
+dock_x=$(echo "$dock_info" | awk '/Absolute upper-left X/{print $4}')
+dock_y=$(echo "$dock_info" | awk '/Absolute upper-left Y/{print $4}')
+dock_width=$(echo "$dock_info" | awk '/Width:/{print $2}')
+dock_map=$(echo "$dock_info" | awk '/Map State:/{print $3}')
 work_bottom=$((work_y + work_height))
-[ "$work_bottom" = "$dock_y" ] \
-    || fail "work area bottom ($work_y + $work_height = $work_bottom) does not meet the dock top ($dock_y)"
-echo "   work area bottom $work_bottom meets the dock top $dock_y"
+if [ "$dock_map" = "IsUnMapped" ]; then
+    # Empty bottom/left dock, or a top-integrated dock rendered by the bar.
+    echo "   no separate dock window; bar owns the reserved space"
+elif [ "$work_bottom" = "$dock_y" ]; then
+    echo "   work area bottom $work_bottom meets the bottom dock top $dock_y"
+elif [ "$work_x" = "$((dock_x + dock_width))" ]; then
+    echo "   work area left $work_x meets the left dock right edge $((dock_x + dock_width))"
+else
+    fail "work area ($work_x,$work_y ${work_width}x$work_height) does not meet dock ($dock_x,$dock_y ${dock_width}x$(echo "$dock_info" | awk '/Height:/{print $2}'))"
+fi
 
 # --- it manages a client ----------------------------------------------------
 echo "== mapping a client"

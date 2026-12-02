@@ -166,6 +166,11 @@ impl IconCache {
             return None;
         }
 
+        let key = (format!("#window{window}"), size);
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(cached.clone());
+        }
+
         let reply = x11
             .conn
             .get_property(
@@ -182,8 +187,14 @@ impl IconCache {
 
         let values: Vec<u32> = reply.value32()?.collect();
         let (width, height, pixels) = best_icon(&values, u32::from(size) * 2)?;
+        let raster = raster_from_argb(pixels, width, height, size);
 
-        Some(raster_from_argb(pixels, width, height, size))
+        if self.cache.len() > 256 {
+            self.cache.clear();
+        }
+        self.cache.insert(key, raster.clone());
+
+        Some(raster)
     }
 }
 

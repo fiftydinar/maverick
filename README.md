@@ -78,28 +78,33 @@ inner_gap = 6
 outer_gap = 6
 
 [bar]
-height = 28                   # logical pixels
-modules = ["start", "appmenu", "workspaces", "spacer", "clock", "spacer", "status", "tray"]
+height = 32                   # logical pixels
+modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "ethernet", "sound", "status", "caffeine", "tray", "clock"]
 
 [bar.module_options.clock]
 format = "%a %d %b %H:%M"     # any strftime format
 
-# The bottom dock: pinned applications and open windows, with icons.
+# `left`, `bottom`, or `top` (integrated in the bar between the spacers).
 [dock]
-height = 56
-icon_size = 40
+position = "top"
+height = 64
+icon_size = 46
 pinned = ["foot", "thunar", "firefox"]
 
 [decorations]
-title_height = 30
-corner_radius = 8
-buttons = ["minimize", "maximize", "close"]
+title_height = 34
+side = 7
+bottom = 7
+corner_radius = 9
+buttons = ["minimize", "maximize", "close", "pin"]
 ```
 
 Modules are listed by name and drawn in that order. Removing a name removes the
 module; `[plugins] disabled = [...]` turns one off without editing the order.
 A `spacer` is a flexible gap: one right-aligns what follows it, and two put the
-group between them (the clock here) in the exact centre of the bar.
+group between them in the exact centre of the bar. With `position = "top"` the
+`dock` module goes between the spacers, so the dock is centred and the clock
+lands on the right with the status group.
 
 The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
 weekday, date and time.
@@ -118,7 +123,7 @@ doing nothing.
 | `super+1` … `super+4` | workspace |
 | `super+ctrl+h/l/j/k` | resize the focused window |
 | `super` + right-drag | resize the window under the pointer from its nearest corner |
-| `super+f` | fullscreen |
+| `super+f` | fullscreen; covers the bar and dock until toggled off |
 | `super+r` | reload config |
 
 ## Theme
@@ -135,11 +140,13 @@ The palette keys are `bar_background`, `bar_foreground`, `menu_background`,
 the shipped palette.
 
 Shapes and geometry belong to the SVGs; colours a user may want to change belong
-to the palette. An asset refers to a palette colour with a token such as
-`fill="{{accent}}"` or `stroke="{{bar_foreground}}"`; `{{bar_alpha}}` and
-`{{menu_alpha}}` expand to the alpha of those backgrounds. A theme that wants
-its own artwork can use any SVG, and a palette override still recolours every
-token without editing the artwork.
+to the palette. Assets keep valid default colours so they also render in a
+browser or editor. At draw time Maverick injects palette rules for elements
+carrying classes such as `mv-fill-accent`, `mv-fill-bar-bg`,
+`mv-fill-bar-fg`, `mv-stroke-bar-fg`, `mv-fill-menu-bg`, and
+`mv-fill-border`. A theme that wants its own artwork can use those classes or,
+for compatibility, token placeholders such as `fill="{{accent}}"`; a palette
+override recolours either form without editing the artwork.
 
 Translucency is drawn by the WM only when a compositor owns `_NET_WM_CM_S0`.
 Without one, translucent colours are flattened to opaque: an alpha channel with
@@ -147,6 +154,29 @@ nothing behind it shows framebuffer garbage.
 
 **Blur is the compositor's job.** This WM makes its surfaces translucent; what
 blurs them is whatever compositor is running underneath.
+
+## Wallpaper
+
+The background is built in, not a plugin: it is drawn into the root pixmap and
+swapped when the workspace changes. Configuration lives under `[wallpaper]`,
+with `image`, `color` or a two-colour `gradient`, and GNOME's placement names:
+
+| `scaling` | behaviour |
+|---|---|
+| `none` | native pixels, top-left, no scaling |
+| `scaled` | fit inside the output, preserving aspect ratio |
+| `stretched` | fill the output, ignoring aspect ratio |
+| `zoom` | cover the output, preserving aspect ratio and cropping |
+| `centered` | native pixels centred |
+| `spanned` | one image across the union of all outputs |
+| `mosaic` | tile the image at its native size |
+
+Images are PNG, JPEG or WebP. `scaling_range` is `all` (one scaling for every wallpaper) or `per-wallpaper`
+(each override can name its own). Overrides are keyed by RandR output name and
+by 1-based workspace number; `[wallpaper.workspace_outputs."2"."DP-1"]` is the
+most specific. `primary` is accepted as an output key for the primary monitor.
+Workspace changes re-render the background; output changes and config reload
+do too.
 
 ## Documentation
 
@@ -158,11 +188,14 @@ blurs them is whatever compositor is running underneath.
 | | |
 |---|---|
 | stacking and tiling | per workspace, `super+space` toggles |
-| top bar | one per output, at that output's own scale |
-| bottom dock | one per output; pinned and running applications, click to focus or minimize |
-| decorations | SVG titlebar, rounded corners, configurable height and buttons |
+| top bar | one per output, at that output's own scale; the clock opens a month calendar |
+| wallpaper | per output and per workspace, with image, gradient or solid colour |
+| dock | per output, dynamic length, hidden when empty; `position = "left"`, `"bottom"` or integrated `"top"`; window-count badges and hover thumbnails for multi-window apps |
+| decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
-| status icons | Wi-Fi and Bluetooth; clicking Bluetooth toggles the rfkill switch |
+| status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |
+| sound | default sink volume and mute, click to toggle mute |
+| caffeine | keeps the X screen saver and DPMS awake until toggled off |
 | system tray | StatusNotifierItem over D-Bus, optional |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
@@ -171,6 +204,8 @@ blurs them is whatever compositor is running underneath.
 The session test in CI starts Xvfb, runs the WM against it, and asserts that it
 owns the display, maps its surfaces, reserves stride in `_NET_WORKAREA`, and
 reparents a client into a frame with `WM_STATE` and `_NET_FRAME_EXTENTS` set.
+The performance harness is `tests/bench-session.sh`; its methodology and latest
+numbers are in [`PERFORMANCE.md`](PERFORMANCE.md).
 
 ## Licence
 

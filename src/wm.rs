@@ -68,6 +68,18 @@ pub struct Wm {
     /// Last time a resize drag repainted its decoration, so the title bar
     /// follows without a full upload on every motion event.
     last_drag_redraw: Option<Instant>,
+    /// Whether the WM currently owns the keyboard for the launcher.
+    launcher_grabbed: bool,
+    /// Click pulse on a decoration button.
+    decor_flash: Option<(Window, (i32, i32), Instant)>,
+    /// Root background, per output and workspace.
+    wallpaper: crate::wallpaper::WallpaperState,
+    caffeine: crate::caffeine::Caffeine,
+    /// Geometry changed during this event batch; arrange once after it drains.
+    arrange_pending: bool,
+    /// Windows whose stored geometry was changed outside `apply_placement`, so
+    /// the unchanged-rect fast path must not skip their next configure.
+    placement_dirty: std::collections::HashSet<Window>,
 }
 
 struct Drag {
@@ -255,6 +267,12 @@ impl Wm {
             struts: Struts::default(),
             drag: None,
             last_drag_redraw: None,
+            launcher_grabbed: false,
+            decor_flash: None,
+            wallpaper: crate::wallpaper::WallpaperState::default(),
+            caffeine: crate::caffeine::Caffeine::default(),
+            arrange_pending: false,
+            placement_dirty: std::collections::HashSet::new(),
         };
 
         wm.announce();
@@ -280,8 +298,68 @@ impl Wm {
 
         wm.scan_existing()?;
         wm.update_work_area()?;
+        wm.apply_wallpaper();
 
         Ok(wm)
+    }
+
+    /// A launcher is an override-redirect window, so it never takes focus from
+    /// the application. Grab the keyboard while it is open instead: typing then
+    /// reaches the search field even when a client has focus.
+    fn sync_launcher_grab(&mut self) {
+        let open = self.bars.iter().any(Bar::launcher_open);
+        if open == self.launcher_grabbed {
+            return;
+        }
+
+        if open {
+            let grabbed = self
+                .x11
+                .conn
+                .grab_keyboard(
+                    false,
+                    self.x11.root,
+                    x11rb::CURRENT_TIME,
+                    x11rb::protocol::xproto::GrabMode::ASYNC,
+                    x11rb::protocol::xproto::GrabMode::ASYNC,
+                )
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS);
+
+            if grabbed {
+                self.launcher_grabbed = true;
+            } else {
+                tracing::warn!("cannot grab the keyboard for the launcher");
+            }
+        } else {
+            let _ = self.x11.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            self.launcher_grabbed = false;
+        }
+
+        self.x11.flush();
+    }
+
+    pub fn activate_dock_window(&mut self, window: Window) {
+        self.focus_or_minimize(window);
+    }
+
+    pub fn toggle_caffeine(&mut self) -> Result<()> {
+        self.caffeine.toggle(&self.x11)?;
+        self.redraw_bar()?;
+        self.x11.flush();
+        Ok(())
+    }
+
+    fn apply_wallpaper(&mut self) {
+        if let Err(err) = self.wallpaper.apply(
+            &self.x11,
+            &self.config.wallpaper,
+            self.current_workspace,
+            &self.outputs,
+        ) {
+            tracing::warn!(%err, "cannot draw the wallpaper");
+        }
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -298,6 +376,23 @@ impl Wm {
                 }
             }
 
+            // A client sends one EWMH message per axis, so a single maximise
+            // arrives as two state changes. Arranging after the event batch
+            // coalesces them instead of running the whole layout twice.
+            if self.arrange_pending {
+                self.arrange_pending = false;
+                self.arrange_current();
+            }
+
+            if let Some((window, _, started)) = self.decor_flash {
+                if started.elapsed() < Duration::from_millis(360) {
+                    self.redraw_decoration(window);
+                } else {
+                    self.decor_flash = None;
+                    self.redraw_decoration(window);
+                }
+            }
+
             let mut bars = std::mem::take(&mut self.bars);
             for bar in &mut bars {
                 if let Err(err) = bar.tick(self) {
@@ -305,6 +400,8 @@ impl Wm {
                 }
             }
             self.bars = bars;
+
+            self.sync_launcher_grab();
 
             let mut docks = std::mem::take(&mut self.docks);
             for dock in &mut docks {
@@ -327,8 +424,17 @@ impl Wm {
                 revents: 0,
             };
 
+            // Wake for a sync deadline instead of sleeping through it until the
+            // next clock tick; otherwise the fallback above only fires after the
+            // one-second poll timeout, which is the stall it exists to avoid.
+            let waiting_sync = self.sync.values().any(|state| state.waiting);
+            let decor_animating = self
+                .decor_flash
+                .is_some_and(|(_, _, started)| started.elapsed() < Duration::from_millis(360));
             let timeout = if self.bars.iter().any(Bar::animation_active)
                 || self.docks.iter().any(Dock::animation_active)
+                || waiting_sync
+                || decor_animating
             {
                 16
             } else {
@@ -1024,7 +1130,27 @@ impl Wm {
             &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
         );
 
+        self.restack_above();
         self.update_client_list();
+    }
+
+    /// Pinned clients stay above ordinary focus raises.
+    fn restack_above(&mut self) {
+        let mut windows: Vec<(u64, Window)> = self
+            .clients
+            .iter()
+            .filter(|client| (client.above || client.fullscreen) && !client.hidden)
+            .filter(|client| client.kind != Kind::Dock)
+            .map(|client| (client.stack, client.outer()))
+            .collect();
+        windows.sort_by_key(|(stack, _)| *stack);
+
+        for (_, window) in windows {
+            let _ = self.x11.conn.configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            );
+        }
     }
 
     fn next_stack(&mut self) -> u64 {
@@ -1085,13 +1211,14 @@ impl Wm {
         // manage, and each output has its own.
         let top = self.struts.top + u32::from(self.bar_reserved_top(output_index));
         let bottom = self.struts.bottom + u32::from(self.dock_reserved_bottom(output_index));
+        let left = self.struts.left + u32::from(self.dock_reserved_left(output_index));
 
         Rect {
-            x: output.x + self.struts.left as i16,
+            x: output.x + left as i16,
             y: output.y + top as i16,
             width: output
                 .width
-                .saturating_sub((self.struts.left + self.struts.right) as u16),
+                .saturating_sub((left + self.struts.right) as u16),
             height: output.height.saturating_sub((top + bottom) as u16),
         }
     }
@@ -1185,12 +1312,20 @@ impl Wm {
             .map_or(0, |bar| bar.reserved_top())
     }
 
-    /// Height the dock on `output_index` reserves at the bottom.
+    /// Thickness the dock on `output_index` reserves at the bottom.
     fn dock_reserved_bottom(&self, output_index: usize) -> u16 {
         self.docks
             .iter()
             .find(|dock| dock.output_index() == output_index)
-            .map_or(0, |dock| dock.reserved())
+            .map_or(0, Dock::reserved_bottom)
+    }
+
+    /// Thickness the dock on `output_index` reserves at the left edge.
+    fn dock_reserved_left(&self, output_index: usize) -> u16 {
+        self.docks
+            .iter()
+            .find(|dock| dock.output_index() == output_index)
+            .map_or(0, Dock::reserved_left)
     }
 
     fn work_area(&self) -> Rect {
@@ -1227,12 +1362,29 @@ impl Wm {
         };
 
         let scale = self.clients[index].decoration_scale;
-        let metrics = self.metrics().scaled(scale);
-        let (offset_x, offset_y) = metrics.client_offset();
-
+        // A CSD client has no frame: adding the decoration metrics to its
+        // requested size made every restore grow by a title bar and pushed it
+        // against the top of the work area.
+        let metrics = if self.clients[index].frame.is_some() {
+            self.metrics().scaled(scale)
+        } else {
+            DecorMetrics {
+                title_height: 0,
+                side: 0,
+                bottom: 0,
+                radius: 0,
+            }
+        };
         let fullscreen = self.clients[index].fullscreen;
         let maximized_horz = self.clients[index].maximized_horz;
         let maximized_vert = self.clients[index].maximized_vert;
+        // Fullscreen puts the client over the whole frame, including the title
+        // strip, so nothing but the application is visible.
+        let (offset_x, offset_y) = if fullscreen {
+            (0, 0)
+        } else {
+            metrics.client_offset()
+        };
 
         // Fullscreen takes the whole output; maximized takes the work area, so
         // the bar and any panel stay visible. An axis that is maximised while
@@ -1240,7 +1392,7 @@ impl Wm {
         // the client inside it is smaller by the decoration metrics, otherwise
         // the frame would grow past the work area by its title bar.
         let mut rect = if fullscreen {
-            self.full_output_rect(scale)
+            self.full_output_rect(self.clients[index].x, self.clients[index].y)
         } else {
             placement.rect
         };
@@ -1257,44 +1409,89 @@ impl Wm {
             }
         }
 
-        let maximized_or_fullscreen = fullscreen || maximized_horz || maximized_vert;
-        let (width, height, frame_width, frame_height) = if maximized_or_fullscreen {
-            let width = rect
-                .width
+        // Per axis: a maximised/fullscreen axis has the work-area rectangle as
+        // the frame, while the other axis keeps the client size the placement
+        // carried. Converting the whole rect at once shrank the non-maximised
+        // axis by its decoration every time one EWMH axis arrived alone.
+        let frame_axis = fullscreen || maximized_horz;
+        let vert_axis = fullscreen || maximized_vert;
+
+        let mut width = if fullscreen {
+            rect.width
+        } else if maximized_horz {
+            rect.width
                 .saturating_sub(metrics.side.saturating_mul(2))
-                .max(1);
-            let height = rect
-                .height
-                .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
-                .max(1);
-            (width, height, rect.width, rect.height)
+                .max(1)
         } else {
-            let mut width = rect.width;
-            let mut height = rect.height;
+            rect.width
+        };
+        let mut height = if fullscreen {
+            rect.height
+        } else if maximized_vert {
+            rect.height
+                .saturating_sub(metrics.title_height.saturating_add(metrics.bottom))
+                .max(1)
+        } else {
+            rect.height
+        };
+
+        if !fullscreen && !maximized_horz && !maximized_vert {
             (width, height) = {
                 let hints = self.clients[index].hints;
                 let (w, h) = hints.apply(u32::from(width), u32::from(height));
                 (w as u16, h as u16)
             };
-            let (frame_width, frame_height) = metrics.frame_size(width, height);
-            (width, height, frame_width, frame_height)
+        }
+
+        let frame_width = if frame_axis {
+            rect.width
+        } else {
+            width.saturating_add(metrics.side.saturating_mul(2))
+        };
+        let frame_height = if vert_axis {
+            rect.height
+        } else {
+            height
+                .saturating_add(metrics.title_height)
+                .saturating_add(metrics.bottom)
         };
 
-        if !maximized_or_fullscreen {
-            // The placement rect is a frame position; clamp it so a window that
-            // asks for a size filling the work area cannot hang below the dock
-            // by the height of its own decoration.
-            let area = self.work_area_for(rect.x, rect.y);
+        // The placement rect is a frame position; clamp the axes the window is
+        // allowed to move on so it cannot hang below the dock by the height of
+        // its own decoration.
+        let area = self.work_area_for(rect.x, rect.y);
+        if !frame_axis {
             let max_x = area.right() - i32::from(frame_width);
-            let max_y = area.bottom() - i32::from(frame_height);
             rect.x =
                 i32::from(rect.x).clamp(i32::from(area.x), max_x.max(i32::from(area.x))) as i16;
+        }
+        if !vert_axis {
+            let max_y = area.bottom() - i32::from(frame_height);
             rect.y =
                 i32::from(rect.y).clamp(i32::from(area.y), max_y.max(i32::from(area.y))) as i16;
         }
 
+        // Most of a layout pass is windows that did not move. Configuring and
+        // re-rasterising their decorations for an unchanged rect was the bulk
+        // of a maximise when several windows were open.
+        let client = &self.clients[index];
+        if !self.placement_dirty.remove(&placement.window)
+            && client.x == rect.x
+            && client.y == rect.y
+            && client.width == width
+            && client.height == height
+        {
+            return;
+        }
+
         let outer = self.clients[index].outer();
         let client = self.clients[index].window;
+
+        // The frame is positioned now even when the client answers asynchronously;
+        // without this, a client with a sync counter kept the old x/y in the WM's
+        // model and a later restore saved the wrong place.
+        self.clients[index].x = rect.x;
+        self.clients[index].y = rect.y;
 
         // Ask the client to finish drawing before the resize lands. The frame is
         // moved first so the client's own configure arrives at the new position,
@@ -1305,6 +1502,12 @@ impl Wm {
             .get_cardinals(client, self.x11.atoms.net_wm_sync_request_counter)
             .is_some();
 
+        // Maximise/fullscreen is a discrete command, not a live resize: waiting
+        // for the client's sync counter here lets a slow client hold the window
+        // at its old size for the whole fallback. Apply the geometry at once;
+        // interactive resize and ordinary layout still use the handshake.
+        let supports_sync = supports_sync && !fullscreen && !maximized_horz && !maximized_vert;
+
         if supports_sync {
             let state = self.sync.entry(client).or_default();
             let requested = crate::sync::Geometry {
@@ -1313,6 +1516,23 @@ impl Wm {
                 width,
                 height,
             };
+
+            // A burst of geometry changes (maximise arrives as one message per
+            // axis) must not queue a new sync request while one is already
+            // outstanding. Keep only the latest geometry and let the current
+            // alarm deliver it.
+            if state.waiting {
+                state.pending = Some(requested);
+                let _ = self.x11.conn.configure_window(
+                    outer,
+                    &ConfigureWindowAux::new()
+                        .x(i32::from(rect.x))
+                        .y(i32::from(rect.y))
+                        .width(u32::from(frame_width))
+                        .height(u32::from(frame_height)),
+                );
+                return;
+            }
 
             if state.request(&self.x11, client, requested) {
                 let _ = self.x11.conn.configure_window(
@@ -1355,11 +1575,12 @@ impl Wm {
         self.redraw_decoration(placement.window);
     }
 
-    fn full_output_rect(&self, _scale: f64) -> Rect {
+    fn full_output_rect(&self, x: i16, y: i16) -> Rect {
         let output = self
             .outputs
             .iter()
-            .find(|output| output.primary)
+            .find(|output| output.contains(i32::from(x), i32::from(y)))
+            .or_else(|| self.outputs.iter().find(|output| output.primary))
             .or_else(|| self.outputs.first());
 
         match output {
@@ -1476,6 +1697,9 @@ impl Wm {
         if client.maximized_vert {
             states.push(atoms.net_wm_state_maximized_vert);
         }
+        if client.above {
+            states.push(atoms.net_wm_state_above);
+        }
         if client.hidden {
             states.push(atoms.net_wm_state_hidden);
         }
@@ -1486,6 +1710,27 @@ impl Wm {
             AtomEnum::ATOM.into(),
             &states,
         );
+    }
+
+    /// Toggle the far-left pin: keep this window above ordinary windows.
+    fn toggle_always_on_top(&mut self, window: Window) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+
+        let above = !self.clients[index].above;
+        self.clients[index].above = above;
+        self.write_net_wm_state(index);
+
+        if above {
+            self.raise(window);
+        }
+        self.redraw_decoration(window);
+        self.x11.flush();
     }
 
     /// A title-bar click on the maximise button: toggle both axes together.
@@ -1515,11 +1760,13 @@ impl Wm {
                 Some((client.x, client.y, client.width, client.height));
         } else if !is_maximized {
             if let Some((x, y, width, height)) = self.clients[index].maximize_restore.take() {
+                let window = self.clients[index].window;
                 let client = &mut self.clients[index];
                 client.x = x;
                 client.y = y;
                 client.width = width;
                 client.height = height;
+                self.placement_dirty.insert(window);
             }
         }
 
@@ -1527,7 +1774,7 @@ impl Wm {
         self.clients[index].maximized_vert = vert;
         self.write_net_wm_state(index);
 
-        self.arrange_current();
+        self.arrange_pending = true;
         self.x11.flush();
     }
 
@@ -1566,6 +1813,10 @@ impl Wm {
     /// Recompute and repaint every dock.
     fn refresh_dock(&mut self) {
         let mut docks = std::mem::take(&mut self.docks);
+        let before: u16 = docks
+            .iter()
+            .map(|dock| dock.reserved_bottom() + dock.reserved_left())
+            .sum();
 
         for dock in &mut docks {
             dock.rebuild(&self.config.dock, self);
@@ -1574,7 +1825,27 @@ impl Wm {
             }
         }
 
+        let after: u16 = docks
+            .iter()
+            .map(|dock| dock.reserved_bottom() + dock.reserved_left())
+            .sum();
         self.docks = docks;
+
+        if before != after {
+            // An empty dock is hidden and reserves nothing; when the first
+            // window or pin appears, windows have to move above it again.
+            if let Err(err) = self.update_work_area() {
+                tracing::warn!(%err, "cannot update the work area after a dock change");
+            }
+            self.arrange_current();
+        }
+
+        if self.config.dock.enabled
+            && self.config.dock.position == crate::config::DockPosition::Top
+            && let Err(err) = self.redraw_bar()
+        {
+            tracing::warn!(%err, "cannot redraw the integrated dock");
+        }
     }
 
     /// Repaint every bar.
@@ -1612,6 +1883,17 @@ impl Wm {
         let buttons = self.config.decorations.buttons.clone();
         let show_title = self.config.decorations.show_title;
         let font_size = (self.config.bar.font_size * 1.15).max(8.0);
+        let flash = self
+            .decor_flash
+            .filter(|(target, _, _)| *target == window)
+            .map(|(_, point, started)| {
+                (
+                    point.0,
+                    point.1,
+                    (started.elapsed().as_secs_f32() / Duration::from_millis(360).as_secs_f32())
+                        .clamp(0.0, 1.0),
+                )
+            });
 
         let client = client.clone();
 
@@ -1625,6 +1907,8 @@ impl Wm {
             buttons: &buttons,
             show_title,
             font_size,
+            scale,
+            flash,
         };
 
         if let Err(err) = decor::draw_frame(&self.x11, &mut self.theme, &self.text, spec) {
@@ -1775,21 +2059,37 @@ impl Wm {
                         }
                     }
                     _ => {
-                        if wants_x {
-                            aux = aux.x(i32::from(event.x));
-                        }
-                        if wants_y {
-                            aux = aux.y(i32::from(event.y));
-                        }
-
                         let area = client
                             .map(|client| self.work_area_for(client.x, client.y))
                             .unwrap_or_else(|| self.work_area());
+                        let width = if wants_width {
+                            event.width.min(area.width.max(1))
+                        } else {
+                            client.map_or(area.width, |client| client.width)
+                        };
+                        let height = if wants_height {
+                            event.height.min(area.height.max(1))
+                        } else {
+                            client.map_or(area.height, |client| client.height)
+                        };
+
+                        if wants_x {
+                            let max_x = area.right() - i32::from(width);
+                            let x = i32::from(event.x)
+                                .clamp(i32::from(area.x), max_x.max(i32::from(area.x)));
+                            aux = aux.x(x);
+                        }
+                        if wants_y {
+                            let max_y = area.bottom() - i32::from(height);
+                            let y = i32::from(event.y)
+                                .clamp(i32::from(area.y), max_y.max(i32::from(area.y)));
+                            aux = aux.y(y);
+                        }
                         if wants_width {
-                            aux = aux.width(u32::from(event.width.min(area.width.max(1))));
+                            aux = aux.width(u32::from(width));
                         }
                         if wants_height {
-                            aux = aux.height(u32::from(event.height.min(area.height.max(1))));
+                            aux = aux.height(u32::from(height));
                         }
                     }
                 }
@@ -1833,6 +2133,27 @@ impl Wm {
                 }
             }
             Event::MotionNotify(event) => {
+                if self.drag.is_none()
+                    && let Some(index) = self
+                        .bars
+                        .iter()
+                        .position(|bar| bar.handles_pointer(event.event))
+                {
+                    let mut bar = self.bars.remove(index);
+                    let result = bar.pointer_motion(
+                        self,
+                        event.event,
+                        i32::from(event.event_x),
+                        i32::from(event.event_y),
+                    );
+                    self.bars.insert(index, bar);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "dock thumbnail hover failed");
+                    }
+                    self.x11.flush();
+                    return Ok(());
+                }
+
                 // Pointer motion over the launcher moves the highlight. A drag
                 // cannot be active at the same time as the launcher, because
                 // opening it is a click on the bar.
@@ -1855,6 +2176,18 @@ impl Wm {
                 self.handle_motion(event);
             }
             Event::LeaveNotify(event) => {
+                if let Some(index) = self
+                    .bars
+                    .iter()
+                    .position(|bar| bar.handles_pointer(event.event))
+                {
+                    let mut bar = self.bars.remove(index);
+                    bar.pointer_leave(self, event.event, event.root_x, event.root_y);
+                    self.bars.insert(index, bar);
+                    self.x11.flush();
+                    return Ok(());
+                }
+
                 if let Some(index) = self
                     .bars
                     .iter()
@@ -1894,9 +2227,16 @@ impl Wm {
                 }
             }
             Event::Expose(event) => {
-                if self.bars.iter().any(|bar| bar.contains(event.window)) {
-                    self.redraw_bar()?;
-                    return Ok(());
+                if let Some(index) = self.bars.iter().position(|bar| bar.contains(event.window)) {
+                    let mut bar = self.bars.remove(index);
+                    let result = bar.expose(self, event.window);
+                    self.bars.insert(index, bar);
+
+                    match result {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
 
                 if let Some(client) = self
@@ -1989,6 +2329,15 @@ impl Wm {
                         self.clients[index].width = event.width;
                         self.clients[index].height = event.height;
                         self.redraw_decoration(event.window);
+                    } else {
+                        // A CSD client has no frame, so its own configure
+                        // request is the only record of where it moved. Without
+                        // this, maximizing saved the stale position and restore
+                        // sent the window back there.
+                        self.clients[index].x = event.x;
+                        self.clients[index].y = event.y;
+                        self.clients[index].width = event.width;
+                        self.clients[index].height = event.height;
                     }
                 }
             }
@@ -2046,10 +2395,12 @@ impl Wm {
     }
 
     /// A client that never answers a sync request must not keep its old size
-    /// forever. The pending geometry is applied after a second, which is the
-    /// trade the protocol leaves us: a possible tear instead of a stuck window.
+    /// forever. Flash Player publishes a sync counter but can ignore the request
+    /// for seconds; waiting a full second, once per resize pass, is what made a
+    /// maximise look stuck. A normally responsive client answers within a frame,
+    /// so a short fallback is a tear at worst, never a frozen window.
     fn expire_sync(&mut self) {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
         let expired: Vec<(Window, crate::sync::Geometry)> = self
             .sync
@@ -2072,7 +2423,12 @@ impl Wm {
         // Escape closes the application menu. The launcher already consumes it
         // through its own input handler, so this only runs when the cascade is
         // what is open.
-        if keycode == 9 && self.bars.iter().any(|bar| bar.popup_open()) {
+        if keycode == 9
+            && self
+                .bars
+                .iter()
+                .any(|bar| bar.popup_open() || bar.calendar_open())
+        {
             let mut bars = std::mem::take(&mut self.bars);
 
             for bar in &mut bars {
@@ -2206,6 +2562,7 @@ impl Wm {
                     let _ = self.grab_keys();
                     let _ = self.grab_buttons();
                     self.arrange_current();
+                    self.apply_wallpaper();
                 }
             }
             Action::Quit => {
@@ -2254,6 +2611,7 @@ impl Wm {
         self.arrange_current();
         self.focus_next();
         let _ = self.redraw_bar();
+        self.apply_wallpaper();
         self.x11.flush();
     }
 
@@ -2280,6 +2638,8 @@ impl Wm {
                 self.clients[index].y = y;
                 self.clients[index].width = w;
                 self.clients[index].height = h;
+                let window = self.clients[index].window;
+                self.placement_dirty.insert(window);
             }
             [0u32, self.x11.atoms.net_wm_state_fullscreen, 0, 1, 0]
         };
@@ -2290,6 +2650,10 @@ impl Wm {
 
         self.write_net_wm_state(index);
         self.arrange_current();
+        if fullscreen {
+            // A fullscreen frame must cover the bar and dock as well.
+            self.raise(window);
+        }
         self.x11.flush();
     }
 
@@ -2371,6 +2735,8 @@ impl Wm {
 
         self.clients[index].width = width.clamp(min_width, max_width).max(1) as u16;
         self.clients[index].height = height.clamp(min_height, max_height).max(1) as u16;
+        let window = self.clients[index].window;
+        self.placement_dirty.insert(window);
 
         self.arrange_current();
         self.redraw_decoration(window);
@@ -2490,8 +2856,12 @@ impl Wm {
         }
 
         // A click on a client, the desktop or anything else dismisses an open
-        // application menu: the menu is modal to the pointer by convention.
-        if self.bars.iter().any(|bar| bar.popup_open()) {
+        // menu or calendar: both are modal to the pointer by convention.
+        if self
+            .bars
+            .iter()
+            .any(|bar| bar.popup_open() || bar.calendar_open())
+        {
             let mut bars = std::mem::take(&mut self.bars);
 
             for bar in &mut bars {
@@ -2548,6 +2918,11 @@ impl Wm {
             );
 
             if let Some(button) = button {
+                self.decor_flash = Some((
+                    window,
+                    (i32::from(event.event_x), i32::from(event.event_y)),
+                    Instant::now(),
+                ));
                 self.focus_window(window);
                 match button {
                     Button::Close => {
@@ -2555,6 +2930,7 @@ impl Wm {
                     }
                     Button::Minimize => self.minimize_window(window),
                     Button::Maximize => self.toggle_maximize(window),
+                    Button::Pin => self.toggle_always_on_top(window),
                 }
                 self.x11.flush();
                 return;
@@ -2569,7 +2945,7 @@ impl Wm {
         if event.detail == 1 && framed && movable {
             let (frame_width, frame_height) =
                 metrics.frame_size(self.clients[index].width, self.clients[index].height);
-            let grip = (6.0 * scale).round().max(4.0) as i32;
+            let grip = (10.0 * scale).round().max(8.0) as i32;
             let (offset_x, offset_y) = metrics.client_offset();
             let x = i32::from(event.event_x) + if on_frame { 0 } else { i32::from(offset_x) };
             let y = i32::from(event.event_y) + if on_frame { 0 } else { i32::from(offset_y) };
@@ -2879,12 +3255,13 @@ impl Wm {
 
         let (start_x, start_y, _, _) = drag.start_geometry;
         let window = drag.window;
+        let mode = drag.mode;
 
         let Some(index) = self.clients.iter().position(|c| c.window == window) else {
             return;
         };
 
-        match drag.mode {
+        match mode {
             DragMode::Move => {
                 // Keep the whole frame inside the work area: dragging a window
                 // must not let it slip under the bar or the dock.
@@ -3137,11 +3514,24 @@ impl Wm {
 
         self.update_struts();
         self.arrange_current();
+        self.apply_wallpaper();
         self.x11.flush();
     }
 
     /// Map of everything a bar module needs to know, without borrowing the WM.
-    pub fn bar_context(&self) -> BarContext {
+    pub fn bar_context(&self, output_index: usize) -> BarContext {
+        let integrated_dock = self.config.dock.enabled
+            && self.config.dock.position == crate::config::DockPosition::Top;
+        let dock_items = if integrated_dock {
+            self.docks
+                .iter()
+                .find(|dock| dock.output_index() == output_index)
+                .map(|dock| dock.items().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         BarContext {
             workspaces: self.workspaces.len(),
             current_workspace: self.current_workspace,
@@ -3154,6 +3544,8 @@ impl Wm {
                     class: client.class.clone(),
                 }),
             layout: self.workspaces[self.current_workspace].mode,
+            caffeine: self.caffeine.enabled(),
+            dock_items,
         }
     }
 }
@@ -3166,6 +3558,8 @@ pub struct BarContext {
     #[allow(dead_code)]
     pub focused: Option<FocusInfo>,
     pub layout: LayoutMode,
+    pub caffeine: bool,
+    pub dock_items: Vec<crate::dock::Item>,
 }
 
 /// The focused client. Kept on the bar's context so a module can name the

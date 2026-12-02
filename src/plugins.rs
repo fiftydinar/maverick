@@ -65,9 +65,27 @@ pub const CATALOGUE: &[Plugin] = &[
         planned: false,
     },
     Plugin {
+        name: "ethernet",
+        slot: Slot::Bar,
+        description: "wired network presence and link state",
+        planned: false,
+    },
+    Plugin {
+        name: "sound",
+        slot: Slot::Bar,
+        description: "default sink volume; click to mute",
+        planned: false,
+    },
+    Plugin {
+        name: "caffeine",
+        slot: Slot::Bar,
+        description: "keep the screen and DPMS awake until clicked again",
+        planned: false,
+    },
+    Plugin {
         name: "dock",
         slot: Slot::Wm,
-        description: "bottom dock with pinned and running applications",
+        description: "bottom/left dock, or a dock integrated in the top bar",
         planned: false,
     },
     Plugin {
