@@ -18,9 +18,10 @@ is meant to sit in:
    (96 = 1x) is the convention shared by the phoenix, XLibre and yserver
    servers and by the patched GTK and Qt builds. The WM reads the same property,
    so a bar, a decoration and a client agree on what 1x means.
-3. **Everything painted is vector.** SVG is rasterised by the WM at the target
-   size and scale; text is rasterised the same way. No bitmap asset is ever
-   stretched, which is what makes fractional scales look right.
+3. **The desktop chrome is resolution-independent.** Theme SVGs are rasterised
+   at the target size and scale, and text is rasterised the same way. App and
+   tray icons can be PNG or client-published pixels; they are decoded and scaled
+   separately from the vector theme artwork.
 
 ## Visual direction
 
@@ -31,7 +32,7 @@ design goal, not an accident of the implementation. Launcher icons have a
 config switch (`[bar.module_options.launcher] icons`) because the typographic
 version is a valid variant of the same direction.
 
-## Layout
+## Repository map
 
 ```
 src/
@@ -54,7 +55,7 @@ src/
   wallpaper.rs  root background: per-output/workspace resolution and swap
 
   bar.rs        the bar window, its modules, and the launcher
-  popup.rs      the cascading menu the application menu opens
+  popup.rs      the shared cascade for application and context menus
   dock.rs       the dock, on its own edge or folded into a bar
   icons.rs      icon lookup: theme directories and _NET_WM_ICON
 
@@ -142,16 +143,7 @@ so focus-follows-mouse ignores them. Otherwise an ungrab with the cursor over
 the window underneath hands focus back to it and raises it over the window that
 was just moved.
 
-### Visual direction
-
-The intended look is a compact hybrid of MeeGo and Metro: flat surfaces, a
-dense edge bar, generous spacing between items, rounded hover pills, and a
-launcher that can put application icons on the left of each row. This is a
-design goal, not an accident of the implementation. Launcher icons have a
-config switch (`[bar.module_options.launcher] icons`) because the typographic
-version is a valid variant of the same direction.
-
-## Layout
+## Window arrangement
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through
 it, so the code that moves windows never branches on the mode:
@@ -199,8 +191,9 @@ rewritten widths so a click lands on what was drawn.
 rule for folding: **when both name the same edge, the bar draws the dock and no
 dock window is created.** Otherwise each reserves its own edge.
 
-A dock with its own window is one of three shapes, and only one of them is
-horizontal:
+A dock with its own window has one of three shapes, and only one is horizontal.
+`top` is drawn inside a top bar; without a top bar, a top-positioned dock has
+nowhere to draw.
 
 | position | shape | reserves |
 |---|---|---|
@@ -220,6 +213,16 @@ The work area subtracts the bar's own reservation plus every client strut plus
 the dock's reservation on whichever edge it occupies. Missing the dock's right
 edge would leave maximized windows running underneath it.
 
+Each dock item groups windows by desktop entry or window class. Its running
+indicators form a left-to-right row below the icon even when the dock itself is
+vertical; this uses the gap between icons rather than covering the app artwork.
+At four or more windows, the third marker becomes a plus and a badge shows the
+count. A context click opens the desktop actions and pin/close commands. The
+`Close Window...` picker is explicit, never opened by hover, and is positioned
+outside the dock: above a bottom dock, below a top dock, to the right of a left
+dock, or to the left of a right dock. Thumbnails are laid out left-to-right for
+top/bottom docks and top-to-bottom for left/right docks.
+
 ### The application menu
 
 Two surfaces, deliberately separate:
@@ -237,6 +240,11 @@ Only one cascade is ever open. Moving to a different row of a parent level
 replaces the levels to its right, which is what makes the cascade a path rather
 than a tree of windows. A click on a leaf reports the action; nothing in the WM
 knows what `New Window` means, which is the point of the protocol.
+
+Pointer motion highlights the row under the cursor with the same theme hover
+asset used by the bar. A launcher context menu pins the highlighted launcher
+item while it is open; clicks outside dismiss it without activating the row
+underneath.
 
 The model is owned by the bar, not by the module. A module is a renderer that
 reads a snapshot out of its context, and the popup needs the same tree that the
@@ -313,8 +321,10 @@ full-frame upload per motion event.
   `zbus`, and the properties that point at them are read by `x11rb`. Nothing
   links GTK, Qt or libdbus. `org.gtk.Menus` is a name on the bus, not a library,
   the same way `org.freedesktop.*` needs no freedesktop code.
-* **Rendering a tray item's menu ourselves.** A right click sends
-  `ContextMenu` and the item positions its own menu.
+* **Reimplementing a tray item's menu.** A published DBusMenu tree is rendered
+  by the shared cascade and its actions are sent back to the item. If the item
+  has no DBusMenu, a right click sends `ContextMenu` and the item positions its
+  own menu.
 
 ## Event loop
 

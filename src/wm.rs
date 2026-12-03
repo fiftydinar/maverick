@@ -3153,6 +3153,9 @@ impl Wm {
         if let Some(dock_index) = dock_index {
             if event.detail == 3 {
                 let output_index = self.docks[dock_index].output_index();
+                let dock_position = self.docks[dock_index].position();
+                let thumbnail_anchor =
+                    self.docks[dock_index].outside_edge_anchor((event.root_x, event.root_y));
                 if let Some((entry, pinned, windows)) = self.docks[dock_index]
                     .context_item(i32::from(event.event_x), i32::from(event.event_y))
                     && let Some(bar_index) = self
@@ -3167,6 +3170,8 @@ impl Wm {
                         pinned,
                         windows,
                         (event.root_x, event.root_y),
+                        dock_position,
+                        thumbnail_anchor,
                     );
                     self.bars.insert(bar_index, bar);
                     if let Err(err) = result {

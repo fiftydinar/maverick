@@ -117,8 +117,6 @@ pub struct ModuleCtx<'a> {
     pub height: i32,
     /// True for a left or right bar, where modules are stacked along y.
     pub vertical: bool,
-    /// The edge the bar is attached to, for indicators that point inwards.
-    pub position: DockPosition,
     pub clock: String,
     /// Which mouse button started the click, for modules that have more than
     /// one action per item.
@@ -215,7 +213,8 @@ struct DockContext {
     entry: crate::desktop::DesktopEntry,
     pinned: bool,
     windows: Vec<Window>,
-    anchor: (i16, i16),
+    thumbnail_anchor: (i16, i16),
+    position: DockPosition,
 }
 
 /// A short pulse at the last activated position in the bar.
@@ -622,6 +621,10 @@ impl Bar {
     pub fn handles_pointer(&self, window: Window) -> bool {
         window == self.window
             || self
+                .calendar
+                .as_ref()
+                .is_some_and(|calendar| calendar.contains(window))
+            || self
                 .thumbnails
                 .as_ref()
                 .is_some_and(|thumbnails| thumbnails.window == window)
@@ -629,6 +632,22 @@ impl Bar {
 
     /// Update the bar's hover pill and application-menu cascade.
     pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
+        if self
+            .calendar
+            .as_mut()
+            .is_some_and(|calendar| calendar.contains(window) && calendar.pointer_motion(x, y))
+        {
+            self.paint_calendar(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if self
+            .calendar
+            .as_ref()
+            .is_some_and(|calendar| calendar.contains(window))
+        {
+            return Ok(true);
+        }
         if self
             .thumbnails
             .as_ref()
@@ -718,6 +737,13 @@ impl Bar {
             .is_some_and(|thumbnails| thumbnails.window == window)
         {
             self.close_thumbnails(&wm.x11);
+        } else if self
+            .calendar
+            .as_mut()
+            .is_some_and(|calendar| calendar.contains(window) && calendar.pointer_leave())
+        {
+            let _ = self.paint_calendar(wm);
+            wm.x11.flush();
         }
     }
 
@@ -910,6 +936,23 @@ impl Bar {
         Ok(())
     }
 
+    fn dock_preview_anchor(&self, pointer: (i16, i16)) -> (i16, i16) {
+        let (x, y, width, height) = self.geometry;
+        match self.position {
+            DockPosition::Top => (
+                pointer.0,
+                i16::try_from(i32::from(y) + i32::from(height)).unwrap_or(i16::MAX),
+            ),
+            DockPosition::Bottom => (pointer.0, y),
+            DockPosition::Left => (
+                i16::try_from(i32::from(x) + i32::from(width)).unwrap_or(i16::MAX),
+                pointer.1,
+            ),
+            DockPosition::Right => (x, pointer.1),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn open_dock_context(
         &mut self,
         wm: &mut Wm,
@@ -917,6 +960,8 @@ impl Bar {
         pinned: bool,
         windows: Vec<Window>,
         anchor: (i16, i16),
+        position: DockPosition,
+        thumbnail_anchor: (i16, i16),
     ) -> Result<()> {
         let mut entries = vec![popup_item("Open", "dock.open")];
         for action in &entry.actions {
@@ -960,7 +1005,8 @@ impl Bar {
                     entry,
                     pinned,
                     windows,
-                    anchor,
+                    thumbnail_anchor,
+                    position,
                 });
                 self.paint_popup(wm)?;
                 wm.x11.flush();
@@ -1010,6 +1056,7 @@ impl Bar {
         wm: &mut Wm,
         windows: Vec<Window>,
         anchor: (i16, i16),
+        dock_position: DockPosition,
     ) -> Result<()> {
         let windows: Vec<(Window, String)> = windows
             .into_iter()
@@ -1023,10 +1070,11 @@ impl Bar {
                 (window, title)
             })
             .collect();
-        let placement = if i32::from(anchor.1) > wm.x11.height as i32 / 2 {
-            ThumbPlacement::Above
-        } else {
-            ThumbPlacement::Below
+        let placement = match dock_position {
+            DockPosition::Top => ThumbPlacement::Below,
+            DockPosition::Bottom => ThumbPlacement::Above,
+            DockPosition::Left => ThumbPlacement::Right,
+            DockPosition::Right => ThumbPlacement::Left,
         };
         self.close_thumbnails(&wm.x11);
         match ThumbPopup::open(
@@ -1176,7 +1224,12 @@ impl Bar {
                             popup.close(&wm.x11);
                             self.popup_source = None;
                             if let Some(context) = self.dock_context.take() {
-                                self.open_dock_close_picker(wm, context.windows, context.anchor)?;
+                                self.open_dock_close_picker(
+                                    wm,
+                                    context.windows,
+                                    context.thumbnail_anchor,
+                                    context.position,
+                                )?;
                             }
                             return Ok(());
                         }
@@ -1250,7 +1303,8 @@ impl Bar {
                                 let _ = self.open_dock_close_picker(
                                     wm,
                                     context.windows,
-                                    context.anchor,
+                                    context.thumbnail_anchor,
+                                    context.position,
                                 );
                             }
                             return true;
@@ -1551,6 +1605,8 @@ impl Bar {
                     item.pinned,
                     item.windows.clone(),
                     (pointer.0 as i16, pointer.1 as i16),
+                    self.position,
+                    self.dock_preview_anchor((pointer.0 as i16, pointer.1 as i16)),
                 )?;
             }
             return Ok(());
@@ -1574,7 +1630,6 @@ impl Bar {
                     self.height_px
                 }),
                 vertical: self.vertical(),
-                position: self.position,
                 clock,
                 tray_button: button,
                 pointer,
@@ -1950,7 +2005,6 @@ impl Bar {
             scale: self.scale,
             height: i32::from(if vertical { width } else { height }),
             vertical,
-            position: self.position,
             clock,
             tray_button: crate::tray::TrayClick::Activate,
             pointer: (0, 0),
@@ -3505,8 +3559,6 @@ impl Module for DockBarModule {
                     icon,
                     item.windows.len(),
                     item.focused,
-                    ctx.vertical,
-                    ctx.position == DockPosition::Right,
                     ctx.scale,
                     ctx.theme.indicator,
                     ctx.theme.indicator_inactive,
@@ -3705,6 +3757,7 @@ struct Calendar {
     year: i32,
     month: u32,
     scale: f64,
+    hover_button: Option<usize>,
     canvas: Option<Raster>,
     dirty: bool,
 }
@@ -3733,7 +3786,12 @@ impl Calendar {
                 .background_pixel(0)
                 .override_redirect(1)
                 .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
-                .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+                .event_mask(
+                    EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
+                ),
         )?;
 
         x11.set_string(window, x11.atoms.net_wm_name, "maverick calendar")?;
@@ -3747,6 +3805,7 @@ impl Calendar {
             year: now.tm_year + 1900,
             month: (now.tm_mon + 1).max(1) as u32,
             scale,
+            hover_button: None,
             canvas: None,
             dirty: true,
         })
@@ -3775,6 +3834,30 @@ impl Calendar {
             (i32::from(width) - pad - 2 * button, button),
             (i32::from(width) - pad - button, button),
         ]
+    }
+
+    fn pointer_motion(&mut self, x: i32, y: i32) -> bool {
+        let hover_button = if y >= 0 && y < self.header_height() {
+            self.header_buttons()
+                .iter()
+                .position(|(left, width)| x >= *left && x < *left + *width)
+        } else {
+            None
+        };
+        if hover_button == self.hover_button {
+            return false;
+        }
+        self.hover_button = hover_button;
+        self.dirty = true;
+        true
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        if self.hover_button.take().is_none() {
+            return false;
+        }
+        self.dirty = true;
+        true
     }
 
     /// A click in the header arrows moves a month or a year. `false` means the
@@ -3843,6 +3926,28 @@ impl Calendar {
         let px = 10.0 * self.scale as f32;
         let small = 9.0 * self.scale as f32;
         let cell_w = i32::from(width) / 7;
+
+        if let Some(index) = self.hover_button
+            && let Some((left, button_width)) = self.header_buttons().get(index).copied()
+        {
+            let top = (header_h - button_width) / 2;
+            let button_size = button_width.clamp(1, i32::from(u16::MAX)) as u16;
+            if theme.has_asset("hover")
+                && let Some(image) = theme.image("hover", button_size, button_size)
+            {
+                blit(&mut canvas, &image, left, top, 1.0);
+            } else {
+                fill_rounded_rect(
+                    &mut canvas,
+                    left,
+                    top,
+                    button_size,
+                    button_size,
+                    f32::from(button_size) / 2.0,
+                    theme.hover_background,
+                );
+            }
+        }
 
         let month = month_tm(self.year, self.month);
         let title = format_tm(&month, "%B %Y");
@@ -4020,6 +4125,8 @@ fn draw_calendar_day(
 pub(crate) enum ThumbPlacement {
     Below,
     Above,
+    Right,
+    Left,
 }
 
 pub(crate) struct ThumbPopup {
@@ -4046,6 +4153,7 @@ impl ThumbPopup {
         let padding = (8.0 * scale).round().max(4.0) as i32;
         let cell_w = thumb_w as i32 + padding * 2;
         let cell_h = thumb_h as i32 + label_h + padding * 2;
+        let vertical = matches!(placement, ThumbPlacement::Left | ThumbPlacement::Right);
 
         let mut previews = Vec::new();
         for (window, title) in windows {
@@ -4075,8 +4183,18 @@ impl ThumbPopup {
             return Ok(None);
         }
 
-        let width = (previews.len() as i32 * cell_w + padding * 2).max(1) as u16;
-        let height = (cell_h + padding * 2).max(1) as u16;
+        let width = if vertical {
+            cell_w + padding * 2
+        } else {
+            previews.len() as i32 * cell_w + padding * 2
+        }
+        .max(1) as u16;
+        let height = if vertical {
+            previews.len() as i32 * cell_h + padding * 2
+        } else {
+            cell_h + padding * 2
+        }
+        .max(1) as u16;
         let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
         let max_y = (i32::from(x11.height) - i32::from(height)).max(0);
         let (x, y) = match placement {
@@ -4087,6 +4205,14 @@ impl ThumbPopup {
             ThumbPlacement::Above => (
                 i32::from(anchor.0) - i32::from(width) / 2,
                 i32::from(anchor.1) - i32::from(height),
+            ),
+            ThumbPlacement::Right => (
+                i32::from(anchor.0),
+                i32::from(anchor.1) - i32::from(height) / 2,
+            ),
+            ThumbPlacement::Left => (
+                i32::from(anchor.0) - i32::from(width),
+                i32::from(anchor.1) - i32::from(height) / 2,
             ),
         };
         let x = x.clamp(0, max_x);
@@ -4122,9 +4248,10 @@ impl ThumbPopup {
         let label_px = (9.0 * scale) as f32;
 
         for (index, (target, image, title)) in previews.iter().enumerate() {
-            let cell_x = padding + index as i32 * cell_w;
+            let cell_x = padding + if vertical { 0 } else { index as i32 * cell_w };
+            let cell_y = padding + if vertical { index as i32 * cell_h } else { 0 };
             let image_x = cell_x + (cell_w - i32::from(image.width)) / 2;
-            let image_y = padding;
+            let image_y = cell_y + padding;
             blit(&mut canvas, image, image_x, image_y, 1.0);
 
             let label: String = if title.chars().count() > 22 {
@@ -4144,7 +4271,7 @@ impl ThumbPopup {
                 label_px,
                 theme.menu_foreground,
             );
-            slots.push((cell_x, padding, cell_w as u16, cell_h as u16, *target));
+            slots.push((cell_x, cell_y, cell_w as u16, cell_h as u16, *target));
         }
 
         x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
@@ -4828,6 +4955,7 @@ mod tests {
             year: 2026,
             month: 1,
             scale: 1.0,
+            hover_button: None,
             canvas: None,
             dirty: false,
         };
@@ -4839,6 +4967,30 @@ mod tests {
         calendar.next_month();
         assert_eq!((calendar.year, calendar.month), (2026, 2));
     }
+
+    #[test]
+    fn calendar_header_hover_tracks_and_clears_the_arrow_button() {
+        let mut calendar = Calendar {
+            window: 0,
+            geometry: (0, 0, 283, 250),
+            year: 2026,
+            month: 1,
+            scale: 1.0,
+            hover_button: None,
+            canvas: None,
+            dirty: false,
+        };
+        let (left, width) = calendar.header_buttons()[2];
+        let x = left + width / 2;
+        let y = calendar.header_height() / 2;
+
+        assert!(calendar.pointer_motion(x, y));
+        assert_eq!(calendar.hover_button, Some(2));
+        assert!(!calendar.pointer_motion(x, y));
+        assert!(calendar.pointer_leave());
+        assert_eq!(calendar.hover_button, None);
+    }
+
     #[test]
     fn calendar_month_lengths_include_leap_years() {
         assert_eq!(super::days_in_month(2024, 2), 29);

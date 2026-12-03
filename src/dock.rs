@@ -469,6 +469,27 @@ impl Dock {
         self.output_index
     }
 
+    pub fn position(&self) -> DockPosition {
+        self.position
+    }
+
+    /// Point on the dock's outside edge for placing the close-window picker.
+    pub fn outside_edge_anchor(&self, pointer: (i16, i16)) -> (i16, i16) {
+        let (x, y, width, height) = self.geometry;
+        match self.position {
+            DockPosition::Top => (
+                pointer.0,
+                i16::try_from(i32::from(y) + i32::from(height)).unwrap_or(i16::MAX),
+            ),
+            DockPosition::Bottom => (pointer.0, y),
+            DockPosition::Left => (
+                i16::try_from(i32::from(x) + i32::from(width)).unwrap_or(i16::MAX),
+                pointer.1,
+            ),
+            DockPosition::Right => (x, pointer.1),
+        }
+    }
+
     pub fn on_outputs_changed(&mut self, wm: &mut Wm) -> Result<()> {
         if self.output_index >= wm.outputs.len() {
             return Ok(());
@@ -704,8 +725,6 @@ impl Dock {
                     icon_px,
                     item.windows.len(),
                     item.focused,
-                    vertical,
-                    self.position == DockPosition::Right,
                     self.scale,
                     wm.theme.indicator,
                     wm.theme.indicator_inactive,
@@ -811,8 +830,6 @@ pub fn draw_window_indicators(
     icon: i32,
     count: usize,
     focused: bool,
-    vertical: bool,
-    right_side: bool,
     scale: f64,
     indicator: Rgba,
     inactive: Rgba,
@@ -833,51 +850,25 @@ pub fn draw_window_indicators(
     let colour = if focused { indicator } else { inactive };
 
     let edge = (2.0 * scale).round() as i32;
-    if vertical {
-        let total = markers as i32 * dot + (markers.saturating_sub(1) as i32) * gap;
-        let start_y = (top + icon - total - edge).max(top);
-        let dot_x = if right_side {
-            left + icon - dot - edge
-        } else {
-            left + edge
-        };
-        for index in 0..dots {
-            fill_squircle(
-                canvas,
-                dot_x,
-                start_y + index as i32 * (dot + gap),
-                dot as u16,
-                dot as u16,
-                colour,
-            );
-        }
-        if plus {
-            let centre_x = dot_x + dot / 2;
-            let centre_y = start_y + 2 * (dot + gap) + dot / 2;
-            draw_plus(canvas, centre_x, centre_y, dot, colour);
-        }
-    } else {
-        let total_width = markers as i32 * dot + (markers.saturating_sub(1) as i32) * gap;
-        let start_x = left + (icon - total_width) / 2;
-        // Keep the indicator row below the app image. In particular, the plus
-        // occupies the same third slot as a squircle and must not change row
-        // height or pull the whole row back over the icon.
-        let row_y = top + icon + edge / 2;
-        for index in 0..dots {
-            fill_squircle(
-                canvas,
-                start_x + index as i32 * (dot + gap),
-                row_y,
-                dot as u16,
-                dot as u16,
-                colour,
-            );
-        }
-        if plus {
-            let centre_x = start_x + 2 * (dot + gap) + dot / 2;
-            let centre_y = row_y + dot / 2;
-            draw_plus(canvas, centre_x, centre_y, dot, colour);
-        }
+    let total_width = markers as i32 * dot + (markers.saturating_sub(1) as i32) * gap;
+    let start_x = left + (icon - total_width) / 2;
+    // Keep indicators centred left-to-right below each app image. On a
+    // vertical dock, they sit in the gap before the next icon.
+    let row_y = top + icon + edge / 2;
+    for index in 0..dots {
+        fill_squircle(
+            canvas,
+            start_x + index as i32 * (dot + gap),
+            row_y,
+            dot as u16,
+            dot as u16,
+            colour,
+        );
+    }
+    if plus {
+        let centre_x = start_x + 2 * (dot + gap) + dot / 2;
+        let centre_y = row_y + dot / 2;
+        draw_plus(canvas, centre_x, centre_y, dot, colour);
     }
 
     if count >= 4 {

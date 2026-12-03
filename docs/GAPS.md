@@ -33,9 +33,10 @@ toplevel windows. See `gtk/gtkapplication-x11.c`,
 built from the `.desktop` file's `Actions=` key. Those applications get an empty
 `appmenu` module.
 
-A `.desktop` fallback — `New Window`, `New Private Window`, `Quit` from
-`Actions=` — is not implemented. It would give those applications a working
-menu, just not a `File` / `Edit` hierarchy.
+A `.desktop` fallback is not used to populate the top-level application menu.
+Those desktop actions are available from the launcher's and dock's context
+menus, but applications without a published menubar still have no `File` / `Edit`
+hierarchy in the bar.
 
 ### Applications with an in-window menubar only
 
@@ -53,8 +54,8 @@ went through the dead Unity registrar and was never replaced.
 Arrow keys, `Enter`, `Escape`, mnemonic characters and first-letter matching work
 while a cascade is open. The first key highlights the first row; `Right` or
 `Enter` opens a folder, `Left` closes a level, and `Enter` on a leaf invokes it.
-The mnemonic character is underlined, and moving the pointer across the top-level
-menu switches the open cascade.
+The mnemonic character is underlined, pointer motion highlights popup rows, and
+moving across the top-level menu switches the open cascade.
 
 ### The app menu as a separate surface
 

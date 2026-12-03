@@ -26,9 +26,10 @@ generous item spacing, rounded hover pills, a dense edge bar and an
 icon-forward launcher are deliberate. Launcher icons are optional so the same
 layout can stay purely typographic.
 
-**Everything painted is vector.** SVG is rasterised by the WM at the target
-size; text is rasterised the same way. Nothing is a stretched bitmap, which is
-what makes fractional scales look right instead of fuzzy.
+**The desktop chrome is resolution-independent.** Theme SVGs and text are
+rasterised at the output's target scale. Application icons may be SVG, PNG or
+client-published pixels; they are decoded and scaled for the dock rather than
+used as the bar's fixed-resolution artwork.
 
 **The system tray and the global menu bar speak D-Bus, and that dependency is
 optional.** Tray icons come from `org.kde.StatusNotifierItem`, which is what GTK3,
@@ -129,8 +130,15 @@ text is rotated so it stays readable without widening the bar. When the dock's
 `position` matches the bar's, the `dock` module draws it inside the bar and no
 separate dock window is created. Otherwise the dock keeps its own window:
 `bottom` is a horizontal strip, and `left`/`right` are centred vertical
-columns. Each surface reserves its thickness through `_NET_WM_STRUT_PARTIAL`,
-so maximized and tiled windows stop at it.
+columns. A `top` dock requires a top bar so it can be drawn inside it. Each
+surface reserves its thickness through `_NET_WM_STRUT_PARTIAL`, so maximized and
+tiled windows stop at it.
+
+Right-clicking a dock item opens its application actions and pin/close commands.
+For apps with multiple windows, `Close Window...` opens an explicit thumbnail
+picker outside the dock edge; thumbnails do not appear on ordinary hover. A
+running item shows one to three squircles for its windows, then two squircles, a
+plus, and a count badge for four or more.
 
 The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
 weekday, date and time.
@@ -264,13 +272,13 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 | wallpaper | per output and per workspace, with image, gradient or solid colour; separate login/lock overrides |
 | lock screen | PAM-authenticated X11 lock with the same theme and wallpaper |
 | power | idle lock, DPMS, lid/battery suspend, brightness, lock-before-sleep |
-| dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; window-count badges and hover thumbnails for multi-window apps |
+| dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; app actions, pin/close menus, explicit multi-window thumbnail picker, and window-count indicators |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |
 | status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |
 | sound | default sink volume and mute, click to toggle mute |
 | caffeine | keeps the X screen saver and DPMS awake until toggled off |
-| system tray | StatusNotifierItem and XEmbed, optional; attaches to an existing GNOME/KDE watcher when nested, reads Electron `IconThemePath` icons, and draws DBusMenu context menus |
+| system tray | optional StatusNotifierItem and XEmbed; the SNI host joins an existing shell watcher in nested sessions, reads private icon theme paths, and draws DBusMenu context menus |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
