@@ -52,6 +52,7 @@ pub enum TrayClick {
     Activate,
     SecondaryActivate,
     ContextMenu,
+    Scroll { delta: i32, horizontal: bool },
 }
 
 #[cfg(feature = "tray")]

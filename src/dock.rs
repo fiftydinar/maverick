@@ -24,6 +24,7 @@ use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
 };
 
+use crate::bar::{ThumbPlacement, ThumbPopup};
 use crate::client::{Client, Kind};
 use crate::config::{Dock as DockConfig, DockEntry, DockPosition};
 use crate::decor::blit;
@@ -85,6 +86,8 @@ pub struct Dock {
     /// Item under the pointer, for the rounded hover pill.
     hover: Option<usize>,
     click_flash: Option<ClickFlash>,
+    thumbnails: Option<ThumbPopup>,
+    thumb_item: Option<usize>,
     /// Kept across paints: the themed and `_NET_WM_ICON` rasters are the most
     /// expensive part of a dock repaint, and a focus change repaints the dock.
     icons: IconCache,
@@ -158,6 +161,8 @@ impl Dock {
             focused_class: None,
             hover: None,
             click_flash: None,
+            thumbnails: None,
+            thumb_item: None,
             icons: IconCache::new(),
         };
 
@@ -253,10 +258,24 @@ impl Dock {
 
     pub fn contains(&self, window: Window) -> bool {
         window == self.window
+            || self
+                .thumbnails
+                .as_ref()
+                .is_some_and(|thumbnails| thumbnails.window == window)
     }
 
     /// Show or move the rounded hover pill under the pointer.
-    pub fn pointer_motion(&mut self, wm: &mut Wm, x: i32, y: i32) -> Result<bool> {
+    pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            return Ok(true);
+        }
+        if window != self.window {
+            return Ok(false);
+        }
         let exact = self.slots.iter().position(|slot| {
             x >= slot.left
                 && x < slot.left + slot.width
@@ -283,22 +302,198 @@ impl Dock {
                 .map(|(index, _)| index)
         });
 
-        if hover == self.hover {
-            return Ok(false);
-        }
-        self.hover = hover;
-        self.paint(wm)?;
-        wm.x11.flush();
-        Ok(true)
+        let changed = if hover != self.hover {
+            self.hover = hover;
+            self.paint(wm)?;
+            wm.x11.flush();
+            true
+        } else {
+            false
+        };
+        self.sync_thumbnails(wm)?;
+        Ok(changed)
     }
 
-    pub fn pointer_leave(&mut self, wm: &mut Wm) -> Result<bool> {
-        if self.hover.take().is_none() {
-            return Ok(false);
+    pub fn pointer_leave(
+        &mut self,
+        wm: &mut Wm,
+        window: Window,
+        root_x: i16,
+        root_y: i16,
+    ) -> Result<bool> {
+        let point = (i32::from(root_x), i32::from(root_y));
+        let inside = |geometry: (i16, i16, u16, u16)| {
+            let (x, y, width, height) = geometry;
+            point.0 >= i32::from(x)
+                && point.0 < i32::from(x) + i32::from(width)
+                && point.1 >= i32::from(y)
+                && point.1 < i32::from(y) + i32::from(height)
+        };
+
+        let changed = if window == self.window {
+            if self
+                .thumbnails
+                .as_ref()
+                .is_some_and(|thumbnails| inside(thumbnails.geometry))
+            {
+                return Ok(false);
+            }
+            let had_hover = self.hover.take().is_some();
+            self.close_thumbnails(&wm.x11);
+            had_hover
+        } else if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+            && !inside(self.geometry)
+        {
+            self.close_thumbnails(&wm.x11);
+            true
+        } else {
+            false
+        };
+
+        if changed {
+            self.paint(wm)?;
+            wm.x11.flush();
         }
-        self.paint(wm)?;
-        wm.x11.flush();
-        Ok(true)
+        Ok(changed)
+    }
+
+    fn sync_thumbnails(&mut self, wm: &mut Wm) -> Result<()> {
+        let Some(index) = self.hover else {
+            self.close_thumbnails(&wm.x11);
+            return Ok(());
+        };
+        let Some(item) = self.items.get(index) else {
+            self.close_thumbnails(&wm.x11);
+            return Ok(());
+        };
+        if item.windows.len() < 2 {
+            self.close_thumbnails(&wm.x11);
+            return Ok(());
+        }
+        if self.thumb_item == Some(index) && self.thumbnails.is_some() {
+            return Ok(());
+        }
+
+        let windows: Vec<(Window, String)> = item
+            .windows
+            .iter()
+            .map(|window| {
+                let title = wm
+                    .clients
+                    .iter()
+                    .find(|client| client.window == *window)
+                    .map(|client| client.title.clone())
+                    .unwrap_or_default();
+                (*window, title)
+            })
+            .collect();
+        let anchor = self.thumbnail_anchor(index);
+        let placement = match self.position {
+            DockPosition::Bottom => ThumbPlacement::Above,
+            DockPosition::Left => ThumbPlacement::Right,
+            DockPosition::Right => ThumbPlacement::Left,
+            DockPosition::Top => ThumbPlacement::Below,
+        };
+
+        self.close_thumbnails(&wm.x11);
+        match ThumbPopup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            &windows,
+            anchor,
+            placement,
+            self.scale,
+        ) {
+            Ok(Some(thumbnails)) => {
+                self.thumbnails = Some(thumbnails);
+                self.thumb_item = Some(index);
+                self.paint_thumbnails(wm)?;
+                wm.x11.flush();
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "cannot open dock thumbnails"),
+        }
+        Ok(())
+    }
+
+    fn thumbnail_anchor(&self, index: usize) -> (i16, i16) {
+        let Some(slot) = self.slots.get(index) else {
+            return (self.geometry.0, self.geometry.1);
+        };
+        let (x, y, width, _) = self.geometry;
+        match self.position {
+            DockPosition::Bottom => (x.saturating_add((slot.left + slot.width / 2) as i16), y),
+            DockPosition::Left => (
+                x.saturating_add(width as i16),
+                y.saturating_add((slot.top + slot.height / 2) as i16),
+            ),
+            DockPosition::Right => (x, y.saturating_add((slot.top + slot.height / 2) as i16)),
+            DockPosition::Top => (x.saturating_add((slot.left + slot.width / 2) as i16), y),
+        }
+    }
+
+    fn close_thumbnails(&mut self, x11: &X11) {
+        self.thumb_item = None;
+        if let Some(thumbnails) = self.thumbnails.take() {
+            let _ = x11.conn.destroy_window(thumbnails.window);
+            x11.flush();
+        }
+    }
+
+    fn paint_thumbnails(&self, wm: &mut Wm) -> Result<()> {
+        let Some(thumbnails) = self.thumbnails.as_ref() else {
+            return Ok(());
+        };
+        let (_, _, width, height) = thumbnails.geometry;
+        wm.x11.put_rgba(
+            thumbnails.window,
+            wm.x11.frame_depth(),
+            width,
+            height,
+            &thumbnails.canvas.data,
+        )?;
+        Ok(())
+    }
+
+    pub fn expose(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            self.paint_thumbnails(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        if window == self.window {
+            self.paint(wm)?;
+            wm.x11.flush();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn click_window(&mut self, x11: &X11, window: Window, x: i32, y: i32) -> Option<Click> {
+        if self
+            .thumbnails
+            .as_ref()
+            .is_some_and(|thumbnails| thumbnails.window == window)
+        {
+            let target = self
+                .thumbnails
+                .as_ref()
+                .and_then(|thumbnails| thumbnails.click(x, y));
+            self.close_thumbnails(x11);
+            return target.map(Click::Focus);
+        }
+        if window == self.window {
+            return self.click(x, y);
+        }
+        None
     }
 
     fn hover_rect(&self, index: usize) -> Option<(i32, i32, u16, u16)> {
@@ -400,6 +595,7 @@ impl Dock {
 
     /// Destroy the dock's window. Called when its output goes away.
     pub fn destroy(&mut self, x11: &X11) {
+        self.close_thumbnails(x11);
         let _ = x11.conn.destroy_window(self.window);
         x11.flush();
     }
@@ -428,6 +624,7 @@ impl Dock {
 
     /// Recompute the item list from the pinned config and the running windows.
     pub fn rebuild(&mut self, config: &DockConfig, wm: &Wm) {
+        self.close_thumbnails(&wm.x11);
         let mut items: Vec<Item> = Vec::new();
         let mut claimed: HashSet<Window> = HashSet::new();
         let desktop_entries = crate::desktop::all();
@@ -726,6 +923,7 @@ impl Dock {
             height,
             &canvas.data,
         )?;
+        self.paint_thumbnails(wm)?;
         wm.x11.flush();
 
         Ok(())

@@ -101,6 +101,8 @@ format = "%a %d %b %H:%M"     # any strftime format
 
 [bar.module_options.launcher]
 icons = true                  # application icons on launcher rows
+# Search matches Latin and Cyrillic spellings of the same name, ignores
+# Serbian diacritics, and accepts small typos such as "fierfox".
 
 # `left`, `right`, `bottom`, or `top`; matching the bar's position puts the
 # dock inside the bar instead of in a separate window.
@@ -261,6 +263,7 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 | edge bar | top, bottom, left or right, one per output at that output's own scale; the clock opens a month calendar |
 | wallpaper | per output and per workspace, with image, gradient or solid colour; separate login/lock overrides |
 | lock screen | PAM-authenticated X11 lock with the same theme and wallpaper |
+| power | idle lock, DPMS, lid/battery suspend, brightness, lock-before-sleep |
 | dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; window-count badges and hover thumbnails for multi-window apps |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |

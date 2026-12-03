@@ -113,6 +113,9 @@ pub struct ModuleCtx<'a> {
     /// Which mouse button started the click, for modules that have more than
     /// one action per item.
     pub tray_button: crate::tray::TrayClick,
+    /// The click in root coordinates, for protocols that ask for a screen
+    /// position rather than just a button.
+    pub pointer: (i32, i32),
     /// Theme assets rasterised this frame, so modules that only hold `&Theme`
     /// can still draw them. Rasterising needs `&mut Theme` and happens once in
     /// [`Bar::paint`].
@@ -650,6 +653,12 @@ impl Bar {
         let left = self.positions.get(module_index).copied().unwrap_or(0);
         let along = left + padding + index as i32 * step + icon / 2;
         let anchor = self.popup_anchor(along);
+        let placement = match self.position {
+            crate::config::DockPosition::Top => ThumbPlacement::Below,
+            crate::config::DockPosition::Bottom => ThumbPlacement::Above,
+            crate::config::DockPosition::Left => ThumbPlacement::Right,
+            crate::config::DockPosition::Right => ThumbPlacement::Left,
+        };
 
         self.close_thumbnails(&wm.x11);
         match ThumbPopup::open(
@@ -658,6 +667,7 @@ impl Bar {
             &wm.text,
             &windows,
             anchor,
+            placement,
             self.scale,
         ) {
             Ok(Some(thumbnails)) => {
@@ -995,6 +1005,56 @@ impl Bar {
 
     /// Feed a key to the launcher. `ch` is the printable character the key
     /// produces, if any. Returns true when the key was consumed.
+    /// Feed a navigation key to the popup cascade. Returns true when the
+    /// popup consumed it.
+    pub fn handle_popup_input(&mut self, wm: &mut Wm, key: crate::popup::PopupKey) -> bool {
+        let Some(mut popup) = self.popup.take() else {
+            return false;
+        };
+
+        let outcome = popup.handle_key(&wm.x11, &mut wm.theme, &wm.text, key);
+        match outcome {
+            Ok(crate::popup::KeyOutcome::Changed) => {
+                self.popup = Some(popup);
+                if let Err(err) = self.paint_popup(wm) {
+                    tracing::warn!(%err, "cannot repaint the application menu");
+                }
+                wm.x11.flush();
+                true
+            }
+            Ok(crate::popup::KeyOutcome::Activate { action, target }) => {
+                match self.popup_source {
+                    Some(PopupSource::Launcher(index)) => {
+                        self.activate_launcher_context(wm, index, &action);
+                    }
+                    Some(PopupSource::AppMenu(_)) => {
+                        tracing::debug!(action, "menu action");
+                        self.appmenu.host.activate(&action, target);
+                    }
+                    None => {}
+                }
+                popup.close(&wm.x11);
+                self.popup_source = None;
+                true
+            }
+            Ok(crate::popup::KeyOutcome::Close) => {
+                popup.close(&wm.x11);
+                self.popup_source = None;
+                true
+            }
+            Ok(crate::popup::KeyOutcome::Ignored) => {
+                self.popup = Some(popup);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(%err, "menu key failed");
+                popup.close(&wm.x11);
+                self.popup_source = None;
+                true
+            }
+        }
+    }
+
     pub fn handle_menu_input(&mut self, x11: &X11, keycode: u8, ch: Option<char>) -> bool {
         let Some(menu) = self.menu.as_mut() else {
             return false;
@@ -1208,12 +1268,17 @@ impl Bar {
             position: self.position,
             clock,
             tray_button: button,
+            pointer: (
+                i32::from(self.geometry.0) + x,
+                i32::from(self.geometry.1) + y,
+            ),
             glyphs: &glyphs,
             appmenu: &self.appmenu.entries,
         };
 
         let action = self.modules[index].click(offset, width, &ctx);
-        let should_flash = action.is_some() || self.modules[index].name() == "tray";
+        let should_flash = (action.is_some() || self.modules[index].name() == "tray")
+            && !matches!(button, crate::tray::TrayClick::Scroll { .. });
         if should_flash {
             self.click_flash = Some(ClickFlash {
                 point: (x, y),
@@ -1524,6 +1589,7 @@ impl Bar {
             position: self.position,
             clock,
             tray_button: crate::tray::TrayClick::Activate,
+            pointer: (0, 0),
             glyphs: &glyphs,
             appmenu: &self.appmenu.entries,
         };
@@ -2576,7 +2642,8 @@ impl Module for TrayModule {
         // Left activates, middle asks for the secondary action, right opens the
         // item's own menu. All three are the item's decision; the bar only
         // reports which button was used.
-        self.host.click(index, ctx.tray_button);
+        self.host
+            .click(index, ctx.tray_button, ctx.pointer.0, ctx.pointer.1);
         None
     }
 
@@ -3587,21 +3654,30 @@ fn draw_calendar_day(
     );
 }
 
-struct ThumbPopup {
-    window: Window,
-    geometry: (i16, i16, u16, u16),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThumbPlacement {
+    Below,
+    Above,
+    Right,
+    Left,
+}
+
+pub(crate) struct ThumbPopup {
+    pub(crate) window: Window,
+    pub(crate) geometry: (i16, i16, u16, u16),
     slots: Vec<(i32, i32, u16, u16, Window)>,
-    canvas: Raster,
+    pub(crate) canvas: Raster,
 }
 
 impl ThumbPopup {
     #[allow(clippy::too_many_arguments)]
-    fn open(
+    pub(crate) fn open(
         x11: &X11,
         theme: &mut Theme,
         text: &TextEngine,
         windows: &[(Window, String)],
         anchor: (i16, i16),
+        placement: ThumbPlacement,
         scale: f64,
     ) -> Result<Option<Self>> {
         let thumb_w = (150.0 * scale).round().max(24.0) as u32;
@@ -3642,8 +3718,27 @@ impl ThumbPopup {
         let width = (previews.len() as i32 * cell_w + padding * 2).max(1) as u16;
         let height = (cell_h + padding * 2).max(1) as u16;
         let max_x = (i32::from(x11.width) - i32::from(width)).max(0);
-        let x = (i32::from(anchor.0) - i32::from(width) / 2).clamp(0, max_x);
-        let y = i32::from(anchor.1);
+        let max_y = (i32::from(x11.height) - i32::from(height)).max(0);
+        let (x, y) = match placement {
+            ThumbPlacement::Below => (
+                i32::from(anchor.0) - i32::from(width) / 2,
+                i32::from(anchor.1),
+            ),
+            ThumbPlacement::Above => (
+                i32::from(anchor.0) - i32::from(width) / 2,
+                i32::from(anchor.1) - i32::from(height),
+            ),
+            ThumbPlacement::Right => (
+                i32::from(anchor.0),
+                i32::from(anchor.1) - i32::from(height) / 2,
+            ),
+            ThumbPlacement::Left => (
+                i32::from(anchor.0) - i32::from(width),
+                i32::from(anchor.1) - i32::from(height) / 2,
+            ),
+        };
+        let x = x.clamp(0, max_x);
+        let y = y.clamp(0, max_y);
 
         let window = x11.create_window(
             x11.root,
@@ -3712,7 +3807,7 @@ impl ThumbPopup {
         }))
     }
 
-    fn click(&self, x: i32, y: i32) -> Option<Window> {
+    pub(crate) fn click(&self, x: i32, y: i32) -> Option<Window> {
         self.slots
             .iter()
             .find_map(|(left, top, width, height, window)| {
@@ -3894,11 +3989,7 @@ impl Menu {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| {
-                query.is_empty()
-                    || entry.name.to_lowercase().contains(&query)
-                    || entry.id.to_lowercase().contains(&query)
-            })
+            .filter(|(_, entry)| crate::search::matches(entry, &query))
             .map(|(index, _)| index)
             .collect();
         self.scroll = 0;

@@ -310,7 +310,10 @@ impl Wm {
     /// the application. Grab the keyboard while it is open instead: typing then
     /// reaches the search field even when a client has focus.
     fn sync_launcher_grab(&mut self) {
-        let open = self.bars.iter().any(Bar::launcher_open);
+        let open = self
+            .bars
+            .iter()
+            .any(|bar| bar.launcher_open() || bar.popup_open());
         if open == self.launcher_grabbed {
             return;
         }
@@ -2244,6 +2247,7 @@ impl Wm {
                     let mut dock = self.docks.remove(index);
                     let result = dock.pointer_motion(
                         self,
+                        event.event,
                         i32::from(event.event_x),
                         i32::from(event.event_y),
                     );
@@ -2328,7 +2332,7 @@ impl Wm {
                     .position(|dock| dock.contains(event.event))
                 {
                     let mut dock = self.docks.remove(index);
-                    let result = dock.pointer_leave(self);
+                    let result = dock.pointer_leave(self, event.event, event.root_x, event.root_y);
                     self.docks.insert(index, dock);
                     if let Err(err) = result {
                         tracing::warn!(%err, "dock leave failed");
@@ -2389,6 +2393,22 @@ impl Wm {
                     let mut bar = self.bars.remove(index);
                     let result = bar.expose(self, event.window);
                     self.bars.insert(index, bar);
+
+                    match result {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                if let Some(index) = self
+                    .docks
+                    .iter()
+                    .position(|dock| dock.contains(event.window))
+                {
+                    let mut dock = self.docks.remove(index);
+                    let result = dock.expose(self, event.window);
+                    self.docks.insert(index, dock);
 
                     match result {
                         Ok(true) => return Ok(()),
@@ -2575,8 +2595,49 @@ impl Wm {
         }
     }
 
+    fn keycode_is(&self, keycode: Keycode, keysym: u32) -> bool {
+        self.keymap.sym_to_code.get(&keysym).copied() == Some(keycode)
+    }
+
     fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
         let mods = state & 0x00ff;
+
+        // An open application menu owns the keyboard. The bar is an
+        // override-redirect surface, so the WM routes keys to it directly.
+        if self.bars.iter().any(Bar::popup_open) {
+            let key = if self.keycode_is(keycode, 0xff52) {
+                Some(crate::popup::PopupKey::Up)
+            } else if self.keycode_is(keycode, 0xff54) {
+                Some(crate::popup::PopupKey::Down)
+            } else if self.keycode_is(keycode, 0xff51) {
+                Some(crate::popup::PopupKey::Left)
+            } else if self.keycode_is(keycode, 0xff53) {
+                Some(crate::popup::PopupKey::Right)
+            } else if self.keycode_is(keycode, 0xff0d) {
+                Some(crate::popup::PopupKey::Enter)
+            } else if self.keycode_is(keycode, 0xff1b) {
+                Some(crate::popup::PopupKey::Escape)
+            } else {
+                self.x11
+                    .char_for(&self.keymap, keycode, state & 1 != 0)
+                    .map(crate::popup::PopupKey::Character)
+            };
+
+            if let Some(key) = key {
+                let mut bars = std::mem::take(&mut self.bars);
+                let mut consumed = false;
+                for bar in &mut bars {
+                    if bar.popup_open() {
+                        consumed |= bar.handle_popup_input(self, key);
+                    }
+                }
+                self.bars = bars;
+                if consumed {
+                    self.x11.flush();
+                    return;
+                }
+            }
+        }
 
         // Escape closes the application menu. The launcher already consumes it
         // through its own input handler, so this only runs when the cascade is
@@ -2963,8 +3024,12 @@ impl Wm {
             .position(|dock| dock.contains(event.event));
 
         if let Some(dock_index) = dock_index {
-            let click =
-                self.docks[dock_index].click(i32::from(event.event_x), i32::from(event.event_y));
+            let click = self.docks[dock_index].click_window(
+                &self.x11,
+                event.event,
+                i32::from(event.event_x),
+                i32::from(event.event_y),
+            );
 
             match click {
                 Some(crate::dock::Click::Focus(window)) => self.focus_or_minimize(window),
@@ -2980,23 +3045,40 @@ impl Wm {
 
         if let Some(bar_index) = bar_index {
             // Wheel clicks over the bar scroll the launcher when it is open.
+            // If the launcher is closed, fall through so the same wheel event
+            // can be delivered to a tray item instead.
             if event.detail == 4 || event.detail == 5 {
                 let mut bar = self.bars.remove(bar_index);
                 let result = bar.scroll(self, if event.detail == 4 { -3 } else { 3 });
                 self.bars.insert(bar_index, bar);
 
-                if let Err(err) = result {
-                    tracing::warn!(%err, "launcher scroll failed");
+                match result {
+                    Ok(true) => {
+                        self.x11.flush();
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "launcher scroll failed");
+                        return;
+                    }
                 }
-                self.x11.flush();
-                return;
             }
 
             // Buttons 1, 2 and 3 map onto the three SNI actions: activate,
-            // secondary activate, and the item's own context menu.
+            // secondary activate, and the item's own context menu. The wheel
+            // maps onto the item's Scroll method.
             let button = match event.detail {
                 2 => crate::tray::TrayClick::SecondaryActivate,
                 3 => crate::tray::TrayClick::ContextMenu,
+                4 => crate::tray::TrayClick::Scroll {
+                    delta: -1,
+                    horizontal: false,
+                },
+                5 => crate::tray::TrayClick::Scroll {
+                    delta: 1,
+                    horizontal: false,
+                },
                 _ => crate::tray::TrayClick::Activate,
             };
 

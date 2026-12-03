@@ -58,7 +58,12 @@ enum Event {
     Changed(String),
     /// A bus name left, so anything it published is gone.
     OwnerGone(String),
-    Click(String, TrayClick),
+    Click {
+        id: String,
+        click: TrayClick,
+        x: i32,
+        y: i32,
+    },
     /// The safety net fired.
     Reconcile,
 }
@@ -172,7 +177,7 @@ impl TrayHost {
             .unwrap_or(0)
     }
 
-    pub fn click(&self, index: usize, click: TrayClick) {
+    pub fn click(&self, index: usize, click: TrayClick, x: i32, y: i32) {
         let id = self
             .shared
             .lock()
@@ -180,7 +185,7 @@ impl TrayHost {
             .and_then(|shared| shared.items.get(index).map(|item| item.id.clone()));
 
         if let Some(id) = id {
-            let _ = self.events.send(Event::Click(id, click));
+            let _ = self.events.send(Event::Click { id, click, x, y });
         }
     }
 }
@@ -685,8 +690,8 @@ async fn serve<'a>(
                     }
                 }
             }
-            Event::Click(id, click) => {
-                if let Err(err) = call_item(connection, &id, click).await {
+            Event::Click { id, click, x, y } => {
+                if let Err(err) = call_item(connection, &id, click, x, y).await {
                     tracing::debug!(%err, id, "tray click not delivered");
                 }
             }
@@ -820,16 +825,31 @@ async fn read_and_publish(
     }
 }
 
-async fn call_item(connection: &zbus::Connection, id: &str, click: TrayClick) -> Result<()> {
+async fn call_item(
+    connection: &zbus::Connection,
+    id: &str,
+    click: TrayClick,
+    x: i32,
+    y: i32,
+) -> Result<()> {
     let (service, path) = split_id(id);
     let proxy = zbus::Proxy::new(connection, service, path, IFACE).await?;
 
-    let method = match click {
-        TrayClick::Activate => "Activate",
-        TrayClick::SecondaryActivate => "SecondaryActivate",
-        TrayClick::ContextMenu => "ContextMenu",
-    };
-    let _ = proxy.call_method(method, &(0i32, 0i32)).await;
+    match click {
+        TrayClick::Activate => {
+            let _ = proxy.call_method("Activate", &(x, y)).await;
+        }
+        TrayClick::SecondaryActivate => {
+            let _ = proxy.call_method("SecondaryActivate", &(x, y)).await;
+        }
+        TrayClick::ContextMenu => {
+            let _ = proxy.call_method("ContextMenu", &(x, y)).await;
+        }
+        TrayClick::Scroll { delta, horizontal } => {
+            let orientation = if horizontal { "horizontal" } else { "vertical" };
+            let _ = proxy.call_method("Scroll", &(delta, orientation)).await;
+        }
+    }
 
     Ok(())
 }

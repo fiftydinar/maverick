@@ -33,6 +33,30 @@ const ARROW: f64 = 16.0;
 /// A level is never narrower than this, in logical pixels.
 const MIN_WIDTH: f64 = 130.0;
 
+/// A navigation key for an open cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Character(char),
+}
+
+/// What a navigation key asked for.
+#[derive(Debug, Clone)]
+pub enum KeyOutcome {
+    Changed,
+    Activate {
+        action: String,
+        target: Option<MenuTarget>,
+    },
+    Close,
+    Ignored,
+}
+
 /// What a click on the menu asked for.
 #[derive(Debug, Clone)]
 pub enum Outcome {
@@ -59,6 +83,10 @@ pub struct Popup {
     scale: f64,
     flash: Option<(Window, (i32, i32), std::time::Instant)>,
     close_at: Option<std::time::Instant>,
+    /// Level the keyboard is navigating.
+    active_level: usize,
+    /// Row inside `active_level`, or `None` until a key is pressed.
+    selected: Option<usize>,
 }
 
 impl Popup {
@@ -84,12 +112,15 @@ impl Popup {
         let anchor = (x as i16, y as i16);
 
         let level = level_at(x11, theme, text, entries, anchor, scale)?;
+        let selected = first_selectable(&level.entries);
 
         Ok(Self {
             levels: vec![level],
             scale,
             flash: None,
             close_at: None,
+            active_level: 0,
+            selected,
         })
     }
 
@@ -133,6 +164,8 @@ impl Popup {
         let Some(row) = self.row_at(level_index, y) else {
             return Ok(Outcome::Ignored);
         };
+        self.active_level = level_index;
+        self.selected = Some(row.index);
 
         // Everything below is owned so the borrow of the level ends before any
         // window is created or destroyed.
@@ -149,8 +182,10 @@ impl Popup {
 
             let (width, height) = measure(&submenu, self.scale, text);
             let anchor = self.anchor_for(level_index, row_y, width, height, x11);
-            let level = level_at(x11, theme, text, submenu, anchor, self.scale)?;
+            let level = level_at(x11, theme, text, submenu.clone(), anchor, self.scale)?;
             self.levels.push(level);
+            self.active_level = level_index + 1;
+            self.selected = first_selectable(&submenu);
 
             return Ok(Outcome::Changed);
         }
@@ -166,13 +201,138 @@ impl Popup {
         }
     }
 
+    /// Handle one navigation key. The caller repaints on `Changed` and closes
+    /// the cascade on `Close` or after `Activate`.
+    pub fn handle_key(
+        &mut self,
+        x11: &X11,
+        theme: &mut Theme,
+        text: &TextEngine,
+        key: PopupKey,
+    ) -> Result<KeyOutcome> {
+        if self.levels.is_empty() {
+            return Ok(KeyOutcome::Close);
+        }
+        self.active_level = self.active_level.min(self.levels.len() - 1);
+
+        match key {
+            PopupKey::Escape => Ok(KeyOutcome::Close),
+            PopupKey::Up => {
+                self.move_selection(-1);
+                Ok(KeyOutcome::Changed)
+            }
+            PopupKey::Down => {
+                self.move_selection(1);
+                Ok(KeyOutcome::Changed)
+            }
+            PopupKey::Left => {
+                if self.active_level == 0 {
+                    return Ok(KeyOutcome::Ignored);
+                }
+                self.truncate(x11, self.active_level - 1);
+                self.active_level -= 1;
+                self.selected = Some(self.selected.unwrap_or(0));
+                Ok(KeyOutcome::Changed)
+            }
+            PopupKey::Right | PopupKey::Enter => self.open_or_activate(x11, theme, text),
+            PopupKey::Character(ch) => {
+                let entries = &self.levels[self.active_level].entries;
+                if let Some(index) = entries.iter().position(|entry| match entry {
+                    MenuEntry::Item { label, .. } => label
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.eq_ignore_ascii_case(&ch)),
+                    MenuEntry::Separator => false,
+                }) {
+                    self.selected = Some(index);
+                    Ok(KeyOutcome::Changed)
+                } else {
+                    Ok(KeyOutcome::Ignored)
+                }
+            }
+        }
+    }
+
+    fn open_or_activate(
+        &mut self,
+        x11: &X11,
+        theme: &mut Theme,
+        text: &TextEngine,
+    ) -> Result<KeyOutcome> {
+        let level_index = self.active_level;
+        let Some(row) = self.selected else {
+            self.selected = first_selectable(&self.levels[level_index].entries);
+            return Ok(KeyOutcome::Changed);
+        };
+        let Some(entry) = self.levels[level_index].entries.get(row).cloned() else {
+            return Ok(KeyOutcome::Ignored);
+        };
+
+        if entry.is_folder() {
+            let submenu = entry.submenu().to_vec();
+            self.truncate(x11, level_index);
+            let (width, height) = measure(&submenu, self.scale, text);
+            let row_y = self.row_top(level_index, row);
+            let anchor = self.anchor_for(level_index, row_y, width, height, x11);
+            let level = level_at(x11, theme, text, submenu.clone(), anchor, self.scale)?;
+            self.levels.push(level);
+            self.active_level = level_index + 1;
+            self.selected = first_selectable(&submenu);
+            return Ok(KeyOutcome::Changed);
+        }
+
+        match entry.action() {
+            Some(action) => Ok(KeyOutcome::Activate {
+                action: action.to_string(),
+                target: entry.target().cloned(),
+            }),
+            None => Ok(KeyOutcome::Ignored),
+        }
+    }
+
+    fn move_selection(&mut self, direction: i32) {
+        let entries = &self.levels[self.active_level].entries;
+        if entries.is_empty() {
+            return;
+        }
+        let mut index = self
+            .selected
+            .unwrap_or_else(|| if direction > 0 { 0 } else { entries.len() - 1 });
+
+        for _ in 0..entries.len().max(1) {
+            if matches!(entries.get(index), Some(MenuEntry::Item { .. })) {
+                self.selected = Some(index);
+                return;
+            }
+            index = if direction > 0 {
+                (index + 1) % entries.len()
+            } else {
+                (index + entries.len() - 1) % entries.len()
+            };
+        }
+    }
+
+    fn row_top(&self, level_index: usize, row: usize) -> i32 {
+        self.levels[level_index]
+            .entries
+            .iter()
+            .take(row)
+            .map(|entry| row_height(entry, self.scale))
+            .sum()
+    }
+
     /// Paint every level. The caller uploads, because a level has no connection
     /// of its own.
     pub fn render(&self, theme: &mut Theme, text: &TextEngine) -> Vec<(Window, u16, u16, Raster)> {
         self.levels
             .iter()
-            .map(|level| {
-                let (window, width, height, mut canvas) = paint(theme, text, level, self.scale);
+            .enumerate()
+            .map(|(index, level)| {
+                let selected = (index == self.active_level)
+                    .then_some(self.selected)
+                    .flatten();
+                let (window, width, height, mut canvas) =
+                    paint(theme, text, level, self.scale, selected);
                 if let Some((flash_window, (x, y), started)) = self.flash
                     && flash_window == window
                 {
@@ -258,6 +418,41 @@ struct Row {
     y: i32,
 }
 
+fn first_selectable(entries: &[MenuEntry]) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| matches!(entry, MenuEntry::Item { .. }))
+}
+
+fn draw_selection(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    colour: crate::theme::Rgba,
+) {
+    let Some(path) = crate::theme::rounded_rect(x, y, width, height, radius) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::Winding,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
 /// Height one entry occupies, in device pixels.
 fn row_height(entry: &MenuEntry, scale: f64) -> i32 {
     let logical = match entry {
@@ -324,7 +519,7 @@ fn level_at(
     };
 
     // Uploaded before the map, so the level never appears empty.
-    let (_, width, height, canvas) = paint(theme, text, &level, scale);
+    let (_, width, height, canvas) = paint(theme, text, &level, scale, None);
     x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
     x11.conn.map_window(window)?;
     x11.flush();
@@ -337,6 +532,7 @@ fn paint(
     text: &TextEngine,
     level: &Level,
     scale: f64,
+    selected: Option<usize>,
 ) -> (Window, u16, u16, Raster) {
     let (_, _, width, height) = level.geometry;
 
@@ -352,7 +548,7 @@ fn paint(
 
     let mut top = 0i32;
 
-    for entry in &level.entries {
+    for (index, entry) in level.entries.iter().enumerate() {
         let entry_height = row_height(entry, scale);
 
         let MenuEntry::Item { label, submenu, .. } = entry else {
@@ -361,6 +557,18 @@ fn paint(
             top += entry_height;
             continue;
         };
+
+        if selected == Some(index) {
+            draw_selection(
+                &mut canvas,
+                padding / 2.0,
+                top as f32 + 1.0,
+                f32::from(width) - padding,
+                entry_height as f32 - 2.0,
+                (6.0 * scale) as f32,
+                theme.hover_background,
+            );
+        }
 
         let baseline = top as f32 + row / 2.0 + font * 0.36;
         text.draw(

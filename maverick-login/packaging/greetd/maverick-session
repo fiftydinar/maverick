@@ -1,3 +1,12 @@
 #!/bin/sh
 set -eu
-exec /usr/bin/starty /usr/bin/maverick
+exec /usr/bin/starty /bin/sh -c '
+    if command -v maverick-power-management >/dev/null 2>&1; then
+        maverick-power-management &
+        power=$!
+    fi
+    maverick
+    status=$?
+    [ -n "${power:-}" ] && kill "$power" 2>/dev/null
+    exit "$status"
+'

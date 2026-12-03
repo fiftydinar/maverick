@@ -59,6 +59,8 @@ src/
   icons.rs      icon lookup: theme directories and _NET_WM_ICON
 
   desktop.rs    .desktop parsing, search, and Exec quoting
+  search.rs     launcher matching across scripts and small typos
+  translit.rs   Latin <-> Cyrillic transliteration and diacritic folding
   spawn.rs      launching a client pinned to the display we manage
   caffeine.rs   keeping the screen saver and DPMS away
 
@@ -72,6 +74,7 @@ src/
 maverick-ui/    shared theme, text, raster and wallpaper primitives
 maverick-login/ greetd greeter and its greetd/xsession packaging
 maverick-lockscreen/ PAM-authenticated X11 lock screen
+maverick-power-management/ idle lock, DPMS, battery, lid and suspend policy
 themes/         the default SVG assets and their palette
 examples/       a commented configuration
 tests/          the Xvfb session and the performance harness

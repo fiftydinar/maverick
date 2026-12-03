@@ -28,5 +28,5 @@ impl TrayHost {
         Vec::new()
     }
 
-    pub fn click(&self, _index: usize, _click: TrayClick) {}
+    pub fn click(&self, _index: usize, _click: TrayClick, _x: i32, _y: i32) {}
 }

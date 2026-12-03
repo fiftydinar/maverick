@@ -1,0 +1,21 @@
+# Session power policy for maverick-power-management.
+# Default path: $XDG_CONFIG_HOME/maverick/power.toml
+
+[power]
+# Seconds without input before the lock screen starts. Zero disables idle lock.
+idle_lock_secs = 300
+
+# Seconds without input before DPMS switches the display off. Zero disables it.
+idle_dpms_secs = 600
+
+# Suspend when the lid closes or the battery falls to the threshold.
+suspend_on_lid = true
+suspend_on_low_battery = true
+low_battery_percent = 5
+
+# The daemon waits for this command to stay alive before suspending.
+lock_command = "maverick-lockscreen"
+suspend_command = "systemctl suspend"
+
+# How often sysfs and the X idle counter are polled.
+poll_secs = 2

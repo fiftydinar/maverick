@@ -50,12 +50,12 @@ went through the dead Unity registrar and was never replaced.
 
 ### Keyboard navigation of the cascade
 
-Clicking works. Arrow keys, mnemonics, `Escape` and hover-to-open do not: a menu
-can be driven with the pointer only.
-
-The mnemonic marker is already parsed (`appmenu::label_and_mnemonic`), so
-`_File` becomes `File` with `F` known as the mnemonic. What is missing is
-drawing that underline and binding the key.
+Arrow keys, `Enter`, `Escape` and first-letter matching work while a cascade is
+open. The first key highlights the first row; `Right` or `Enter` opens a folder,
+`Left` closes a level, and `Enter` on a leaf invokes it. Hover-to-open and the
+mnemonic underline are still pointer/visual gaps: `_File` draws as `File` but the
+`F` is not underlined, and moving the pointer over another top-level entry does
+not switch menus by itself.
 
 ### The app menu as a separate surface
 
@@ -75,9 +75,9 @@ degraded one.
 
 ### Scrolling
 
-Only `Activate`, `SecondaryActivate` and `ContextMenu` are sent. `Scroll` is
-not, so scrolling on a tray icon does nothing, and a volume icon cannot be
-adjusted with the wheel.
+StatusNotifierItem items receive `Scroll(delta, orientation)` from the wheel,
+so a volume or brightness indicator can use it. XEmbed items do not exist yet,
+so there is no fallback for that older protocol.
 
 ### The item's own menu
 
@@ -139,10 +139,10 @@ workflow.
 
 Basic touchpad use comes from the X server and libinput, not from the WM: tap,
 click, drag and two-finger vertical scroll arrive as core pointer and button
-events. The WM only gives button 4/5 a special meaning over the bar, where they
-scroll the launcher while it is open. Horizontal scroll, tap-to-click, natural
-scrolling and tap-and-drag are the X server's settings; the WM does not override
-them.
+events. The WM gives button 4/5 a special meaning over the bar, where they
+scroll the launcher while it is open and otherwise go to the tray item under the
+pointer. Horizontal scroll, tap-to-click, natural scrolling and tap-and-drag are
+the X server's settings; the WM does not override them.
 
 There are no WM-level touchpad gestures. Three-finger swipes, pinch and edge
 gestures are not implemented.
@@ -247,9 +247,9 @@ lock screen can only make a casual bypass inconvenient. Wayland's per-client
 isolation is the real fix, and that is outside this X11 WM.
 
 DPMS, suspend, brightness and battery policy are deliberately separate:
-`maverick-lockscreen` only authenticates and unlocks. The planned
-`maverick-power-management` process owns idle and power policy, and must lock
-before suspend.
+`maverick-lockscreen` only authenticates and unlocks.
+`maverick-power-management` owns idle and power policy, and starts the lock
+screen before its own suspend and before logind's `PrepareForSleep`.
 
 Neither screen supports per-output or per-workspace wallpaper overrides; they
 draw one surface. Use `[login.wallpaper]` or `[lock.wallpaper]` for a distinct
