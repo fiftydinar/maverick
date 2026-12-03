@@ -12,6 +12,7 @@ use anyhow::Result;
 
 use super::{TrayClick, TrayItem};
 
+#[derive(Clone)]
 pub struct TrayHost;
 
 impl TrayHost {
@@ -29,4 +30,10 @@ impl TrayHost {
     }
 
     pub fn click(&self, _index: usize, _click: TrayClick, _x: i32, _y: i32) {}
+
+    pub fn take_menu(&self) -> Option<(String, Vec<crate::appmenu::MenuEntry>)> {
+        None
+    }
+
+    pub fn menu_event(&self, _id: &str, _item_id: i32) {}
 }
