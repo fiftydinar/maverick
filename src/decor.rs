@@ -343,7 +343,7 @@ fn paint_button_hover(
         y as f32 + scale as f32,
         (size as f32 - 2.0 * scale as f32).max(1.0),
         (size as f32 - 2.0 * scale as f32).max(1.0),
-        size as f32 * 0.28,
+        (size as f32 - 2.0 * scale as f32).max(1.0) / 2.0,
     ) else {
         return;
     };

@@ -107,6 +107,17 @@ scaling_range = "all"     # all, per-wallpaper
 # [wallpaper.workspace_outputs."2"."DP-1"]
 # color = "#202830"
 
+# Login and lock read the same [wallpaper] table, but either can replace just
+# the fields it needs. Unset fields continue to come from [wallpaper].
+# [login.wallpaper]
+# image = "/home/user/Pictures/login.jpg"
+# scaling = "zoom"
+
+# [lock.wallpaper]
+# image = "/home/user/Pictures/lock.jpg"
+# color = "#101418"
+# scaling = "zoom"
+
 [plugins]
 # Empty `enabled` means "everything that exists". Listing names there narrows it.
 enabled = []
@@ -126,6 +137,10 @@ action = "launcher"
 [[keys]]
 keys = "super+q"
 action = "close"
+
+[[keys]]
+keys = "super+l"
+action = "spawn:maverick-lockscreen"
 
 [[keys]]
 keys = "super+space"
@@ -152,7 +167,11 @@ keys = "super+h"
 action = "focus:left"
 
 [[keys]]
-keys = "super+l"
+keys = "super+Left"
+action = "focus:left"
+
+[[keys]]
+keys = "super+Right"
 action = "focus:right"
 
 [[keys]]
@@ -160,7 +179,15 @@ keys = "super+j"
 action = "focus:down"
 
 [[keys]]
+keys = "super+Down"
+action = "focus:down"
+
+[[keys]]
 keys = "super+k"
+action = "focus:up"
+
+[[keys]]
+keys = "super+Up"
 action = "focus:up"
 
 [[keys]]

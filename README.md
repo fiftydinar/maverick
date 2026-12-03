@@ -143,9 +143,10 @@ doing nothing.
 | `super+Return` | spawn `foot` |
 | `super+d` | launcher |
 | `super+q` | close focused window |
+| `super+l` | lock the screen |
 | `super+space` | toggle stacking / tiling |
 | `super+1` … `super+4` | workspace |
-| `super+h/j/k/l` | focus the window in that direction |
+| `super+h/j/k` or arrow keys | focus the window in that direction |
 | `super+shift+h/j/k/l` | move the focused window in that direction |
 | `super+ctrl+h/j/k/l` | resize the focused window |
 | `super` + right-drag | resize the window under the pointer from its nearest corner |
@@ -223,6 +224,28 @@ most specific. `primary` is accepted as an output key for the primary monitor.
 Workspace changes re-render the background; output changes and config reload
 do too.
 
+The greeter reads `[wallpaper]` from `/etc/maverick/config.toml` (or a
+standalone `/etc/maverick/wallpaper.toml`). The lock screen runs as the logged-in
+user, so it reads the user's `~/.config/maverick/config.toml` and falls back to
+the system file. Both have one surface, so only the base `image`, `color`,
+`gradient` and `scaling` apply; per-output and per-workspace overrides are
+ignored.
+
+Either screen can use a different background without changing the WM:
+
+```toml
+[login.wallpaper]
+image = "/usr/share/backgrounds/login.jpg"
+
+[lock.wallpaper]
+image = "/home/user/Pictures/lock.jpg"
+scaling = "zoom"
+```
+
+Only the fields present in an override are replaced; everything else still
+comes from `[wallpaper]`. Set `MAVERICK_WALLPAPER_CONFIG` to preview another
+file in Xephyr. Without a wallpaper source both keep the theme/menu background.
+
 ## Documentation
 
 * [`docs/DESIGN.md`](docs/DESIGN.md) — architecture and the reasoning behind it
@@ -236,7 +259,8 @@ do too.
 |---|---|
 | stacking and tiling | per workspace, `super+space` toggles |
 | edge bar | top, bottom, left or right, one per output at that output's own scale; the clock opens a month calendar |
-| wallpaper | per output and per workspace, with image, gradient or solid colour |
+| wallpaper | per output and per workspace, with image, gradient or solid colour; separate login/lock overrides |
+| lock screen | PAM-authenticated X11 lock with the same theme and wallpaper |
 | dock | per output, dynamic length, hidden when empty; folds into a bar on the same edge or has its own `left`/`right`/`bottom` window; window-count badges and hover thumbnails for multi-window apps |
 | decorations | SVG titlebar, rounded corners, far-left always-on-top pin, configurable height and buttons |
 | per-output scale | RandR `DPI` (96 = 1x), falling back to XSettings, X resources, `GDK_SCALE`, the screen DPI, then 1x |

@@ -1,0 +1,19 @@
+[package]
+name = "maverick-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Shared vector theme, text and raster primitives for Maverick desktop components"
+license = "MIT"
+publish = false
+repository = "https://github.com/fiftydinar/maverick"
+
+[dependencies]
+anyhow = "1"
+resvg = "0.50"
+image = { version = "0.25", default-features = false, features = ["ico", "jpeg", "png", "webp"] }
+fontdue = "0.9"
+fontdb = "0.24"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+toml = "1"

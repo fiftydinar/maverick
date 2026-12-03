@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Maverick
+Comment=Maverick X11 desktop
+Exec=/usr/bin/maverick-session
+Type=Application
+DesktopNames=Maverick

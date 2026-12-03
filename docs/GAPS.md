@@ -233,6 +233,28 @@ scale the window per monitor, which needs a compositor.
 this WM is not a compositor and cannot know when a client's frame reached the
 screen. The server underneath is the one that knows.
 
+## Login and lock screen
+
+`maverick-login` and `maverick-lockscreen` are separate X11 processes, not a
+display manager or a compositor. The lock screen grabs the keyboard and pointer
+and stays up until PAM accepts the current user's password. It needs
+`/etc/pam.d/maverick-lockscreen`; without that file PAM falls through to the
+system `other` stack and rejects every password.
+
+A compositor is still a better security boundary. On plain X11 every client
+with access to the same display can send synthetic input or read pixels, so a
+lock screen can only make a casual bypass inconvenient. Wayland's per-client
+isolation is the real fix, and that is outside this X11 WM.
+
+DPMS, suspend, brightness and battery policy are deliberately separate:
+`maverick-lockscreen` only authenticates and unlocks. The planned
+`maverick-power-management` process owns idle and power policy, and must lock
+before suspend.
+
+Neither screen supports per-output or per-workspace wallpaper overrides; they
+draw one surface. Use `[login.wallpaper]` or `[lock.wallpaper]` for a distinct
+background without changing the WM's `[wallpaper]`.
+
 ## Implementation notes worth knowing
 
 * The launcher keycodes are numeric (`9` Escape, `36` Return, `22` Backspace,

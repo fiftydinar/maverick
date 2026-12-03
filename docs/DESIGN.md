@@ -49,9 +49,9 @@ src/
   layout.rs     stacking and tiling arrangement, one function each
   decor.rs      decoration metrics and frame rendering
 
-  theme.rs      SVG loading, rasterisation cache, palette injection
-  text.rs       glyph rasterisation, blending, rotated drawing
-  wallpaper.rs  root background: decode, scale per output, swap
+  theme.rs      re-exports the shared theme module
+  text.rs       re-exports the shared text module
+  wallpaper.rs  root background: per-output/workspace resolution and swap
 
   bar.rs        the bar window, its modules, and the launcher
   popup.rs      the cascading menu the application menu opens
@@ -69,6 +69,9 @@ src/
   tray/sni.rs   the StatusNotifierItem watcher
   tray/off.rs   the stub for a build without D-Bus
 
+maverick-ui/    shared theme, text, raster and wallpaper primitives
+maverick-login/ greetd greeter and its greetd/xsession packaging
+maverick-lockscreen/ PAM-authenticated X11 lock screen
 themes/         the default SVG assets and their palette
 examples/       a commented configuration
 tests/          the Xvfb session and the performance harness

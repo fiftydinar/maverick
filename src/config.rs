@@ -23,6 +23,16 @@ pub struct Config {
     pub plugins: Plugins,
     pub theme: ThemeConfig,
     pub wallpaper: Wallpaper,
+    /// Background override for the greetd greeter.
+    pub login: SessionBackground,
+    /// Background override for the lock screen.
+    pub lock: SessionBackground,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionBackground {
+    pub wallpaper: Option<WallpaperOverride>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -266,93 +276,6 @@ impl Default for Dock {
     }
 }
 
-/// Root backgrounds, with the same options GNOME exposes but keyed by output
-/// and workspace as well.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Wallpaper {
-    pub enabled: bool,
-    /// Base wallpaper, used when no output/workspace override supplies one.
-    pub image: Option<String>,
-    pub color: Option<String>,
-    pub gradient: Option<WallpaperGradient>,
-    pub scaling: WallpaperScaling,
-    /// `all` uses this one scaling for every wallpaper; `per-wallpaper` lets
-    /// each override pick its own.
-    pub scaling_range: WallpaperScalingRange,
-    /// Keyed by RandR monitor name, e.g. `DP-1`; `primary` also works.
-    pub outputs: BTreeMap<String, WallpaperSpec>,
-    /// Keyed by the user-visible workspace number, 1-based.
-    pub workspaces: BTreeMap<String, WallpaperSpec>,
-    /// Per-workspace, per-output overrides: `[wallpaper.workspace_outputs.2]`.
-    pub workspace_outputs: BTreeMap<String, BTreeMap<String, WallpaperSpec>>,
-}
-
-impl Default for Wallpaper {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            image: None,
-            color: None,
-            gradient: None,
-            scaling: WallpaperScaling::Zoom,
-            scaling_range: WallpaperScalingRange::All,
-            outputs: BTreeMap::new(),
-            workspaces: BTreeMap::new(),
-            workspace_outputs: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WallpaperSpec {
-    pub image: Option<String>,
-    pub color: Option<String>,
-    pub gradient: Option<WallpaperGradient>,
-    pub scaling: Option<WallpaperScaling>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WallpaperGradient {
-    pub from: String,
-    pub to: String,
-    /// Degrees: 0 is left-to-right, 90 is top-to-bottom.
-    pub angle: f32,
-}
-
-impl Default for WallpaperGradient {
-    fn default() -> Self {
-        Self {
-            from: "#000000".into(),
-            to: "#000000".into(),
-            angle: 90.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WallpaperScaling {
-    None,
-    Scaled,
-    Stretched,
-    #[default]
-    Zoom,
-    Centered,
-    Spanned,
-    Mosaic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WallpaperScalingRange {
-    #[default]
-    All,
-    PerWallpaper,
-}
-
 /// A pinned dock entry, after the desktop file behind it was resolved.
 #[derive(Debug, Clone)]
 pub struct DockEntry {
@@ -428,58 +351,11 @@ impl Plugins {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ThemeConfig {
-    /// Directory containing `theme.toml` and SVG assets, or a name looked up
-    /// under the XDG and system theme directories.
-    pub name: String,
-    /// Optional per-user overrides for the theme's `[colors]` palette. Colours
-    /// are `#rrggbb` or `#rrggbbaa`; unspecified fields come from `theme.toml`
-    /// and then the built-in palette.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bar_background: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bar_foreground: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub menu_background: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub menu_foreground: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub border: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hover_background: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indicator: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indicator_inactive: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<String>,
-    /// Optional multiplier for the bar background's alpha, from 0.0 to 1.0.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background_opacity: Option<f32>,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        Self {
-            name: "maverick".into(),
-            bar_background: None,
-            bar_foreground: None,
-            menu_background: None,
-            menu_foreground: None,
-            accent: None,
-            border: None,
-            hover_background: None,
-            indicator: None,
-            indicator_inactive: None,
-            selection: None,
-            background_opacity: None,
-        }
-    }
-}
+pub use maverick_ui::ThemeConfig;
+pub use maverick_ui::wallpaper::{
+    Wallpaper, WallpaperGradient, WallpaperOverride, WallpaperScaling, WallpaperScalingRange,
+    WallpaperSpec,
+};
 
 impl Config {
     /// `$XDG_CONFIG_HOME/maverick/config.toml`, else
@@ -622,15 +498,19 @@ pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
         ("Return", "spawn:foot"),
         ("d", "launcher"),
         ("q", "close"),
+        ("l", "spawn:maverick-lockscreen"),
         ("Space", "layout:toggle"),
         ("1", "workspace:1"),
         ("2", "workspace:2"),
         ("3", "workspace:3"),
         ("4", "workspace:4"),
         ("h", "focus:left"),
-        ("l", "focus:right"),
+        ("Left", "focus:left"),
+        ("Right", "focus:right"),
         ("j", "focus:down"),
+        ("Down", "focus:down"),
         ("k", "focus:up"),
+        ("Up", "focus:up"),
         ("shift+h", "move:left"),
         ("shift+l", "move:right"),
         ("shift+j", "move:down"),
@@ -793,6 +673,56 @@ mod tests {
             err.to_string().contains("middle"),
             "the error should name the bad value, got: {err}"
         );
+    }
+
+    #[test]
+    fn the_default_lock_binding_does_not_collide_with_focus_right() {
+        let bindings = default_keys(ModKey::Super);
+        let action = |keys: &str| {
+            bindings
+                .iter()
+                .find(|binding| binding.keys == keys)
+                .map(|binding| binding.action.as_str())
+        };
+
+        assert_eq!(action("super+l"), Some("spawn:maverick-lockscreen"));
+        assert_eq!(action("super+Right"), Some("focus:right"));
+        assert_eq!(action("super+shift+l"), Some("move:right"));
+        assert_eq!(action("super+ctrl+l"), Some("resize:right"));
+
+        let mut keys: Vec<&str> = bindings
+            .iter()
+            .map(|binding| binding.keys.as_str())
+            .collect();
+        keys.sort_unstable();
+        let unique = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), unique, "default bindings must not repeat a key");
+    }
+
+    #[test]
+    fn login_and_lock_background_overrides_parse() {
+        let config: Config = toml::from_str(
+            r##"
+[wallpaper]
+enabled = true
+image = "/wallpapers/wm.jpg"
+
+[login.wallpaper]
+image = "/wallpapers/login.jpg"
+
+[lock.wallpaper]
+image = "/wallpapers/lock.jpg"
+scaling = "stretched"
+"##,
+        )
+        .unwrap();
+
+        let login = config.login.wallpaper.unwrap();
+        assert_eq!(login.image.as_deref(), Some("/wallpapers/login.jpg"));
+        let lock = config.lock.wallpaper.unwrap();
+        assert_eq!(lock.image.as_deref(), Some("/wallpapers/lock.jpg"));
+        assert_eq!(lock.scaling, Some(WallpaperScaling::Stretched));
     }
 
     /// The right-hand group runs tray, status icons, clock.

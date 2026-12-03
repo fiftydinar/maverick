@@ -12,6 +12,10 @@ repository = "https://github.com/fiftydinar/maverick"
 name = "maverick"
 path = "src/main.rs"
 
+[workspace]
+members = [".", "maverick-ui", "maverick-login", "maverick-lockscreen"]
+resolver = "2"
+
 [features]
 # Two optional D-Bus clients, each behind its own feature so that a build with
 # neither leaves zbus out of the dependency graph entirely.
@@ -23,6 +27,7 @@ tray = ["dep:zbus", "dep:futures-util", "dep:tokio"]
 appmenu = ["dep:zbus"]
 
 [dependencies]
+maverick-ui = { path = "maverick-ui" }
 # The only X11 binding. No xcb, no xlib, no toolkit underneath.
 x11rb = { version = "0.14", features = [
     "randr",

@@ -673,15 +673,7 @@ impl Dock {
                 {
                     blit(&mut canvas, &image, x0, y0, 1.0);
                 } else {
-                    fill_rounded_rect(
-                        &mut canvas,
-                        x0,
-                        y0,
-                        dot as u16,
-                        dot as u16,
-                        dot as f32 * 0.32,
-                        colour,
-                    );
+                    fill_squircle(&mut canvas, x0, y0, dot as u16, dot as u16, colour);
                 }
             }
 
@@ -828,6 +820,32 @@ pub fn draw_count_badge(
         (y + size / 2) as f32 + px * 0.36,
         px,
         foreground.with_alpha(0xff),
+    );
+}
+
+fn fill_squircle(canvas: &mut Raster, x: i32, y: i32, width: u16, height: u16, colour: Rgba) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(path) =
+        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
+    else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
     );
 }
 

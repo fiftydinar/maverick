@@ -3819,7 +3819,6 @@ fn parse_direction(text: &str) -> Option<Direction> {
 /// most bindings are.
 fn keysym_from_name(name: &str) -> Option<u32> {
     let name = name.trim();
-
     if name.chars().count() == 1 {
         let ch = name.chars().next()?;
         if ch.is_ascii() {
@@ -3827,36 +3826,50 @@ fn keysym_from_name(name: &str) -> Option<u32> {
         }
     }
 
-    let keysym = match name {
-        "Return" | "return" => 0xff0d,
-        "Enter" => 0xff0d,
-        "Escape" | "escape" => 0xff1b,
-        "Tab" => 0xff09,
-        "space" | "Space" => 0x0020,
-        "BackSpace" => 0xff08,
-        "Delete" => 0xffff,
-        "Home" => 0xff50,
-        "End" => 0xff57,
-        "Page_Up" => 0xff55,
-        "Page_Down" => 0xff56,
-        "Left" => 0xff51,
-        "Up" => 0xff52,
-        "Right" => 0xff53,
-        "Down" => 0xff54,
-        "F1" => 0xffbe,
-        "F2" => 0xffbf,
-        "F3" => 0xffc0,
-        "F4" => 0xffc1,
-        "F5" => 0xffc2,
-        "F6" => 0xffc3,
-        "F7" => 0xffc4,
-        "F8" => 0xffc5,
-        "F9" => 0xffc6,
-        "F10" => 0xffc7,
-        "F11" => 0xffc8,
-        "F12" => 0xffc9,
+    let keysym = match name.to_ascii_lowercase().as_str() {
+        "return" | "enter" => 0xff0d,
+        "escape" => 0xff1b,
+        "tab" => 0xff09,
+        "space" => 0x0020,
+        "backspace" => 0xff08,
+        "delete" => 0xffff,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "page_up" => 0xff55,
+        "page_down" => 0xff56,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "f1" => 0xffbe,
+        "f2" => 0xffbf,
+        "f3" => 0xffc0,
+        "f4" => 0xffc1,
+        "f5" => 0xffc2,
+        "f6" => 0xffc3,
+        "f7" => 0xffc4,
+        "f8" => 0xffc5,
+        "f9" => 0xffc6,
+        "f10" => 0xffc7,
+        "f11" => 0xffc8,
+        "f12" => 0xffc9,
         _ => return None,
     };
 
     Some(keysym)
+}
+
+#[cfg(test)]
+mod keysym_tests {
+    use super::keysym_from_name;
+
+    #[test]
+    fn named_keys_are_case_insensitive() {
+        assert_eq!(keysym_from_name("Right"), Some(0xff53));
+        assert_eq!(keysym_from_name("right"), Some(0xff53));
+        assert_eq!(keysym_from_name("F12"), Some(0xffc9));
+        assert_eq!(keysym_from_name("f12"), Some(0xffc9));
+        assert_eq!(keysym_from_name("Page_Up"), Some(0xff55));
+        assert_eq!(keysym_from_name("page_up"), Some(0xff55));
+    }
 }

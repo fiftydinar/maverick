@@ -461,8 +461,9 @@ fn scan_theme(root: &Path, name: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// Fallback tile: a rounded square in the accent colour with the application's
-/// initial, used when neither the window nor the theme has an icon.
+/// Fallback tile: a fully rounded tile in the accent colour with the
+/// application's initial, used when neither the window nor the theme has an
+/// icon. It uses the same corner roundness as the bar/dock hover pill.
 pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) -> Raster {
     let mut raster = Raster::new(size, size);
 
@@ -481,7 +482,7 @@ pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) ->
         paint.anti_alias = true;
 
         let side = f32::from(size);
-        if let Some(path) = rounded(side, side * 0.22) {
+        if let Some(path) = crate::theme::rounded_rect(0.0, 0.0, side, side, side / 2.0) {
             pixmap.fill_path(
                 &path,
                 &paint,
@@ -512,21 +513,6 @@ pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) ->
     );
 
     raster
-}
-
-fn rounded(side: f32, radius: f32) -> Option<resvg::tiny_skia::Path> {
-    let mut builder = resvg::tiny_skia::PathBuilder::new();
-    builder.move_to(radius, 0.0);
-    builder.line_to(side - radius, 0.0);
-    builder.quad_to(side, 0.0, side, radius);
-    builder.line_to(side, side - radius);
-    builder.quad_to(side, side, side - radius, side);
-    builder.line_to(radius, side);
-    builder.quad_to(0.0, side, 0.0, side - radius);
-    builder.line_to(0.0, radius);
-    builder.quad_to(0.0, 0.0, radius, 0.0);
-    builder.close();
-    builder.finish()
 }
 
 #[cfg(test)]
