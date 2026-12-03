@@ -270,7 +270,7 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 | status icons | Wi-Fi, Bluetooth and Ethernet; clicking Bluetooth toggles the rfkill switch |
 | sound | default sink volume and mute, click to toggle mute |
 | caffeine | keeps the X screen saver and DPMS awake until toggled off |
-| system tray | StatusNotifierItem over D-Bus, optional; attaches to an existing GNOME/KDE watcher when nested, and reads Electron `IconThemePath` icons |
+| system tray | StatusNotifierItem and XEmbed, optional; attaches to an existing GNOME/KDE watcher when nested, reads Electron `IconThemePath` icons, and draws DBusMenu context menus |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
 | EWMH | client lists, active window, desktops, workarea, struts, fullscreen |

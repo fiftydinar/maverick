@@ -37,6 +37,8 @@ pub struct TrayItem {
     /// Electron and Chromium do not install their icons into a system theme,
     /// so they ship the directory with themselves and name it here.
     pub icon_theme_path: String,
+    /// `com.canonical.dbusmenu` object path published as `Menu`, when present.
+    pub menu_path: String,
     /// RGBA, premultiplied, decoded from `IconPixmap`.
     ///
     /// An `Arc` rather than a `Vec`: the bar clones the whole item list on every

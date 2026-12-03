@@ -50,12 +50,11 @@ went through the dead Unity registrar and was never replaced.
 
 ### Keyboard navigation of the cascade
 
-Arrow keys, `Enter`, `Escape` and first-letter matching work while a cascade is
-open. The first key highlights the first row; `Right` or `Enter` opens a folder,
-`Left` closes a level, and `Enter` on a leaf invokes it. Hover-to-open and the
-mnemonic underline are still pointer/visual gaps: `_File` draws as `File` but the
-`F` is not underlined, and moving the pointer over another top-level entry does
-not switch menus by itself.
+Arrow keys, `Enter`, `Escape`, mnemonic characters and first-letter matching work
+while a cascade is open. The first key highlights the first row; `Right` or
+`Enter` opens a folder, `Left` closes a level, and `Enter` on a leaf invokes it.
+The mnemonic character is underlined, and moving the pointer across the top-level
+menu switches the open cascade.
 
 ### The app menu as a separate surface
 
@@ -67,35 +66,34 @@ combined menu; this does not.
 
 ### XEmbed
 
-`StatusNotifierItem` over D-Bus is implemented. The old XEmbed tray
-(`_NET_SYSTEM_TRAY_S0`), which GTK2-era applications still use, is not: those
-applications will not show an icon at all. Modern toolkits all speak SNI, so
-this affects a shrinking set of programs, but it is a hard failure rather than a
-degraded one.
+`StatusNotifierItem` over D-Bus and the old XEmbed tray
+(`_NET_SYSTEM_TRAY_S0`) are both implemented. XEmbed clients are reparented into
+a manager strip in the tray module. Wine hosts the icon in `explorer.exe`, whose
+own `_NET_WM_ICON` is the Wine glass; the manager therefore finds the nearby
+application window by process id and scales that window's real icon into the
+tray cell. An overlay draws the scaled icon and forwards pointer motion and
+buttons back to the bar and the native XEmbed window, so the bar hover pill and
+clicks keep working. SNI items and XEmbed items share the same reserved cells.
+One manager owns the screen selection, as the protocol requires.
 
 ### Scrolling
 
 StatusNotifierItem items receive `Scroll(delta, orientation)` from the wheel,
-so a volume or brightness indicator can use it. XEmbed items do not exist yet,
-so there is no fallback for that older protocol.
+so a volume or brightness indicator can use it. XEmbed clients are still not
+sent wheel events.
 
 ### The item's own menu
 
-The WM does not read a tray item's `Menu` object. A right click sends
-`ContextMenu` and the item positions and draws its own menu window, which is why
-that menu is not themed or scaled like the rest of the desktop.
+A StatusNotifierItem that publishes a `Menu` object is read through
+`com.canonical.dbusmenu` and drawn by the same themed cascade as the application
+menu. Items without a DBusMenu fall back to their own `ContextMenu` method.
 
-### The hosting mode is decided once
+### Tray hosting mode
 
 The tray owns `org.kde.StatusNotifierWatcher` when it can, and attaches to
 whoever holds it otherwise — that is how the same tray appears in a nested
-session and in the shell around it.
-
-But the decision is made at startup and never revisited. If the other watcher
-exits afterwards, the WM does not take the name over: the item list starts
-failing and the tray stays frozen at its last state until the WM is restarted.
-Taking the name over would mean re-owning it and rebuilding the subscriptions,
-which is a lifecycle change rather than a retry.
+session and in the shell around it. If the other watcher later exits, the tray
+takes the name over and keeps its item cache.
 
 ### What is cached, and what that costs
 
@@ -144,18 +142,18 @@ scroll the launcher while it is open and otherwise go to the tray item under the
 pointer. Horizontal scroll, tap-to-click, natural scrolling and tap-and-drag are
 the X server's settings; the WM does not override them.
 
-There are no WM-level touchpad gestures. Three-finger swipes, pinch and edge
-gestures are not implemented.
+There are no WM-level touchpad gestures yet. Three-finger touchscreen swipes do
+switch workspaces, and a three-finger swipe up opens the launcher; pinch, rotate,
+edge gestures and raw touchpad gestures are not implemented.
 
 ### Touchscreen
 
-A touchscreen works only through X's core pointer emulation: one finger behaves
-like the mouse. Tap, drag, title-bar buttons, bar items, dock items, the launcher
-and its scrollbar all accept that pointer, so basic navigation works.
+One finger works through X's core pointer emulation and behaves like the mouse:
+tap, drag, title-bar buttons, bar items, dock items, the launcher and its
+scrollbar all accept it. Three-finger touchscreen swipes are recognised through
+XInput2: left/right switch workspaces and up opens the launcher. Still missing:
 
-Touch-specific behaviour is missing:
-
-* no multi-touch, pinch or rotate;
+* pinch, rotate and four-finger gestures;
 * no long-press context menu;
 * no kinetic scrolling;
 * no virtual keyboard integration;
@@ -168,17 +166,13 @@ eraser or tablet-pad buttons. Applications that use those through their own
 toolkit may still receive them from the X server; window decorations, the bar and
 the launcher ignore them.
 
-### Why gestures are absent
+### Touch implementation
 
-The WM uses the X11 core event model (`ButtonPress`, `MotionNotify`, and the
-scroll buttons 4/5). It does not enable XInput2, so it never receives
-`TouchBegin`/`TouchUpdate`/`TouchEnd`, raw touchpad axes, or device classes that
-distinguish touch, touchpad and stylus. Adding gestures means adding XInput2 and
-a gesture state machine; it is not a small mapping on top of the current events.
-That work is out of scope while the target stays a keyboard-and-pointer desktop.
-
-Nested Xephyr sessions forward ordinary pointer events, not real touch or tablet
-events. Testing those would need Xorg with libinput and the actual hardware.
+The WM enables XInput2 touch events on the root and keeps a small gesture state
+machine. This covers touchscreens; raw touchpad axes, pressure and stylus
+classes are still not read. Nested Xephyr sessions forward ordinary pointer
+events, not real touch, so gestures need Xorg with libinput and actual hardware
+to test.
 
 ## Limitations that are structural
 

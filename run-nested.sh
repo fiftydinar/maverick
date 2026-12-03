@@ -124,7 +124,7 @@ run_wm() {
         QT_SCALE_FACTOR="$SCALE" QT_FONT_DPI=96 QT_AUTO_SCREEN_SCALE_FACTOR=0 \
         XCURSOR_SIZE="$CURSOR_PX" \
         MOZ_ENABLE_WAYLAND=0 SDL_VIDEODRIVER=x11 \
-        CLUTTER_BACKEND=x11 "$BIN" --log maverick=info
+        CLUTTER_BACKEND=x11 "$BIN" --log "${MAVERICK_LOG:-maverick=info}"
 }
 
 # A nested WM is a separate desktop session. A private bus prevents a

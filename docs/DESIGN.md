@@ -68,8 +68,9 @@ src/
   appmenu/dbus.rs  the org.gtk.Menus client
   appmenu/off.rs   the stub for a build without D-Bus
   tray.rs       the tray's types, and which backend is compiled
-  tray/sni.rs   the StatusNotifierItem watcher
+  tray/sni.rs   the StatusNotifierItem watcher and DBusMenu reader
   tray/off.rs   the stub for a build without D-Bus
+  xembed.rs     the older XEmbed tray manager
 
 maverick-ui/    shared theme, text, raster and wallpaper primitives
 maverick-login/ greetd greeter and its greetd/xsession packaging

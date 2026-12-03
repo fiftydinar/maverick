@@ -113,6 +113,8 @@ pub enum MenuEntry {
         /// The label with its mnemonic marker already resolved, so a drawing
         /// module never has to know about the underscore convention.
         label: String,
+        /// The mnemonics character from the label, when there is one.
+        mnemonic: Option<char>,
         /// The `org.gtk.Actions` action name, such as `app.new-window`. `None`
         /// for a heading that only opens a submenu.
         action: Option<String>,
@@ -149,6 +151,13 @@ impl MenuEntry {
         match self {
             Self::Separator => &[],
             Self::Item { submenu, .. } => submenu,
+        }
+    }
+
+    pub fn mnemonic(&self) -> Option<char> {
+        match self {
+            Self::Separator => None,
+            Self::Item { mnemonic, .. } => *mnemonic,
         }
     }
 

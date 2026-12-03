@@ -374,10 +374,11 @@ fn build(
             continue;
         }
 
-        let (label, _mnemonic) = label_and_mnemonic(entry.label.as_deref().unwrap_or_default());
+        let (label, mnemonic) = label_and_mnemonic(entry.label.as_deref().unwrap_or_default());
 
         out.push(MenuEntry::Item {
             label,
+            mnemonic,
             action,
             target: entry.target.clone(),
             submenu,
@@ -459,8 +460,10 @@ mod tests {
     }
 
     fn leaf(label: &str) -> MenuEntry {
+        let (label, mnemonic) = label_and_mnemonic(label);
         MenuEntry::Item {
-            label: label.into(),
+            label,
+            mnemonic,
             action: None,
             target: None,
             submenu: Vec::new(),
@@ -477,7 +480,7 @@ mod tests {
 
         assert_eq!(
             build(&menus, (0, 0), 0),
-            vec![leaf("File"), MenuEntry::Separator, leaf("Edit")]
+            vec![leaf("_File"), MenuEntry::Separator, leaf("_Edit")]
         );
     }
 
@@ -520,7 +523,7 @@ mod tests {
 
         assert_eq!(
             build(&menus, (0, 0), 0),
-            vec![leaf("File"), MenuEntry::Separator, leaf("Edit")]
+            vec![leaf("_File"), MenuEntry::Separator, leaf("_Edit")]
         );
     }
 

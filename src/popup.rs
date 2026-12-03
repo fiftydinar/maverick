@@ -237,12 +237,11 @@ impl Popup {
             PopupKey::Right | PopupKey::Enter => self.open_or_activate(x11, theme, text),
             PopupKey::Character(ch) => {
                 let entries = &self.levels[self.active_level].entries;
-                if let Some(index) = entries.iter().position(|entry| match entry {
-                    MenuEntry::Item { label, .. } => label
-                        .chars()
-                        .next()
-                        .is_some_and(|first| first.eq_ignore_ascii_case(&ch)),
-                    MenuEntry::Separator => false,
+                if let Some(index) = entries.iter().position(|entry| {
+                    entry
+                        .mnemonic()
+                        .or_else(|| entry.label().chars().next())
+                        .is_some_and(|first| first.eq_ignore_ascii_case(&ch))
                 }) {
                     self.selected = Some(index);
                     Ok(KeyOutcome::Changed)
@@ -418,6 +417,49 @@ struct Row {
     y: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_mnemonic_underline(
+    canvas: &mut Raster,
+    text: &TextEngine,
+    label: &str,
+    mnemonic: Option<char>,
+    x: f32,
+    baseline: f32,
+    font: f32,
+    colour: crate::theme::Rgba,
+    scale: f64,
+) {
+    let Some(mnemonic) = mnemonic else {
+        return;
+    };
+    let Some((byte, _)) = label
+        .char_indices()
+        .find(|(_, ch)| ch.eq_ignore_ascii_case(&mnemonic))
+    else {
+        return;
+    };
+    let prefix = &label[..byte];
+    let width = label[byte..]
+        .chars()
+        .next()
+        .map(|ch| text.measure(&ch.to_string(), font).0)
+        .unwrap_or(0.0);
+    let start = x + text.measure(prefix, font).0;
+    let y = baseline + (2.0 * scale as f32).max(1.0);
+    let height = (1.0 * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    if let Some(rect) = resvg::tiny_skia::Rect::from_xywh(start, y, width, height) {
+        pixmap.fill_rect(rect, &paint, resvg::tiny_skia::Transform::identity(), None);
+    }
+}
+
 fn first_selectable(entries: &[MenuEntry]) -> Option<usize> {
     entries
         .iter()
@@ -578,6 +620,17 @@ fn paint(
             baseline,
             font,
             theme.menu_foreground,
+        );
+        draw_mnemonic_underline(
+            &mut canvas,
+            text,
+            label,
+            entry.mnemonic(),
+            padding,
+            baseline,
+            font,
+            theme.menu_foreground,
+            scale,
         );
 
         if !submenu.is_empty() {

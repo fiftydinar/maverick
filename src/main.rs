@@ -28,6 +28,7 @@ mod tray;
 mod wallpaper;
 mod wm;
 mod x11;
+mod xembed;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

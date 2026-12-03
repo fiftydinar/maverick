@@ -38,6 +38,7 @@ x11rb = { version = "0.14", features = [
     "shape",
     "composite",
     "dpms",
+    "xinput",
 ] }
 
 # Vector-only theming. Every image the WM paints is rasterised from SVG at the

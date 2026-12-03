@@ -283,6 +283,15 @@ fn best_icon(values: &[u32], limit: u32) -> Option<(u32, u32, &[u32])> {
     best
 }
 
+/// Decode a `_NET_WM_ICON` property and scale its best entry.
+pub(crate) fn from_net_wm_icon(values: &[u32], size: u16) -> Option<Raster> {
+    if size == 0 {
+        return None;
+    }
+    let (width, height, pixels) = best_icon(values, u32::from(size) * 2)?;
+    Some(raster_from_argb(pixels, width, height, size))
+}
+
 /// Build a premultiplied RGBA raster from `_NET_WM_ICON` data, scaled to `size`.
 /// Premultiplied RGBA, scaled to a square. Public because the tray hands over
 /// pixels in exactly this form.
@@ -297,7 +306,8 @@ pub fn from_rgba(pixels: &[u8], width: u32, height: u32, size: u16) -> Option<Ra
         return None;
     }
 
-    Some(scale_rgba(pixels, width, height, size))
+    let (pixels, width, height) = trim_icon(pixels, width, height);
+    Some(scale_rgba(&pixels, width, height, size))
 }
 
 fn raster_from_argb(pixels: &[u32], width: u32, height: u32, size: u16) -> Raster {
@@ -317,6 +327,7 @@ fn raster_from_argb(pixels: &[u32], width: u32, height: u32, size: u16) -> Raste
         source.push(a);
     }
 
+    let (source, width, height) = trim_icon(&source, width, height);
     scale_rgba(&source, width, height, size)
 }
 
@@ -360,7 +371,116 @@ fn rasterise_image(bytes: &[u8], size: u16) -> Option<Raster> {
         rgba.push(a);
     }
 
+    let (rgba, width, height) = trim_icon(&rgba, width, height);
     Some(scale_rgba(&rgba, width, height, size))
+}
+
+/// Icons from Wine and a few legacy desktops are often a tiny glyph in a large
+/// transparent or uniformly coloured canvas. Cropping that canvas before
+/// scaling makes the visible mark fill the tray cell instead of staying a dot in
+/// the middle.
+fn trim_icon(source: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let (source, width, height) = trim_transparent(source, width, height);
+    trim_uniform_background(&source, width, height)
+}
+
+fn trim_transparent(source: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    if width == 0 || height == 0 {
+        return (source.to_vec(), width, height);
+    }
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    let mut found = false;
+
+    for y in 0..height {
+        for x in 0..width {
+            let offset = ((y * width + x) * 4) as usize;
+            if source.get(offset + 3).copied().unwrap_or(0) > 16 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found || (min_x == 0 && min_y == 0 && max_x + 1 == width && max_y + 1 == height) {
+        return (source.to_vec(), width, height);
+    }
+
+    let cropped_width = max_x - min_x + 1;
+    let cropped_height = max_y - min_y + 1;
+    let mut cropped = Vec::with_capacity((cropped_width * cropped_height * 4) as usize);
+    for y in min_y..=max_y {
+        let start = ((y * width + min_x) * 4) as usize;
+        let end = start + (cropped_width * 4) as usize;
+        if let Some(row) = source.get(start..end) {
+            cropped.extend_from_slice(row);
+        }
+    }
+    (cropped, cropped_width, cropped_height)
+}
+
+fn trim_uniform_background(source: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    if width < 3 || height < 3 {
+        return (source.to_vec(), width, height);
+    }
+    let corner = |x: u32, y: u32| -> [u8; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        [source[at], source[at + 1], source[at + 2], source[at + 3]]
+    };
+    let background = corner(0, 0);
+    if background[3] < 16 {
+        return (source.to_vec(), width, height);
+    }
+    for (x, y) in [(width - 1, 0), (0, height - 1), (width - 1, height - 1)] {
+        let other = corner(x, y);
+        if other[3] < 16 || colour_distance(background, other) > 24 {
+            return (source.to_vec(), width, height);
+        }
+    }
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = corner(x, y);
+            if pixel[3] > 16 && colour_distance(background, pixel) > 24 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found || (min_x == 0 && min_y == 0 && max_x + 1 == width && max_y + 1 == height) {
+        return (source.to_vec(), width, height);
+    }
+
+    let cropped_width = max_x - min_x + 1;
+    let cropped_height = max_y - min_y + 1;
+    let mut cropped = Vec::with_capacity((cropped_width * cropped_height * 4) as usize);
+    for y in min_y..=max_y {
+        let start = ((y * width + min_x) * 4) as usize;
+        let end = start + (cropped_width * 4) as usize;
+        if let Some(row) = source.get(start..end) {
+            cropped.extend_from_slice(row);
+        }
+    }
+    (cropped, cropped_width, cropped_height)
+}
+
+fn colour_distance(a: [u8; 4], b: [u8; 4]) -> u32 {
+    let dr = i32::from(a[0]) - i32::from(b[0]);
+    let dg = i32::from(a[1]) - i32::from(b[1]);
+    let db = i32::from(a[2]) - i32::from(b[2]);
+    (dr * dr + dg * dg + db * db) as u32
 }
 
 /// Bilinear scale to a square. Icons are square in every theme that matters and
@@ -557,6 +677,41 @@ mod tests {
 
         assert_eq!(icon.width, 32);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn transparent_padding_is_trimmed_before_scaling() {
+        let mut pixels = vec![0u8; 8 * 8 * 4];
+        for y in 2..6 {
+            for x in 3..6 {
+                let at = ((y * 8 + x) * 4) as usize;
+                pixels[at] = 0xff;
+                pixels[at + 3] = 0xff;
+            }
+        }
+        let raster = from_rgba(&pixels, 8, 8, 16).expect("a scaled icon");
+        assert_eq!(raster.width, 16);
+        assert_eq!(raster.data[3], 0xff);
+    }
+
+    #[test]
+    fn a_small_mark_in_an_opaque_canvas_fills_the_result() {
+        let mut pixels = vec![0u8; 8 * 8 * 4];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 0xff;
+        }
+        for y in 2..6 {
+            for x in 2..6 {
+                let at = ((y * 8 + x) * 4) as usize;
+                pixels[at] = 0xff;
+                pixels[at + 1] = 0;
+                pixels[at + 2] = 0;
+            }
+        }
+        let raster = from_rgba(&pixels, 8, 8, 16).expect("scaled");
+        let centre = ((8 * 16 + 8) * 4) as usize;
+        assert_eq!(raster.data[centre], 0xff);
+        assert_eq!(raster.data[centre + 1], 0);
     }
 
     #[test]

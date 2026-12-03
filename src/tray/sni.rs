@@ -39,6 +39,7 @@ use futures_util::StreamExt;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use super::{TrayClick, TrayItem};
+use crate::appmenu::MenuEntry;
 
 /// The interface every tray item implements.
 const IFACE: &str = "org.kde.StatusNotifierItem";
@@ -64,6 +65,8 @@ enum Event {
         x: i32,
         y: i32,
     },
+    /// Activate one item of a fetched `com.canonical.dbusmenu` menu.
+    MenuActivate { id: String, item_id: i32 },
     /// The safety net fired.
     Reconcile,
 }
@@ -75,6 +78,9 @@ struct Shared {
     /// Incremented whenever the item list changes, so the bar can skip a
     /// repaint when nothing moved.
     generation: AtomicU64,
+    /// A context menu fetched from DBusMenu, waiting for the bar.
+    menu: Option<(String, Vec<MenuEntry>)>,
+    menu_generation: AtomicU64,
 }
 
 impl Shared {
@@ -98,6 +104,15 @@ impl Shared {
             self.generation.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    fn publish_menu(&mut self, id: String, entries: Vec<MenuEntry>) {
+        self.menu = Some((id, entries));
+        self.menu_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn take_menu(&mut self) -> Option<(String, Vec<MenuEntry>)> {
+        self.menu.take()
+    }
 }
 
 /// Whether two readings describe the same icon.
@@ -112,6 +127,7 @@ fn same(before: &TrayItem, after: &TrayItem) -> bool {
         && before.title == after.title
         && before.icon_name == after.icon_name
         && before.icon_theme_path == after.icon_theme_path
+        && before.menu_path == after.menu_path
         && before.needs_attention == after.needs_attention
         && match (&before.icon_pixels, &after.icon_pixels) {
             (None, None) => true,
@@ -120,15 +136,13 @@ fn same(before: &TrayItem, after: &TrayItem) -> bool {
         }
 }
 
+#[derive(Clone)]
 pub struct TrayHost {
     shared: Arc<Mutex<Shared>>,
     /// Clicks go straight into the tray thread's queue. Sending never blocks:
     /// the channel is unbounded, and a click the thread cannot process yet is
     /// worth queuing anyway.
     events: UnboundedSender<Event>,
-    /// `None` when the thread could not be spawned, which leaves an empty tray
-    /// rather than a failed WM.
-    _thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl TrayHost {
@@ -142,7 +156,7 @@ impl TrayHost {
         let thread_shared = Arc::clone(&shared);
         let thread_events = events.clone();
 
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("maverick-tray".into())
             .spawn(move || {
                 if let Err(err) = run(thread_shared, thread_events, receiver) {
@@ -155,11 +169,7 @@ impl TrayHost {
             })
             .ok();
 
-        Ok(Self {
-            shared,
-            events,
-            _thread: thread,
-        })
+        Ok(Self { shared, events })
     }
 
     pub fn snapshot(&self) -> Vec<TrayItem> {
@@ -185,8 +195,22 @@ impl TrayHost {
             .and_then(|shared| shared.items.get(index).map(|item| item.id.clone()));
 
         if let Some(id) = id {
+            tracing::debug!(%id, ?click, x, y, "tray SNI click");
             let _ = self.events.send(Event::Click { id, click, x, y });
         }
+    }
+
+    /// Take a DBusMenu tree fetched for the last context-menu click.
+    pub fn take_menu(&self) -> Option<(String, Vec<MenuEntry>)> {
+        self.shared.lock().ok()?.take_menu()
+    }
+
+    /// Deliver a click to one DBusMenu item.
+    pub fn menu_event(&self, id: &str, item_id: i32) {
+        let _ = self.events.send(Event::MenuActivate {
+            id: id.to_string(),
+            item_id,
+        });
     }
 }
 
@@ -208,49 +232,62 @@ fn run(
 async fn drive(
     shared: Arc<Mutex<Shared>>,
     events: UnboundedSender<Event>,
-    receiver: UnboundedReceiver<Event>,
+    mut receiver: UnboundedReceiver<Event>,
 ) -> Result<()> {
-    let state = TrayState::default();
-
-    // Try to own the name first. Losing it is the nested case, not an error.
-    match own_watcher(Arc::clone(&shared), events.clone()).await {
-        Ok(connection) => {
-            tracing::info!("system tray watcher running");
-            spawn_event_sources(&events);
-            serve(&connection, shared, state, receiver, None).await;
-        }
-        Err(err) => {
-            tracing::info!(
-                %err,
-                "another StatusNotifierWatcher owns the name; attaching as a host"
-            );
-            let connection = zbus::connection::Builder::session()
-                .method_timeout(Duration::from_secs(2))
-                .build()
-                .await
-                .context("cannot connect to the session bus")?;
-
-            let watcher = StatusNotifierWatcherProxy::new(&connection)
-                .await
-                .context("cannot reach the existing StatusNotifierWatcher")?;
-
-            let host = connection
-                .unique_name()
-                .map(|name| name.as_str().to_string())
-                .unwrap_or_else(|| "maverick".to_string());
-            if let Err(err) = watcher.register_status_notifier_host(&host).await {
-                tracing::debug!(%err, "cannot register as a StatusNotifier host");
+    let mut state = TrayState::default();
+    loop {
+        let takeover = match own_watcher(Arc::clone(&shared), events.clone()).await {
+            Ok(connection) => {
+                tracing::info!("system tray watcher running");
+                spawn_event_sources(&events);
+                serve(&connection, &shared, &mut state, &mut receiver, None).await
             }
+            Err(err) => {
+                tracing::info!(
+                    %err,
+                    "another StatusNotifierWatcher owns the name; attaching as a host"
+                );
+                let connection = zbus::connection::Builder::session()
+                    .method_timeout(Duration::from_secs(2))
+                    .build()
+                    .await
+                    .context("cannot connect to the session bus")?;
 
-            spawn_event_sources(&events);
-            spawn_registration_monitor(events.clone());
+                let watcher = StatusNotifierWatcherProxy::new(&connection)
+                    .await
+                    .context("cannot reach the existing StatusNotifierWatcher")?;
 
-            tracing::info!("system tray attached to the existing watcher");
-            serve(&connection, shared, state, receiver, Some(watcher)).await;
+                let host = connection
+                    .unique_name()
+                    .map(|name| name.as_str().to_string())
+                    .unwrap_or_else(|| "maverick".to_string());
+                if let Err(err) = watcher.register_status_notifier_host(&host).await {
+                    tracing::debug!(%err, "cannot register as a StatusNotifier host");
+                }
+
+                spawn_event_sources(&events);
+                spawn_registration_monitor(events.clone());
+
+                tracing::info!("system tray attached to the existing watcher");
+                serve(
+                    &connection,
+                    &shared,
+                    &mut state,
+                    &mut receiver,
+                    Some(watcher),
+                )
+                .await
+            }
+        };
+
+        if !takeover {
+            return Ok(());
         }
-    }
 
-    Ok(())
+        // The other watcher left. Try to take the name over on the next pass;
+        // the item cache stays, so icons do not blink while ownership moves.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Start the bus subscriptions and the safety-net timer.
@@ -484,9 +521,12 @@ impl TrayState {
 
     /// Read one item. One `GetAll` round trip, not six `Get` calls.
     async fn read(&mut self, connection: &zbus::Connection, id: &str) -> Result<TrayItem> {
-        let proxy = self.proxy(connection, id).await?;
+        let _proxy = self.proxy(connection, id).await?;
+        let (service, path) = split_id(id);
+        let properties_proxy =
+            zbus::Proxy::new(connection, service, path, "org.freedesktop.DBus.Properties").await?;
 
-        let reply = proxy.call_method("GetAll", &(IFACE,)).await?;
+        let reply = properties_proxy.call_method("GetAll", &(IFACE,)).await?;
         let properties: HashMap<String, zbus::OwnedVariant> = reply
             .body()
             .deserialize()
@@ -495,6 +535,7 @@ impl TrayState {
         let title = text(&properties, "Title").unwrap_or_default();
         let icon_name = text(&properties, "IconName").unwrap_or_default();
         let icon_theme_path = text(&properties, "IconThemePath").unwrap_or_default();
+        let menu_path = object_path(&properties, "Menu").unwrap_or_default();
         let status = text(&properties, "Status").unwrap_or_else(|| "Active".to_string());
         let item_id = text(&properties, "Id").unwrap_or_else(|| split_id(id).0.to_string());
 
@@ -507,6 +548,7 @@ impl TrayState {
             title: if title.is_empty() { item_id } else { title },
             icon_name,
             icon_theme_path,
+            menu_path,
             icon_pixels,
             needs_attention: status.eq_ignore_ascii_case("NeedsAttention"),
         })
@@ -586,6 +628,13 @@ fn text(properties: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<S
     String::try_from(properties.get(key)?.try_clone().ok()?).ok()
 }
 
+fn object_path(properties: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<String> {
+    let value = properties.get(key)?.try_clone().ok()?;
+    let path = zbus::OwnedObjectPath::try_from(value).ok()?;
+    let path = path.to_string();
+    (!path.is_empty() && path != "/").then_some(path)
+}
+
 /// FNV-1a over the raw bytes of a pixmap entry.
 ///
 /// Cheap enough to run on every change: one exclusive-or and one multiply per
@@ -648,15 +697,15 @@ fn decode(array: &zbus::Array, width: u32, height: u32) -> Option<Vec<u8>> {
 /// The event loop. Everything the tray does arrives here.
 async fn serve<'a>(
     connection: &'a zbus::Connection,
-    shared: Arc<Mutex<Shared>>,
-    mut state: TrayState,
-    mut events: UnboundedReceiver<Event>,
+    shared: &Arc<Mutex<Shared>>,
+    state: &mut TrayState,
+    events: &mut UnboundedReceiver<Event>,
     watcher: Option<StatusNotifierWatcherProxy<'a>>,
-) {
+) -> bool {
     // The opening read, so the tray is populated before the first event.
     if let Some(watcher) = &watcher {
-        let ids = watcher_ids(connection, watcher, &mut state).await;
-        reconcile(connection, &shared, &mut state, ids).await;
+        let ids = watcher_ids(connection, watcher, state).await;
+        reconcile(connection, shared, state, ids).await;
     }
 
     while let Some(event) = events.recv().await {
@@ -665,13 +714,17 @@ async fn serve<'a>(
                 // Recorded first: a read that fails now still has to be retried
                 // by the next reconcile.
                 state.announce(&id);
-                read_and_publish(connection, &shared, &mut state, id).await;
+                read_and_publish(connection, shared, state, id).await;
             }
             Event::Changed(id) => {
                 state.announce(&id);
-                read_and_publish(connection, &shared, &mut state, id).await;
+                read_and_publish(connection, shared, state, id).await;
             }
             Event::OwnerGone(name) => {
+                if name == "org.kde.StatusNotifierWatcher" && watcher.is_some() {
+                    tracing::info!("the other StatusNotifierWatcher left; taking over");
+                    return true;
+                }
                 // A name is a prefix of an id only up to the slash, so
                 // `:1.42` does not take `:1.420`'s icon with it.
                 let prefix = format!("{name}/");
@@ -691,23 +744,38 @@ async fn serve<'a>(
                 }
             }
             Event::Click { id, click, x, y } => {
+                if matches!(click, TrayClick::ContextMenu) {
+                    if open_dbus_menu(connection, shared, &id).await {
+                        continue;
+                    }
+                    if let Ok(mut shared) = shared.lock() {
+                        shared.publish_menu(id.clone(), Vec::new());
+                    }
+                }
                 if let Err(err) = call_item(connection, &id, click, x, y).await {
                     tracing::debug!(%err, id, "tray click not delivered");
+                }
+            }
+            Event::MenuActivate { id, item_id } => {
+                if let Err(err) = call_menu_event(connection, &id, item_id).await {
+                    tracing::debug!(%err, id, "tray menu item not delivered");
                 }
             }
             Event::Reconcile => {
                 let ids = match &watcher {
                     // Secondary: the watcher knows the full list, including any
                     // item whose registration we missed entirely.
-                    Some(watcher) => watcher_ids(connection, watcher, &mut state).await,
+                    Some(watcher) => watcher_ids(connection, watcher, state).await,
                     // Owned: nothing else knows the list, so retry everything
                     // that announced itself, read or not.
                     None => state.announced.clone(),
                 };
-                reconcile(connection, &shared, &mut state, ids).await;
+                reconcile(connection, shared, state, ids).await;
             }
         }
     }
+
+    false
 }
 
 /// Ask the watcher which items exist, resolving the path-only ones.
@@ -823,6 +891,128 @@ async fn read_and_publish(
         items.push(item);
         shared.publish(items);
     }
+}
+
+async fn open_dbus_menu(
+    connection: &zbus::Connection,
+    shared: &Arc<Mutex<Shared>>,
+    id: &str,
+) -> bool {
+    let menu_path = shared.lock().ok().and_then(|shared| {
+        shared
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.menu_path.clone())
+    });
+    let Some(menu_path) = menu_path.filter(|path| !path.is_empty()) else {
+        return false;
+    };
+
+    match fetch_dbus_menu(connection, id, &menu_path).await {
+        Ok(entries) => {
+            tracing::debug!(id, count = entries.len(), "tray DBusMenu layout");
+            if let Ok(mut shared) = shared.lock() {
+                shared.publish_menu(id.to_string(), entries);
+            }
+            true
+        }
+        Err(err) => {
+            tracing::debug!(%err, id, "cannot read the tray item's DBusMenu");
+            false
+        }
+    }
+}
+
+async fn fetch_dbus_menu(
+    connection: &zbus::Connection,
+    id: &str,
+    menu_path: &str,
+) -> Result<Vec<MenuEntry>> {
+    let (service, _) = split_id(id);
+    let proxy = zbus::Proxy::new(connection, service, menu_path, "com.canonical.dbusmenu").await?;
+    let reply = proxy
+        .call_method("GetLayout", &(0i32, -1i32, &[] as &[&str]))
+        .await?;
+    let (_revision, layout): (u32, DbusLayout) = reply.body().deserialize()?;
+    Ok(layout
+        .2
+        .iter()
+        .filter_map(dbus_menu_entry)
+        .collect::<Vec<_>>())
+}
+
+type DbusLayout = (
+    i32,
+    HashMap<String, zbus::OwnedVariant>,
+    Vec<zbus::OwnedVariant>,
+);
+
+fn dbus_menu_entry(value: &zbus::OwnedVariant) -> Option<MenuEntry> {
+    let structure = zbus::Structure::try_from(value.try_clone().ok()?).ok()?;
+    let fields = structure.fields();
+    let id = fields.first().and_then(|value| i32::try_from(value).ok())?;
+    let properties = fields
+        .get(1)
+        .and_then(|value| HashMap::<String, zbus::OwnedVariant>::try_from(value.clone()).ok())
+        .unwrap_or_default();
+    let children = fields
+        .get(2)
+        .and_then(|value| Vec::<zbus::OwnedVariant>::try_from(value.clone()).ok())
+        .unwrap_or_default();
+
+    let kind = text_property(&properties, "type").unwrap_or_default();
+    if kind == "separator" {
+        return Some(MenuEntry::Separator);
+    }
+    if property_false(&properties, "visible") {
+        return None;
+    }
+
+    let label = text_property(&properties, "label").unwrap_or_default();
+    let children: Vec<MenuEntry> = children.iter().filter_map(dbus_menu_entry).collect();
+    let (label, mnemonic) = crate::appmenu::label_and_mnemonic(&label);
+
+    Some(MenuEntry::Item {
+        label,
+        mnemonic,
+        action: children.is_empty().then(|| id.to_string()),
+        target: None,
+        submenu: children,
+    })
+}
+
+fn text_property(properties: &HashMap<String, zbus::OwnedVariant>, key: &str) -> Option<String> {
+    String::try_from(properties.get(key)?.try_clone().ok()?).ok()
+}
+
+fn property_false(properties: &HashMap<String, zbus::OwnedVariant>, key: &str) -> bool {
+    properties
+        .get(key)
+        .and_then(|value| bool::try_from(value.try_clone().ok()?).ok())
+        == Some(false)
+}
+
+async fn call_menu_event(connection: &zbus::Connection, id: &str, item_id: i32) -> Result<()> {
+    let (service, path) = split_id(id);
+    let menu_path = {
+        let proxy = zbus::Proxy::new(connection, service, path, IFACE).await?;
+        proxy
+            .get_property::<zbus::OwnedObjectPath>("Menu")
+            .await
+            .ok()
+            .map(|path| path.to_string())
+    };
+    let Some(menu_path) = menu_path else {
+        return Ok(());
+    };
+
+    let proxy = zbus::Proxy::new(connection, service, menu_path, "com.canonical.dbusmenu").await?;
+    let data = zbus::Variant::from(0i32);
+    let _ = proxy
+        .call_method("Event", &(item_id, "clicked", data, 0u32))
+        .await;
+    Ok(())
 }
 
 async fn call_item(
@@ -958,6 +1148,7 @@ mod tests {
             title: title.into(),
             icon_name: String::new(),
             icon_theme_path: String::new(),
+            menu_path: String::new(),
             icon_pixels: pixels,
             needs_attention: false,
         }

@@ -74,6 +74,16 @@ pub trait Module {
     fn glyphs(&self, _size: u16) -> Vec<(String, Raster)> {
         Vec::new()
     }
+
+    /// The tray host, when this module owns one. The bar uses it for menus
+    /// that arrive asynchronously after a right click.
+    fn tray_host(&self) -> Option<crate::tray::TrayHost> {
+        None
+    }
+
+    fn xembed_host(&self) -> Option<crate::xembed::XEmbedHost> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +168,10 @@ pub struct Bar {
     /// Window previews for a multi-window dock item.
     thumbnails: Option<ThumbPopup>,
     thumb_item: Option<usize>,
+    /// Where the next DBusMenu context menu should open, in root coordinates.
+    pending_tray_menu: Option<(i16, i16)>,
+    /// The item that owns the currently open DBusMenu.
+    tray_menu_id: Option<String>,
     launcher_pending: Option<String>,
     /// Whether launcher rows show application icons.
     launcher_icons: bool,
@@ -181,6 +195,8 @@ enum PopupSource {
     AppMenu(usize),
     /// A launcher row's context menu, holding an index into `Menu::entries`.
     Launcher(usize),
+    /// A `com.canonical.dbusmenu` tree fetched for a tray item.
+    Tray,
 }
 
 /// A short pulse at the last activated position in the bar.
@@ -280,6 +296,8 @@ impl Bar {
             calendar: None,
             thumbnails: None,
             thumb_item: None,
+            pending_tray_menu: None,
+            tray_menu_id: None,
             launcher_pending: None,
             launcher_icons,
             popup_pending: None,
@@ -610,6 +628,30 @@ impl Bar {
             self.close_thumbnails(&wm.x11);
             return Ok(hover_changed);
         };
+
+        // Moving across the top-level application menu switches the open
+        // cascade. Without this the pointer can open one menu and then sit on
+        // another, which is not how a menu bar behaves.
+        if self.modules[module_index].name() == "appmenu"
+            && matches!(self.popup_source, Some(PopupSource::AppMenu(_)))
+        {
+            let mut cursor = 0i32;
+            for (entry_index, width) in appmenu_buttons(&self.appmenu.entries, self.scale, &wm.text)
+            {
+                if offset >= cursor && offset < cursor + width {
+                    if self.popup_source != Some(PopupSource::AppMenu(entry_index)) {
+                        let left = self.positions.get(module_index).copied().unwrap_or(0);
+                        let anchor = self.popup_anchor(left + cursor);
+                        self.open_appmenu(wm, entry_index, anchor)?;
+                        self.paint_popup(wm)?;
+                        wm.x11.flush();
+                    }
+                    return Ok(true);
+                }
+                cursor += width;
+            }
+        }
+
         if self.modules[module_index].name() != "dock" {
             self.close_thumbnails(&wm.x11);
             return Ok(hover_changed);
@@ -728,6 +770,8 @@ impl Bar {
     fn close_appmenu(&mut self, x11: &X11) {
         self.popup_source = None;
         self.popup_pending = None;
+        self.pending_tray_menu = None;
+        self.tray_menu_id = None;
         if let Some(mut popup) = self.popup.take() {
             popup.close(x11);
         }
@@ -951,6 +995,18 @@ impl Bar {
         }
     }
 
+    fn activate_tray_menu(&self, action: &str) {
+        let Some(id) = self.tray_menu_id.as_deref() else {
+            return;
+        };
+        let Ok(item_id) = action.parse::<i32>() else {
+            return;
+        };
+        if let Some(host) = self.modules.iter().find_map(|module| module.tray_host()) {
+            host.menu_event(id, item_id);
+        }
+    }
+
     /// A click inside the cascade.
     fn click_popup(
         &mut self,
@@ -979,6 +1035,7 @@ impl Bar {
                         tracing::debug!(action, "menu action");
                         self.appmenu.host.activate(&action, target);
                     }
+                    Some(PopupSource::Tray) => self.activate_tray_menu(&action),
                     None => {}
                 }
                 self.popup = Some(popup);
@@ -1031,9 +1088,11 @@ impl Bar {
                         tracing::debug!(action, "menu action");
                         self.appmenu.host.activate(&action, target);
                     }
+                    Some(PopupSource::Tray) => self.activate_tray_menu(&action),
                     None => {}
                 }
                 popup.close(&wm.x11);
+                self.tray_menu_id = None;
                 self.popup_source = None;
                 true
             }
@@ -1084,6 +1143,36 @@ impl Bar {
         for module in &mut self.modules {
             if module.update(now) {
                 dirty = true;
+            }
+        }
+
+        if let Some(host) = self.modules.iter().find_map(|module| module.tray_host())
+            && let Some((id, entries)) = host.take_menu()
+            && let Some(anchor) = self.pending_tray_menu.take()
+        {
+            if entries.is_empty() {
+                self.pending_tray_menu = None;
+            } else {
+                self.close_launcher(&wm.x11);
+                self.close_calendar(&wm.x11);
+                self.close_appmenu(&wm.x11);
+                match crate::popup::Popup::open(
+                    &wm.x11,
+                    &mut wm.theme,
+                    &wm.text,
+                    anchor,
+                    entries,
+                    self.scale,
+                ) {
+                    Ok(popup) => {
+                        self.popup = Some(popup);
+                        self.popup_source = Some(PopupSource::Tray);
+                        self.tray_menu_id = Some(id);
+                        self.paint_popup(wm)?;
+                        dirty = true;
+                    }
+                    Err(err) => tracing::warn!(%err, "cannot open the tray menu"),
+                }
             }
         }
 
@@ -1253,30 +1342,38 @@ impl Bar {
         let context = wm.bar_context(self.output_index);
         let glyphs = self.rasterise_glyphs(wm);
         let clock = current_clock(&self.clock_format);
+        let pointer = (
+            i32::from(self.geometry.0) + x,
+            i32::from(self.geometry.1) + y,
+        );
 
-        let ctx = ModuleCtx {
-            text: &wm.text,
-            theme: &wm.theme,
-            bar: &context,
-            scale: self.scale,
-            height: i32::from(if self.vertical() {
-                self.geometry.2
-            } else {
-                self.height_px
-            }),
-            vertical: self.vertical(),
-            position: self.position,
-            clock,
-            tray_button: button,
-            pointer: (
-                i32::from(self.geometry.0) + x,
-                i32::from(self.geometry.1) + y,
-            ),
-            glyphs: &glyphs,
-            appmenu: &self.appmenu.entries,
+        let tray_context =
+            self.modules[index].name() == "tray" && button == crate::tray::TrayClick::ContextMenu;
+        if tray_context {
+            tracing::debug!(offset, pointer = ?pointer, "tray context menu requested");
+        }
+
+        let action = {
+            let ctx = ModuleCtx {
+                text: &wm.text,
+                theme: &wm.theme,
+                bar: &context,
+                scale: self.scale,
+                height: i32::from(if self.vertical() {
+                    self.geometry.2
+                } else {
+                    self.height_px
+                }),
+                vertical: self.vertical(),
+                position: self.position,
+                clock,
+                tray_button: button,
+                pointer,
+                glyphs: &glyphs,
+                appmenu: &self.appmenu.entries,
+            };
+            self.modules[index].click(offset, width, &ctx)
         };
-
-        let action = self.modules[index].click(offset, width, &ctx);
         let should_flash = (action.is_some() || self.modules[index].name() == "tray")
             && !matches!(button, crate::tray::TrayClick::Scroll { .. });
         if should_flash {
@@ -1322,6 +1419,12 @@ impl Bar {
                 self.close_appmenu(&wm.x11);
                 self.close_calendar(&wm.x11);
             }
+        }
+
+        // Set this after the generic "dismiss" path above; that path clears
+        // pending popups, and a right click on a tray item is not a dismissal.
+        if tray_context {
+            self.pending_tray_menu = Some((pointer.0 as i16, pointer.1 as i16));
         }
 
         if should_flash {
@@ -1540,6 +1643,58 @@ impl Bar {
         Ok(false)
     }
 
+    fn place_xembed(&self, wm: &Wm) {
+        let Some(index) = self
+            .modules
+            .iter()
+            .position(|module| module.name() == "tray")
+        else {
+            return;
+        };
+        let Some(host) = self.modules[index].xembed_host() else {
+            return;
+        };
+        let count = host.count();
+        if count == 0 {
+            return;
+        }
+
+        let cell = (GLYPH * self.scale).round().max(1.0) as i32;
+        let gap = (ITEM_GAP * self.scale).round() as i32;
+        let span = (count as i32 * cell + (count.saturating_sub(1)) as i32 * gap).max(1);
+        let left = self.positions.get(index).copied().unwrap_or(0);
+        let (x, y, width, height) = self.geometry;
+        let (x, y, width, height) = if self.vertical() {
+            (
+                x,
+                y.saturating_add(left as i16),
+                width,
+                span.min(i32::from(height)) as u16,
+            )
+        } else {
+            (
+                x.saturating_add(left as i16),
+                y,
+                span.min(i32::from(width)) as u16,
+                height,
+            )
+        };
+        let background = u32::from(wm.theme.bar_background.r) << 16
+            | u32::from(wm.theme.bar_background.g) << 8
+            | u32::from(wm.theme.bar_background.b);
+        host.set_geometry(
+            x,
+            y,
+            width,
+            height,
+            background,
+            self.vertical(),
+            self.window,
+            self.geometry.0,
+            self.geometry.1,
+        );
+    }
+
     fn paint_bar(&mut self, wm: &mut Wm) -> Result<()> {
         let (width, height) = (self.geometry.2, self.geometry.3);
         let vertical = self.vertical();
@@ -1608,6 +1763,7 @@ impl Bar {
 
         let module_gap = (ITEM_GAP * self.scale).round() as i32;
         self.positions = layout_modules(&mut self.widths, &spacers, axis_length, module_gap);
+        self.place_xembed(wm);
 
         for (index, module) in self.modules.iter().enumerate() {
             let x = self.positions[index];
@@ -2200,6 +2356,17 @@ impl Module for AppMenuModule {
                     px,
                     ctx.theme.bar_foreground,
                 );
+                crate::popup::draw_mnemonic_underline(
+                    canvas,
+                    ctx.text,
+                    entry.label(),
+                    entry.mnemonic(),
+                    (cursor + padding) as f32,
+                    baseline,
+                    px,
+                    ctx.theme.bar_foreground,
+                    ctx.scale,
+                );
             }
 
             cursor += width;
@@ -2540,8 +2707,11 @@ struct CachedGlyphs {
 
 struct TrayModule {
     host: crate::tray::TrayHost,
+    xembed: crate::xembed::XEmbedHost,
     count: usize,
+    xembed_count: usize,
     generation: u64,
+    xembed_generation: u64,
     /// Rasterised icons, kept between paints.
     ///
     /// A fresh `IconCache` per paint was the expensive part: it made every
@@ -2558,8 +2728,11 @@ impl TrayModule {
             // Starting never fails: an unavailable bus leaves an empty tray.
             host: crate::tray::TrayHost::start()
                 .expect("TrayHost::start is infallible by construction"),
+            xembed: crate::xembed::XEmbedHost::start(),
             count: 0,
+            xembed_count: 0,
             generation: 0,
+            xembed_generation: 0,
             glyphs: std::cell::RefCell::new(None),
         }
     }
@@ -2570,14 +2743,23 @@ impl Module for TrayModule {
         "tray"
     }
 
+    fn tray_host(&self) -> Option<crate::tray::TrayHost> {
+        Some(self.host.clone())
+    }
+
+    fn xembed_host(&self) -> Option<crate::xembed::XEmbedHost> {
+        Some(self.xembed.clone())
+    }
+
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        if self.count == 0 {
+        let count = self.count + self.xembed_count;
+        if count == 0 {
             return 0;
         }
         let cell = (GLYPH * ctx.scale).round().max(1.0) as u16;
         let gap = (ITEM_GAP * ctx.scale).round() as u16;
-        cell.saturating_mul(self.count as u16)
-            .saturating_add(gap.saturating_mul(self.count.saturating_sub(1) as u16))
+        cell.saturating_mul(count as u16)
+            .saturating_add(gap.saturating_mul(count.saturating_sub(1) as u16))
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
@@ -2585,14 +2767,12 @@ impl Module for TrayModule {
         let step = cell + (ITEM_GAP * ctx.scale).round() as i32;
 
         for index in 0..self.count {
+            let slot = self.xembed_count + index;
             let (px, py) = if ctx.vertical {
-                (
-                    (i32::from(canvas.width) - cell) / 2,
-                    x + index as i32 * step,
-                )
+                ((i32::from(canvas.width) - cell) / 2, x + slot as i32 * step)
             } else {
                 (
-                    x + index as i32 * step,
+                    x + slot as i32 * step,
                     (i32::from(canvas.height) - cell) / 2,
                 )
             };
@@ -2621,19 +2801,27 @@ impl Module for TrayModule {
 
     fn update(&mut self, _now: SystemTime) -> bool {
         let generation = self.host.generation();
-        if generation == self.generation {
+        let xembed_generation = self.xembed.generation();
+        if generation == self.generation && xembed_generation == self.xembed_generation {
             return false;
         }
 
         self.generation = generation;
         self.count = self.host.snapshot().len();
+        self.xembed_generation = xembed_generation;
+        self.xembed_count = self.xembed.count();
         true
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
         let gap = (ITEM_GAP * ctx.scale).round() as i32;
-        let index = item_index(offset.max(0), cell, gap)?;
+        let step = cell + gap;
+        let relative = offset - self.xembed_count as i32 * step;
+        if relative < 0 {
+            return None;
+        }
+        let index = item_index(relative, cell, gap)?;
 
         if index >= self.count {
             return None;
@@ -2642,6 +2830,7 @@ impl Module for TrayModule {
         // Left activates, middle asks for the secondary action, right opens the
         // item's own menu. All three are the item's decision; the bar only
         // reports which button was used.
+        tracing::debug!(index, button = ?ctx.tray_button, "tray module click");
         self.host
             .click(index, ctx.tray_button, ctx.pointer.0, ctx.pointer.1);
         None
@@ -3098,59 +3287,22 @@ impl Module for DockBarModule {
                 blit(canvas, &placeholder, px, py, opacity);
             }
 
-            let (indicator, colour) = if item.focused {
-                (
-                    ((icon as f32 * 0.22).round() as i32).max(3),
-                    ctx.theme.indicator,
-                )
-            } else if item.window.is_some() {
-                (
-                    ((icon as f32 * 0.15).round() as i32).max(2),
-                    ctx.theme.indicator_inactive,
-                )
-            } else {
-                (0, ctx.theme.accent)
-            };
-            if indicator > 0 {
-                let dot = indicator.min(icon).max(1);
-                let (x0, y0) = if ctx.vertical {
-                    (
-                        if ctx.position == DockPosition::Right {
-                            (2.0 * ctx.scale).round() as i32
-                        } else {
-                            i32::from(canvas.width) - dot - (2.0 * ctx.scale).round() as i32
-                        },
-                        cursor + (icon - dot) / 2,
-                    )
-                } else {
-                    (
-                        cursor + (icon - dot) / 2,
-                        i32::from(canvas.height) - dot - (2.0 * ctx.scale).round() as i32,
-                    )
-                };
-                let asset = if item.focused {
-                    "indicator"
-                } else {
-                    "indicator-inactive"
-                };
-                if let Some(image) = ctx.glyphs.get(&format!("dock-{asset}-{}", dot as u16)) {
-                    blit(canvas, image, x0, y0, 1.0);
-                } else {
-                    fill_squircle(canvas, x0, y0, dot as u16, dot as u16, colour);
-                }
-            }
-
-            if item.windows.len() > 1 {
-                crate::dock::draw_count_badge(
+            if item.window.is_some() {
+                crate::dock::draw_window_indicators(
                     canvas,
                     ctx.text,
                     px,
                     py,
                     icon,
                     item.windows.len(),
+                    item.focused,
+                    ctx.vertical,
+                    ctx.position == DockPosition::Right,
                     ctx.scale,
+                    ctx.theme.indicator,
+                    ctx.theme.indicator_inactive,
                     ctx.theme.accent,
-                    ctx.theme.bar_background,
+                    ctx.theme.bar_foreground,
                 );
             }
 
@@ -3875,6 +4027,7 @@ fn draw_centered(
 fn popup_item(label: impl Into<String>, action: impl Into<String>) -> crate::appmenu::MenuEntry {
     crate::appmenu::MenuEntry::Item {
         label: label.into(),
+        mnemonic: None,
         action: Some(action.into()),
         target: None,
         submenu: Vec::new(),
@@ -3993,7 +4146,7 @@ impl Menu {
             .map(|(index, _)| index)
             .collect();
         self.scroll = 0;
-        self.selected = None;
+        self.selected = (!self.filtered.is_empty()).then_some(0);
         self.dirty = true;
     }
 
@@ -4334,7 +4487,7 @@ impl Menu {
             let y = (row as i32 + 1) * row_height;
             let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
 
-            let colour = if self.selected == Some(*index) {
+            let colour = if self.selected == Some(offset) {
                 theme.selection
             } else {
                 theme.menu_foreground
@@ -4393,40 +4546,6 @@ impl Menu {
 
         canvas
     }
-}
-
-/// Fill a superellipse squircle in a canvas.
-fn fill_squircle(
-    canvas: &mut Raster,
-    x: i32,
-    y: i32,
-    width: u16,
-    height: u16,
-    colour: crate::theme::Rgba,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(path) =
-        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
-    else {
-        return;
-    };
-    let Some(mut pixmap) = canvas.pixmap() else {
-        return;
-    };
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color(tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
-    ));
-    paint.anti_alias = true;
-    pixmap.fill_path(
-        &path,
-        &paint,
-        tiny_skia::FillRule::Winding,
-        tiny_skia::Transform::identity(),
-        None,
-    );
 }
 
 /// Fill a rounded rectangle in a canvas.

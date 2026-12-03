@@ -822,69 +822,22 @@ impl Dock {
             let opacity = if item.running() { 1.0 } else { 0.7 };
             blit(&mut canvas, &raster, left, top, opacity);
 
-            // Running/focused indicator: a small squircle, not a line. Hover
-            // keeps its neutral pill; the dot stays readable inside it.
-            let (indicator, colour) = if item.focused {
-                (
-                    (icon_px as f32 * 0.18)
-                        .round()
-                        .max((4.0 * self.scale) as f32) as i32,
-                    wm.theme.indicator,
-                )
-            } else if item.running() {
-                (
-                    (icon_px as f32 * 0.12)
-                        .round()
-                        .max((3.0 * self.scale) as f32) as i32,
-                    wm.theme.indicator_inactive,
-                )
-            } else {
-                (0, wm.theme.accent)
-            };
-
-            if indicator > 0 {
-                let dot = indicator.min(icon_px).max(1);
-                let (x0, y0) = if vertical {
-                    let x0 = if self.position == DockPosition::Right {
-                        (self.scale).round().max(1.0) as i32
-                    } else {
-                        i32::from(width) - dot - (self.scale).round().max(1.0) as i32
-                    };
-                    (x0, cursor + (icon_px - dot) / 2)
-                } else {
-                    (
-                        cursor + (icon_px - dot) / 2,
-                        i32::from(height) - dot - (self.scale).round().max(1.0) as i32,
-                    )
-                };
-                let asset = if item.focused {
-                    "indicator"
-                } else {
-                    "indicator-inactive"
-                };
-                if let Some(image) = wm
-                    .theme
-                    .has_asset(asset)
-                    .then(|| wm.theme.image(asset, dot as u16, dot as u16))
-                    .flatten()
-                {
-                    blit(&mut canvas, &image, x0, y0, 1.0);
-                } else {
-                    fill_squircle(&mut canvas, x0, y0, dot as u16, dot as u16, colour);
-                }
-            }
-
-            if item.windows.len() > 1 {
-                draw_count_badge(
+            if item.running() {
+                draw_window_indicators(
                     &mut canvas,
                     &wm.text,
                     left,
                     top,
                     icon_px,
                     item.windows.len(),
+                    item.focused,
+                    vertical,
+                    self.position == DockPosition::Right,
                     self.scale,
+                    wm.theme.indicator,
+                    wm.theme.indicator_inactive,
                     wm.theme.accent,
-                    wm.theme.bar_background,
+                    wm.theme.bar_foreground,
                 );
             }
 
@@ -977,48 +930,79 @@ impl Dock {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_count_badge(
+pub fn draw_window_indicators(
     canvas: &mut Raster,
     text: &TextEngine,
     left: i32,
     top: i32,
     icon: i32,
     count: usize,
+    focused: bool,
+    vertical: bool,
+    right_side: bool,
     scale: f64,
+    indicator: Rgba,
+    inactive: Rgba,
     accent: Rgba,
     foreground: Rgba,
 ) {
-    let size = (15.0 * scale).round().max(10.0) as i32;
-    let x = left + icon - size - (2.0 * scale) as i32;
-    let y = top + icon - size - (2.0 * scale) as i32;
-    for row in y..y + size {
-        for col in x..x + size {
-            if row < 0
-                || col < 0
-                || row >= i32::from(canvas.height)
-                || col >= i32::from(canvas.width)
-            {
-                continue;
-            }
-            let offset = ((row * i32::from(canvas.width) + col) * 4) as usize;
-            canvas.data[offset] = accent.r;
-            canvas.data[offset + 1] = accent.g;
-            canvas.data[offset + 2] = accent.b;
-            canvas.data[offset + 3] = 0xff;
-        }
+    if count == 0 || icon <= 0 {
+        return;
     }
 
-    let label = count.min(99).to_string();
-    let px = (8.0 * scale).max(7.0) as f32;
-    let (width, _) = text.measure(&label, px);
-    text.draw(
-        canvas,
-        &label,
-        (x + size / 2) as f32 - width / 2.0,
-        (y + size / 2) as f32 + px * 0.36,
-        px,
-        foreground.with_alpha(0xff),
-    );
+    let dots = count.min(3);
+    let dot = ((icon as f32 * 0.10).round() as i32).max(2);
+    let gap = (dot / 2).max(1);
+    let total = dots as i32 * dot + (dots.saturating_sub(1) as i32) * gap;
+    let colour = if focused { indicator } else { inactive };
+
+    for index in 0..dots {
+        let (x, y) = if vertical {
+            let x = if right_side {
+                left + icon - dot - (2.0 * scale).round() as i32
+            } else {
+                left + (2.0 * scale).round() as i32
+            };
+            (x, top + (icon - total) / 2 + index as i32 * (dot + gap))
+        } else {
+            (
+                left + (icon - total) / 2 + index as i32 * (dot + gap),
+                top + icon - dot - (2.0 * scale).round() as i32,
+            )
+        };
+        fill_squircle(canvas, x, y, dot as u16, dot as u16, colour);
+    }
+
+    if count > 3 {
+        let label = count.min(99).to_string();
+        let px = (8.0 * scale).max(7.0) as f32;
+        let (label_width, _) = text.measure(&label, px);
+        let (x, baseline) = if vertical {
+            (
+                if right_side {
+                    left + icon - label_width.round() as i32 - 1
+                } else {
+                    left + 1
+                },
+                top + (2.0 * scale).round() as i32 + px as i32,
+            )
+        } else {
+            (
+                left + icon - label_width.round() as i32 - 1,
+                top + px as i32 + 1,
+            )
+        };
+        text.draw(
+            canvas,
+            &label,
+            x as f32,
+            baseline as f32,
+            px,
+            foreground.with_alpha(0xff),
+        );
+    }
+
+    let _ = accent;
 }
 
 fn fill_squircle(canvas: &mut Raster, x: i32, y: i32, width: u16, height: u16, colour: Rgba) {

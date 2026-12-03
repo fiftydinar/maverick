@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ChangeWindowAttributesAux, ConfigWindow, ConfigureWindowAux, ConnectionExt as _,
@@ -82,6 +82,15 @@ pub struct Wm {
     /// Windows whose stored geometry was changed outside `apply_placement`, so
     /// the unchanged-rect fast path must not skip their next configure.
     placement_dirty: std::collections::HashSet<Window>,
+    touch: TouchGesture,
+}
+
+#[derive(Default)]
+struct TouchGesture {
+    points: std::collections::HashMap<(u16, u32), (f64, f64)>,
+    start: Option<(f64, f64)>,
+    last: Option<(f64, f64)>,
+    max_points: usize,
 }
 
 struct Drag {
@@ -276,12 +285,16 @@ impl Wm {
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
             placement_dirty: std::collections::HashSet::new(),
+            touch: TouchGesture::default(),
         };
 
         wm.announce();
         wm.grab_keys()?;
         wm.grab_buttons()?;
         wm.select_randr()?;
+        if let Err(err) = wm.enable_touch() {
+            tracing::debug!(%err, "XInput2 touch gestures unavailable");
+        }
 
         // One surface per output: a bar drawn at one density across two
         // monitors is wrong on one of them by construction.
@@ -304,6 +317,34 @@ impl Wm {
         wm.apply_wallpaper();
 
         Ok(wm)
+    }
+
+    fn enable_touch(&self) -> Result<()> {
+        use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiEventMask, XIEventMask};
+
+        if self
+            .x11
+            .conn
+            .extension_information(x11rb::protocol::xinput::X11_EXTENSION_NAME)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        self.x11.conn.xinput_xi_query_version(2, 2)?.reply()?;
+        let mask = XiEventMask {
+            deviceid: 0,
+            mask: vec![
+                XIEventMask::TOUCH_BEGIN
+                    | XIEventMask::TOUCH_UPDATE
+                    | XIEventMask::TOUCH_END
+                    | XIEventMask::TOUCH_OWNERSHIP,
+            ],
+        };
+        self.x11
+            .conn
+            .xinput_xi_select_events(self.x11.root, &[mask])?;
+        self.x11.flush();
+        Ok(())
     }
 
     /// A launcher is an override-redirect window, so it never takes focus from
@@ -2177,13 +2218,29 @@ impl Wm {
                 // adopted, which is exactly what the Xvfb session test caught.
                 let synthetic = event.response_type & 0x80 != 0;
                 let from_client = event.event == event.window;
+                // A reparented client that withdraws itself (Wine hiding to
+                // the tray, for example) unmaps into its frame, not into the
+                // root. Treat that as the client leaving instead of leaving an
+                // empty decorated frame behind.
+                let from_frame = self.clients.iter().any(|client| {
+                    client.window == event.window && client.frame == Some(event.event)
+                });
 
-                if from_client && !synthetic {
+                if !synthetic && (from_client || from_frame) {
                     self.unmanage(event.window);
                 }
             }
             Event::DestroyNotify(event) => {
                 self.unmanage(event.window);
+            }
+            Event::XinputTouchBegin(event) => {
+                self.touch_begin(event.deviceid, event.detail, event.root_x, event.root_y);
+            }
+            Event::XinputTouchUpdate(event) => {
+                self.touch_update(event.deviceid, event.detail, event.root_x, event.root_y);
+            }
+            Event::XinputTouchEnd(event) => {
+                self.touch_end(event.deviceid, event.detail);
             }
             Event::KeyPress(event) => {
                 self.handle_key(event.detail, event.state.into(), event.time);
@@ -2599,6 +2656,79 @@ impl Wm {
         self.keymap.sym_to_code.get(&keysym).copied() == Some(keycode)
     }
 
+    fn touch_begin(&mut self, device: u16, id: u32, x: i32, y: i32) {
+        self.touch.points.insert((device, id), point_16_16(x, y));
+        self.touch.max_points = self.touch.max_points.max(self.touch.points.len());
+        self.touch.last = Some(touch_centroid(&self.touch.points));
+        if self.touch.points.len() >= 3 && self.touch.start.is_none() {
+            self.touch.start = self.touch.last;
+        }
+    }
+
+    fn touch_update(&mut self, device: u16, id: u32, x: i32, y: i32) {
+        self.touch.points.insert((device, id), point_16_16(x, y));
+        self.touch.last = Some(touch_centroid(&self.touch.points));
+        if self.touch.points.len() >= 3 && self.touch.start.is_none() {
+            self.touch.start = self.touch.last;
+        }
+    }
+
+    fn touch_end(&mut self, device: u16, id: u32) {
+        self.touch.points.remove(&(device, id));
+        if self.touch.points.len() >= 3 {
+            return;
+        }
+
+        let start = self.touch.start.take();
+        let end = self.touch.last.take();
+        let max_points = std::mem::take(&mut self.touch.max_points);
+        self.touch.points.clear();
+
+        let (Some(start), Some(end)) = (start, end) else {
+            return;
+        };
+        if max_points < 3 {
+            return;
+        }
+
+        let dx = end.0 - start.0;
+        let dy = end.1 - start.1;
+        let threshold = 80.0;
+        if dx.abs() > dy.abs() && dx.abs() > threshold {
+            let count = self.workspaces.len();
+            if count > 1 {
+                let next = if dx < 0.0 {
+                    (self.current_workspace + 1) % count
+                } else {
+                    (self.current_workspace + count - 1) % count
+                };
+                self.switch_workspace(next);
+            }
+        } else if dy < -threshold {
+            self.toggle_launcher();
+        }
+    }
+
+    fn toggle_launcher(&mut self) {
+        let output_index = self.focused_output_index();
+        let mut bars = std::mem::take(&mut self.bars);
+        let mut failure = None;
+
+        for bar in &mut bars {
+            if bar.output_index() == output_index {
+                bar.toggle_launcher(&self.x11);
+                if let Err(err) = bar.paint(self) {
+                    failure = Some(err);
+                }
+            }
+        }
+
+        self.bars = bars;
+        if let Some(err) = failure {
+            tracing::warn!(%err, "cannot redraw the bar");
+        }
+    }
+
     fn handle_key(&mut self, keycode: Keycode, state: u16, _time: u32) {
         let mods = state & 0x00ff;
 
@@ -2733,27 +2863,7 @@ impl Wm {
                     let _ = self.x11.ask_close(window);
                 }
             }
-            Action::Launcher => {
-                // Open the launcher on the output the focused window is on, so
-                // it appears where the user is looking.
-                let output_index = self.focused_output_index();
-                let mut bars = std::mem::take(&mut self.bars);
-                let mut failure = None;
-
-                for bar in &mut bars {
-                    if bar.output_index() == output_index {
-                        bar.toggle_launcher(&self.x11);
-                        if let Err(err) = bar.paint(self) {
-                            failure = Some(err);
-                        }
-                    }
-                }
-
-                self.bars = bars;
-                if let Some(err) = failure {
-                    tracing::warn!(%err, "cannot redraw the bar");
-                }
-            }
+            Action::Launcher => self.toggle_launcher(),
             Action::ToggleLayout => {
                 let workspace = &mut self.workspaces[self.current_workspace];
                 workspace.mode = match workspace.mode {
@@ -3844,6 +3954,21 @@ fn compositor_running(x11: &X11) -> bool {
         .and_then(|cookie| cookie.reply().ok())
         .map(|owner| owner.owner != x11rb::NONE)
         .unwrap_or(false)
+}
+
+fn point_16_16(x: i32, y: i32) -> (f64, f64) {
+    (f64::from(x) / 65536.0, f64::from(y) / 65536.0)
+}
+
+fn touch_centroid(points: &std::collections::HashMap<(u16, u32), (f64, f64)>) -> (f64, f64) {
+    if points.is_empty() {
+        return (0.0, 0.0);
+    }
+    let count = points.len() as f64;
+    let (x, y) = points
+        .values()
+        .fold((0.0, 0.0), |(x, y), point| (x + point.0, y + point.1));
+    (x / count, y / count)
 }
 
 fn parse_action(text: &str) -> Option<Action> {
