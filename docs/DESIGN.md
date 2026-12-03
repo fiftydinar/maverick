@@ -22,6 +22,15 @@ is meant to sit in:
    size and scale; text is rasterised the same way. No bitmap asset is ever
    stretched, which is what makes fractional scales look right.
 
+## Visual direction
+
+The intended look is a compact hybrid of MeeGo and Metro: flat surfaces, a
+dense edge bar, generous spacing between items, rounded hover pills, and a
+launcher that can put application icons on the left of each row. This is a
+design goal, not an accident of the implementation. Launcher icons have a
+config switch (`[bar.module_options.launcher] icons`) because the typographic
+version is a valid variant of the same direction.
+
 ## Layout
 
 ```
@@ -126,7 +135,16 @@ so focus-follows-mouse ignores them. Otherwise an ungrab with the cursor over
 the window underneath hands focus back to it and raises it over the window that
 was just moved.
 
-### Layout
+### Visual direction
+
+The intended look is a compact hybrid of MeeGo and Metro: flat surfaces, a
+dense edge bar, generous spacing between items, rounded hover pills, and a
+launcher that can put application icons on the left of each row. This is a
+design goal, not an accident of the implementation. Launcher icons have a
+config switch (`[bar.module_options.launcher] icons`) because the typographic
+version is a valid variant of the same direction.
+
+## Layout
 
 `layout::arrange` returns `Vec<Placement>` for a workspace. Both modes go through
 it, so the code that moves windows never branches on the mode:

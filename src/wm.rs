@@ -72,6 +72,8 @@ pub struct Wm {
     launcher_grabbed: bool,
     /// Click pulse on a decoration button.
     decor_flash: Option<(Window, (i32, i32), Instant)>,
+    /// Title-bar button under the pointer.
+    decor_hover: Option<(Window, Button)>,
     /// Root background, per output and workspace.
     wallpaper: crate::wallpaper::WallpaperState,
     caffeine: crate::caffeine::Caffeine,
@@ -269,6 +271,7 @@ impl Wm {
             last_drag_redraw: None,
             launcher_grabbed: false,
             decor_flash: None,
+            decor_hover: None,
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
             arrange_pending: false,
@@ -761,7 +764,8 @@ impl Wm {
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
-                    | EventMask::ENTER_WINDOW,
+                    | EventMask::ENTER_WINDOW
+                    | EventMask::LEAVE_WINDOW,
             ),
         )?;
 
@@ -1905,6 +1909,10 @@ impl Wm {
                         .clamp(0.0, 1.0),
                 )
             });
+        let hover = self
+            .decor_hover
+            .filter(|(target, _)| *target == window)
+            .map(|(_, button)| button);
 
         let client = client.clone();
 
@@ -1920,10 +1928,38 @@ impl Wm {
             font_size,
             scale,
             flash,
+            hover,
         };
 
         if let Err(err) = decor::draw_frame(&self.x11, &mut self.theme, &self.text, spec) {
             tracing::warn!(%err, "cannot draw decoration");
+        }
+    }
+
+    fn update_decor_hover(&mut self, frame: Window, x: i16, y: i16) {
+        let Some(client) = self
+            .clients
+            .iter()
+            .find(|client| client.frame == Some(frame))
+        else {
+            return;
+        };
+        let window = client.window;
+        let metrics = self.metrics().scaled(client.decoration_scale);
+        let (width, _) = metrics.frame_size(client.width, client.height);
+        let button = decor::button_at(
+            metrics,
+            &self.config.decorations.buttons,
+            width,
+            i32::from(x),
+            i32::from(y),
+        );
+        let next = button.map(|button| (window, button));
+
+        if next != self.decor_hover {
+            self.decor_hover = next;
+            self.redraw_decoration(window);
+            self.x11.flush();
         }
     }
 
@@ -2165,6 +2201,37 @@ impl Wm {
                     return Ok(());
                 }
 
+                if self.drag.is_none()
+                    && let Some(index) = self
+                        .docks
+                        .iter()
+                        .position(|dock| dock.contains(event.event))
+                {
+                    let mut dock = self.docks.remove(index);
+                    let result = dock.pointer_motion(
+                        self,
+                        i32::from(event.event_x),
+                        i32::from(event.event_y),
+                    );
+                    self.docks.insert(index, dock);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "dock hover failed");
+                    }
+                    self.x11.flush();
+                    return Ok(());
+                }
+
+                if self.drag.is_none()
+                    && let Some(index) = self
+                        .clients
+                        .iter()
+                        .position(|client| client.frame == Some(event.event))
+                {
+                    let frame = self.clients[index].frame.unwrap_or(event.event);
+                    self.update_decor_hover(frame, event.event_x, event.event_y);
+                    return Ok(());
+                }
+
                 // Pointer motion over the launcher moves the highlight. A drag
                 // cannot be active at the same time as the launcher, because
                 // opening it is a click on the bar.
@@ -2187,6 +2254,23 @@ impl Wm {
                 self.handle_motion(event);
             }
             Event::LeaveNotify(event) => {
+                if self.decor_hover.as_ref().is_some_and(|(_, _)| {
+                    self.clients
+                        .iter()
+                        .any(|client| client.frame == Some(event.event))
+                }) {
+                    self.decor_hover = None;
+                    if let Some(client) = self
+                        .clients
+                        .iter()
+                        .find(|client| client.frame == Some(event.event))
+                    {
+                        self.redraw_decoration(client.window);
+                    }
+                    self.x11.flush();
+                    return Ok(());
+                }
+
                 if let Some(index) = self
                     .bars
                     .iter()
@@ -2195,6 +2279,21 @@ impl Wm {
                     let mut bar = self.bars.remove(index);
                     bar.pointer_leave(self, event.event, event.root_x, event.root_y);
                     self.bars.insert(index, bar);
+                    self.x11.flush();
+                    return Ok(());
+                }
+
+                if let Some(index) = self
+                    .docks
+                    .iter()
+                    .position(|dock| dock.contains(event.event))
+                {
+                    let mut dock = self.docks.remove(index);
+                    let result = dock.pointer_leave(self);
+                    self.docks.insert(index, dock);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "dock leave failed");
+                    }
                     self.x11.flush();
                     return Ok(());
                 }
@@ -2223,6 +2322,15 @@ impl Wm {
                 // back over the window the user just moved.
                 if event.mode != x11rb::protocol::xproto::NotifyMode::NORMAL {
                     return Ok(());
+                }
+
+                if self.drag.is_none()
+                    && self
+                        .clients
+                        .iter()
+                        .any(|client| client.frame == Some(event.event))
+                {
+                    self.update_decor_hover(event.event, event.event_x, event.event_y);
                 }
 
                 // A drag owns focus until the button is released; following the

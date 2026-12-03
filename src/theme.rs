@@ -45,6 +45,10 @@ struct ThemeColors {
     menu_foreground: Option<String>,
     accent: Option<String>,
     border: Option<String>,
+    hover_background: Option<String>,
+    indicator: Option<String>,
+    indicator_inactive: Option<String>,
+    selection: Option<String>,
     background_opacity: Option<f32>,
 }
 
@@ -124,7 +128,7 @@ impl Rgba {
         format!("{:.3}", f32::from(self.a) / 255.0)
     }
 
-    fn to_tiny(self) -> tiny_skia::Color {
+    pub(crate) fn to_tiny(self) -> tiny_skia::Color {
         tiny_skia::Color::from_rgba8(self.r, self.g, self.b, self.a)
     }
 }
@@ -142,6 +146,14 @@ pub struct Theme {
     pub menu_foreground: Rgba,
     pub accent: Rgba,
     pub border: Rgba,
+    /// Neutral pill behind a hovered bar or dock item.
+    pub hover_background: Rgba,
+    /// Squircle for a focused running application.
+    pub indicator: Rgba,
+    /// Dimmer squircle for a running but unfocused application.
+    pub indicator_inactive: Rgba,
+    /// Selected launcher row and similarly emphasised controls.
+    pub selection: Rgba,
     pub corner_radius: u16,
     /// Opacity applied to the bar and title background SVGs.
     pub background_opacity: f32,
@@ -176,37 +188,65 @@ impl Theme {
             colors.bar_background.as_ref(),
             DEFAULT_BAR_BACKGROUND,
         ))?;
+        let bar_foreground = Rgba::parse(palette_value(
+            config.bar_foreground.as_ref(),
+            colors.bar_foreground.as_ref(),
+            DEFAULT_BAR_FOREGROUND,
+        ))?;
+        let menu_background = Rgba::parse(palette_value(
+            config.menu_background.as_ref(),
+            colors.menu_background.as_ref(),
+            DEFAULT_MENU_BACKGROUND,
+        ))?;
+        let menu_foreground = Rgba::parse(palette_value(
+            config.menu_foreground.as_ref(),
+            colors.menu_foreground.as_ref(),
+            DEFAULT_MENU_FOREGROUND,
+        ))?;
+        let accent = Rgba::parse(palette_value(
+            config.accent.as_ref(),
+            colors.accent.as_ref(),
+            DEFAULT_ACCENT,
+        ))?;
+        let border = Rgba::parse(palette_value(
+            config.border.as_ref(),
+            colors.border.as_ref(),
+            DEFAULT_BORDER,
+        ))?;
+        let optional = |user: Option<&String>, manifest: Option<&String>| -> Result<Option<Rgba>> {
+            user.or(manifest)
+                .map(|value| Rgba::parse(value))
+                .transpose()
+        };
+        let hover_background = optional(
+            config.hover_background.as_ref(),
+            colors.hover_background.as_ref(),
+        )?
+        .unwrap_or_else(|| bar_foreground.with_alpha(0x28));
+        let indicator =
+            optional(config.indicator.as_ref(), colors.indicator.as_ref())?.unwrap_or(accent);
+        let indicator_inactive = optional(
+            config.indicator_inactive.as_ref(),
+            colors.indicator_inactive.as_ref(),
+        )?
+        .unwrap_or_else(|| accent.with_alpha(0xb0));
+        let selection =
+            optional(config.selection.as_ref(), colors.selection.as_ref())?.unwrap_or(accent);
 
         let mut theme = Self {
             dir,
             cache: HashMap::new(),
             svg_trees: HashMap::new(),
             bar_background,
-            bar_foreground: Rgba::parse(palette_value(
-                config.bar_foreground.as_ref(),
-                colors.bar_foreground.as_ref(),
-                DEFAULT_BAR_FOREGROUND,
-            ))?,
-            menu_background: Rgba::parse(palette_value(
-                config.menu_background.as_ref(),
-                colors.menu_background.as_ref(),
-                DEFAULT_MENU_BACKGROUND,
-            ))?,
-            menu_foreground: Rgba::parse(palette_value(
-                config.menu_foreground.as_ref(),
-                colors.menu_foreground.as_ref(),
-                DEFAULT_MENU_FOREGROUND,
-            ))?,
-            accent: Rgba::parse(palette_value(
-                config.accent.as_ref(),
-                colors.accent.as_ref(),
-                DEFAULT_ACCENT,
-            ))?,
-            border: Rgba::parse(palette_value(
-                config.border.as_ref(),
-                colors.border.as_ref(),
-                DEFAULT_BORDER,
-            ))?,
+            bar_foreground,
+            menu_background,
+            menu_foreground,
+            accent,
+            border,
+            hover_background,
+            indicator,
+            indicator_inactive,
+            selection,
             corner_radius,
             background_opacity: opacity,
         };
@@ -218,6 +258,15 @@ impl Theme {
         }
 
         Ok(theme)
+    }
+
+    /// Whether the selected theme ships this SVG asset. Callers that have a
+    /// built-in vector fallback can use this to tell "no asset" from the
+    /// fallback shape `image` would otherwise return.
+    pub fn has_asset(&self, name: &str) -> bool {
+        self.dir
+            .as_deref()
+            .is_some_and(|dir| dir.join(format!("{name}.svg")).is_file())
     }
 
     /// Rasterise `name` at exactly `width` x `height`. `scale` only matters for
@@ -296,13 +345,21 @@ impl Theme {
     /// the file itself depend on Maverick.
     fn stylesheet(&self) -> String {
         format!(
-            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}",
+            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-stop-menu-bg{{stop-color:{menu_bg}}}             .mv-fill-menu-fg{{fill:{menu_fg}}}             .mv-stroke-menu-fg{{stroke:{menu_fg}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}             .mv-fill-hover{{fill:{hover_bg};fill-opacity:{hover_alpha}}}             .mv-fill-indicator{{fill:{indicator}}}             .mv-fill-indicator-inactive{{fill:{indicator_inactive};fill-opacity:{indicator_inactive_alpha}}}             .mv-fill-selection{{fill:{selection};fill-opacity:{selection_alpha}}}             .mv-stroke-selection{{stroke:{selection}}}",
             bar_bg = self.bar_background.hex6(),
             bar_fg = self.bar_foreground.hex6(),
             menu_bg = self.menu_background.hex6(),
             menu_alpha = self.menu_background.alpha(),
+            menu_fg = self.menu_foreground.hex6(),
             accent = self.accent.hex6(),
             border = self.border.hex6(),
+            hover_bg = self.hover_background.hex6(),
+            hover_alpha = self.hover_background.alpha(),
+            indicator = self.indicator.hex6(),
+            indicator_inactive = self.indicator_inactive.hex6(),
+            indicator_inactive_alpha = self.indicator_inactive.alpha(),
+            selection = self.selection.hex6(),
+            selection_alpha = self.selection.alpha(),
         )
     }
 
@@ -319,12 +376,22 @@ impl Theme {
             ("menu_foreground", self.menu_foreground),
             ("accent", self.accent),
             ("border", self.border),
+            ("hover_background", self.hover_background),
+            ("indicator", self.indicator),
+            ("indicator_inactive", self.indicator_inactive),
+            ("selection", self.selection),
         ] {
             out = out.replace(&format!("{{{{{name}}}}}"), &colour.hex6());
         }
 
         out.replace("{{bar_alpha}}", &self.bar_background.alpha())
             .replace("{{menu_alpha}}", &self.menu_background.alpha())
+            .replace("{{hover_alpha}}", &self.hover_background.alpha())
+            .replace(
+                "{{indicator_inactive_alpha}}",
+                &self.indicator_inactive.alpha(),
+            )
+            .replace("{{selection_alpha}}", &self.selection.alpha())
     }
 
     /// Shapes drawn in code, used when the theme has no SVG for something.
@@ -449,7 +516,7 @@ impl Theme {
 
 /// A rounded rectangle as a path. tiny-skia has no rounded-rect type, so the
 /// arcs are emitted as quadratics, which is visually identical at these radii.
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w / 2.0).min(h / 2.0);
     let (x0, y0, x1, y1) = (x, y, x + w, y + h);
 
@@ -553,6 +620,13 @@ mod tests {
         assert_eq!(theme.accent, Rgba::parse("#010203").unwrap());
         assert_eq!(theme.bar_background.a, 255);
         assert_eq!(theme.background_opacity, 0.5);
+        assert_eq!(
+            theme.hover_background,
+            theme.bar_foreground.with_alpha(0x28)
+        );
+        assert_eq!(theme.indicator, theme.accent);
+        assert_eq!(theme.indicator_inactive, theme.accent.with_alpha(0xb0));
+        assert_eq!(theme.selection, theme.accent);
 
         let override_config = ThemeConfig {
             accent: Some("#abcdef".into()),
@@ -563,11 +637,14 @@ mod tests {
 
         let rendered = theme.expand_tokens(
             "<rect fill=\"{{bar_background}}\" stroke=\"{{accent}}\"/>\
-             <stop stop-opacity=\"{{bar_alpha}}\"/>",
+             <stop stop-opacity=\"{{bar_alpha}}\"/>\
+             <rect fill=\"{{hover_background}}\" fill-opacity=\"{{hover_alpha}}\"/>",
         );
         assert!(rendered.contains("fill=\"#112233\""));
         assert!(rendered.contains("stroke=\"#abcdef\""));
         assert!(rendered.contains("stop-opacity=\"1.000\""));
+        assert!(rendered.contains("fill=\"#445566\""));
+        assert!(rendered.contains("fill-opacity=\"0.157\""));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

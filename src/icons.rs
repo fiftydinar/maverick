@@ -53,6 +53,15 @@ impl IconCache {
 
         roots.push(PathBuf::from("/usr/share/pixmaps"));
 
+        // Flatpak may not put its export trees in XDG_DATA_DIRS for every
+        // launcher environment, but its `.desktop` files name icons from them.
+        if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+            roots.push(PathBuf::from(data_home).join("flatpak/exports/share/icons"));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/share/flatpak/exports/share/icons"));
+        }
+        roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons"));
+
         // Host icons are needed for host desktop files seen through
         // `/run/host`; the container's own `/usr/share/icons` does not contain
         // them.
@@ -64,6 +73,27 @@ impl IconCache {
         }
         if Path::new("/run/host/usr/share/pixmaps").is_dir() {
             roots.push(PathBuf::from("/run/host/usr/share/pixmaps"));
+        }
+
+        // Host Flatpak exports. A container sees the host's system Flatpak
+        // installation under `/run/host`, and the `.desktop` files from that
+        // export name icons that are only in the matching export tree.
+        for path in [
+            "/run/host/var/lib/flatpak/exports/share/icons",
+            "/run/host/var/lib/snapd/desktop/icons",
+        ] {
+            if Path::new(path).is_dir() {
+                roots.push(PathBuf::from(path));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = Path::new(&home);
+            let user_exports = Path::new("/run/host")
+                .join(home.strip_prefix("/").unwrap_or(home))
+                .join(".local/share/flatpak/exports/share/icons");
+            if user_exports.is_dir() {
+                roots.push(user_exports);
+            }
         }
 
         Self {
@@ -121,7 +151,7 @@ impl IconCache {
             let text = std::str::from_utf8(&bytes).ok()?;
             rasterise_svg(text, size, size)?
         } else {
-            rasterise_png(&bytes, size)?
+            rasterise_image(&bytes, size)?
         };
 
         Some(raster)
@@ -315,38 +345,22 @@ fn rasterise_svg(text: &str, width: u16, height: u16) -> Option<Raster> {
     Some(raster)
 }
 
-fn rasterise_png(bytes: &[u8], size: u16) -> Option<Raster> {
-    let cursor = std::io::Cursor::new(bytes);
-    let decoder = png::Decoder::new(cursor);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info().clone();
+fn rasterise_image(bytes: &[u8], size: u16) -> Option<Raster> {
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
 
-    let mut buffer = vec![0; reader.output_buffer_size().unwrap_or(0)];
-    let frame = reader.next_frame(&mut buffer).ok()?;
-    let data = &buffer[..frame.buffer_size()];
-
-    // Normalise whatever came out of the decoder into premultiplied RGBA8.
-    let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
-    match frame.color_type {
-        png::ColorType::Rgba => {
-            for px in data.chunks_exact(4) {
-                let a = px[3];
-                rgba.push(premultiply(px[0], a));
-                rgba.push(premultiply(px[1], a));
-                rgba.push(premultiply(px[2], a));
-                rgba.push(a);
-            }
-        }
-        png::ColorType::Rgb => {
-            for px in data.chunks_exact(3) {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 0xff]);
-            }
-        }
-        png::ColorType::Grayscale | png::ColorType::GrayscaleAlpha => return None,
-        png::ColorType::Indexed => return None,
+    // `image` gives straight alpha; the rest of the WM works in premultiplied
+    // RGBA, and the scaler blends in that space.
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for px in image.pixels() {
+        let a = px[3];
+        rgba.push(premultiply(px[0], a));
+        rgba.push(premultiply(px[1], a));
+        rgba.push(premultiply(px[2], a));
+        rgba.push(a);
     }
 
-    Some(scale_rgba(&rgba, info.width, info.height, size))
+    Some(scale_rgba(&rgba, width, height, size))
 }
 
 /// Bilinear scale to a square. Icons are square in every theme that matters and

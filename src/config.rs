@@ -449,6 +449,14 @@ pub struct ThemeConfig {
     pub accent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hover_background: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indicator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indicator_inactive: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     /// Optional multiplier for the bar background's alpha, from 0.0 to 1.0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_opacity: Option<f32>,
@@ -464,6 +472,10 @@ impl Default for ThemeConfig {
             menu_foreground: None,
             accent: None,
             border: None,
+            hover_background: None,
+            indicator: None,
+            indicator_inactive: None,
+            selection: None,
             background_opacity: None,
         }
     }

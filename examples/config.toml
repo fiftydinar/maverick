@@ -45,6 +45,10 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 # Any `strftime` format. %a %d %b is the localised date, %H:%M the time.
 format = "%a %d %b %H:%M"
 
+[bar.module_options.launcher]
+# Show application icons on the left of launcher rows. Default: true.
+icons = true
+
 # `left`, `right`, `bottom`, or `top`. When this matches `[bar] position` the
 # bar draws the dock in its own module; otherwise it is a separate window on
 # this edge. `top` is the built-in default.
@@ -72,6 +76,10 @@ name = "maverick"
 # Optional color overrides; omitted values come from themes/maverick/theme.toml.
 # accent = "#4c9aff"
 # border = "#0a0d10"
+# hover_background = "#d8dee928"
+# indicator = "#4c9aff"
+# indicator_inactive = "#4c9affb0"
+# selection = "#4c9aff"
 # background_opacity = 0.9
 
 # Root background. Disabled by default so the WM does not fight a desktop shell

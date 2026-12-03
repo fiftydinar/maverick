@@ -134,6 +134,7 @@ pub struct FrameSpec<'a> {
     pub font_size: f32,
     pub scale: f64,
     pub flash: Option<(i32, i32, f32)>,
+    pub hover: Option<Button>,
 }
 
 pub fn draw_frame(
@@ -154,6 +155,7 @@ pub fn draw_frame(
         font_size,
         scale,
         flash,
+        hover,
     } = spec;
 
     if width == 0 || height == 0 {
@@ -195,6 +197,17 @@ pub fn draw_frame(
     let pin = buttons.contains(&Button::Pin);
 
     if button_size > 0 {
+        if pin && hover == Some(Button::Pin) {
+            paint_button_hover(
+                &mut canvas,
+                theme,
+                i32::from(metrics.side),
+                i32::from(metrics.side),
+                button_size,
+                scale,
+            );
+        }
+
         if pin
             && let Some(image) = theme.image("button-pin", button_size as u16, button_size as u16)
         {
@@ -232,6 +245,17 @@ pub fn draw_frame(
                 Button::Minimize => "button-minimize",
                 Button::Pin => continue,
             };
+
+            if hover == Some(*button) {
+                paint_button_hover(
+                    &mut canvas,
+                    theme,
+                    button_x,
+                    i32::from(metrics.side),
+                    button_size,
+                    scale,
+                );
+            }
 
             if let Some(image) = theme.image(name, button_size as u16, button_size as u16) {
                 let colour = if focused { 1.0 } else { 0.55 };
@@ -293,6 +317,49 @@ pub fn draw_frame(
     )?;
 
     Ok(())
+}
+
+/// Neutral pill behind a title-bar button. The optional `hover.svg` asset can
+/// replace the built-in rounded square, just like the bar/dock hover.
+fn paint_button_hover(
+    canvas: &mut Raster,
+    theme: &mut Theme,
+    x: i32,
+    y: i32,
+    size: i32,
+    scale: f64,
+) {
+    if let Some(image) = theme
+        .has_asset("hover")
+        .then(|| theme.image("hover", size as u16, size as u16))
+        .flatten()
+    {
+        blit(canvas, &image, x, y, 1.0);
+        return;
+    }
+
+    let Some(path) = crate::theme::rounded_rect(
+        x as f32 + scale as f32,
+        y as f32 + scale as f32,
+        (size as f32 - 2.0 * scale as f32).max(1.0),
+        (size as f32 - 2.0 * scale as f32).max(1.0),
+        size as f32 * 0.28,
+    ) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(theme.hover_background.to_tiny());
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn draw_click_flash(

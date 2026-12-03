@@ -33,8 +33,11 @@ use crate::theme::{Raster, Rgba};
 use crate::wm::Wm;
 use crate::x11::X11;
 
-/// Gap between items, in logical pixels.
-const ITEM_GAP: f64 = 7.0;
+/// Gap between items, in logical pixels. Must match the bar's item gap so a
+/// hover pill fits between two icons instead of covering one.
+const ITEM_GAP: f64 = 8.0;
+/// Empty space the hover pill adds on each side of an item, in logical pixels.
+const HOVER_PADDING: f64 = 4.0;
 /// Space between the icon strip and the dock's left/right edges.
 const DOCK_PADDING: f64 = 12.0;
 /// How long a click pulse lasts, matching the bar.
@@ -79,6 +82,8 @@ pub struct Dock {
     integrated: bool,
     geometry: (i16, i16, u16, u16),
     focused_class: Option<String>,
+    /// Item under the pointer, for the rounded hover pill.
+    hover: Option<usize>,
     click_flash: Option<ClickFlash>,
     /// Kept across paints: the themed and `_NET_WM_ICON` rasters are the most
     /// expensive part of a dock repaint, and a focus change repaints the dock.
@@ -151,6 +156,7 @@ impl Dock {
             integrated: wm.config.dock_on_bar_edge(),
             geometry: (0, 0, wm.x11.width, height_px),
             focused_class: None,
+            hover: None,
             click_flash: None,
             icons: IconCache::new(),
         };
@@ -210,6 +216,7 @@ impl Dock {
         };
 
         self.geometry = (x, y, width, height);
+        self.hover = None;
 
         wm.x11.conn.configure_window(
             self.window,
@@ -246,6 +253,84 @@ impl Dock {
 
     pub fn contains(&self, window: Window) -> bool {
         window == self.window
+    }
+
+    /// Show or move the rounded hover pill under the pointer.
+    pub fn pointer_motion(&mut self, wm: &mut Wm, x: i32, y: i32) -> Result<bool> {
+        let exact = self.slots.iter().position(|slot| {
+            x >= slot.left
+                && x < slot.left + slot.width
+                && y >= slot.top
+                && y < slot.top + slot.height
+        });
+        let hover = exact.or_else(|| {
+            let vertical = self.position.is_vertical();
+            let point = if vertical { y } else { x };
+            self.slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| {
+                    let start = if vertical { slot.top } else { slot.left };
+                    let end = start + if vertical { slot.height } else { slot.width };
+                    if point < start {
+                        start - point
+                    } else if point >= end {
+                        point - end + 1
+                    } else {
+                        0
+                    }
+                })
+                .map(|(index, _)| index)
+        });
+
+        if hover == self.hover {
+            return Ok(false);
+        }
+        self.hover = hover;
+        self.paint(wm)?;
+        wm.x11.flush();
+        Ok(true)
+    }
+
+    pub fn pointer_leave(&mut self, wm: &mut Wm) -> Result<bool> {
+        if self.hover.take().is_none() {
+            return Ok(false);
+        }
+        self.paint(wm)?;
+        wm.x11.flush();
+        Ok(true)
+    }
+
+    fn hover_rect(&self, index: usize) -> Option<(i32, i32, u16, u16)> {
+        if index >= self.items.len() {
+            return None;
+        }
+
+        let (_, _, width, height) = self.geometry;
+        let icon = i32::from(self.icon_px);
+        let gap = (ITEM_GAP * self.scale).round() as i32;
+        let count = self.items.len() as i32;
+        let total = count * icon + (count - 1).max(0) * gap;
+        let vertical = self.position.is_vertical();
+        let along = if vertical {
+            (i32::from(height) - total) / 2 + index as i32 * (icon + gap)
+        } else {
+            (i32::from(width) - total) / 2 + index as i32 * (icon + gap)
+        };
+
+        let pad = (HOVER_PADDING * self.scale).round() as i32;
+        let axis_length = i32::from(if vertical { height } else { width });
+        let thickness = i32::from(if vertical { width } else { height });
+        let cross = (thickness - pad * 2).max(1);
+        let start = (along - pad).max(0);
+        let end = (along + icon + pad).min(axis_length);
+        let length = (end - start).max(1);
+
+        if vertical {
+            Some((pad.max(0), start, cross as u16, length as u16))
+        } else {
+            Some((start, pad.max(0), length as u16, cross as u16))
+        }
     }
 
     /// Items the integrated bar module renders when the dock is on the top edge.
@@ -455,6 +540,7 @@ impl Dock {
     pub fn paint(&mut self, wm: &mut Wm) -> Result<()> {
         if self.items.is_empty() || self.integrated {
             self.slots.clear();
+            self.hover = None;
             return Ok(());
         }
 
@@ -489,6 +575,29 @@ impl Dock {
             (i32::from(height) - icon_px) / 2
         };
 
+        if let Some(index) = self.hover
+            && let Some((hx, hy, hw, hh)) = self.hover_rect(index)
+        {
+            if let Some(image) = wm
+                .theme
+                .has_asset("hover")
+                .then(|| wm.theme.image("hover", hw, hh))
+                .flatten()
+            {
+                blit(&mut canvas, &image, hx, hy, 1.0);
+            } else {
+                fill_rounded_rect(
+                    &mut canvas,
+                    hx,
+                    hy,
+                    hw,
+                    hh,
+                    hh.min(hw) as f32 / 2.0,
+                    wm.theme.hover_background,
+                );
+            }
+        }
+
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
 
@@ -516,60 +625,63 @@ impl Dock {
             let opacity = if item.running() { 1.0 } else { 0.7 };
             blit(&mut canvas, &raster, left, top, opacity);
 
-            // Indicator: under the icon on a bottom dock, beside it on a
-            // left or right column.
-            let indicator_width = if item.focused {
-                icon_px * 2 / 3
+            // Running/focused indicator: a small squircle, not a line. Hover
+            // keeps its neutral pill; the dot stays readable inside it.
+            let (indicator, colour) = if item.focused {
+                (
+                    (icon_px as f32 * 0.18)
+                        .round()
+                        .max((4.0 * self.scale) as f32) as i32,
+                    wm.theme.indicator,
+                )
             } else if item.running() {
-                icon_px / 3
+                (
+                    (icon_px as f32 * 0.12)
+                        .round()
+                        .max((3.0 * self.scale) as f32) as i32,
+                    wm.theme.indicator_inactive,
+                )
             } else {
-                0
+                (0, wm.theme.accent)
             };
 
-            if indicator_width > 0 {
-                let colour = if item.focused {
-                    wm.theme.accent
-                } else {
-                    wm.theme.bar_foreground
-                };
-
-                if vertical {
-                    // The indicator sits on the edge of the column nearest the
-                    // screen centre: the right side of a left column, the left
-                    // side of a right one.
+            if indicator > 0 {
+                let dot = indicator.min(icon_px).max(1);
+                let (x0, y0) = if vertical {
                     let x0 = if self.position == DockPosition::Right {
-                        1
+                        (self.scale).round().max(1.0) as i32
                     } else {
-                        i32::from(width) - 3
+                        i32::from(width) - dot - (self.scale).round().max(1.0) as i32
                     };
-                    let y0 = cursor + (icon_px - indicator_width) / 2;
-                    for y in y0..(y0 + indicator_width).min(i32::from(height)) {
-                        for x in x0..(x0 + 2).min(i32::from(width)) {
-                            if x < 0 || y < 0 {
-                                continue;
-                            }
-                            let offset = ((y * i32::from(width) + x) * 4) as usize;
-                            canvas.data[offset] = colour.r;
-                            canvas.data[offset + 1] = colour.g;
-                            canvas.data[offset + 2] = colour.b;
-                            canvas.data[offset + 3] = 0xff;
-                        }
-                    }
+                    (x0, cursor + (icon_px - dot) / 2)
                 } else {
-                    let x0 = cursor + (icon_px - indicator_width) / 2;
-                    let y0 = i32::from(height) - 3;
-                    for y in y0..(y0 + 2).min(i32::from(height)) {
-                        for x in x0..(x0 + indicator_width).min(i32::from(width)) {
-                            if x < 0 || y < 0 {
-                                continue;
-                            }
-                            let offset = ((y * i32::from(width) + x) * 4) as usize;
-                            canvas.data[offset] = colour.r;
-                            canvas.data[offset + 1] = colour.g;
-                            canvas.data[offset + 2] = colour.b;
-                            canvas.data[offset + 3] = 0xff;
-                        }
-                    }
+                    (
+                        cursor + (icon_px - dot) / 2,
+                        i32::from(height) - dot - (self.scale).round().max(1.0) as i32,
+                    )
+                };
+                let asset = if item.focused {
+                    "indicator"
+                } else {
+                    "indicator-inactive"
+                };
+                if let Some(image) = wm
+                    .theme
+                    .has_asset(asset)
+                    .then(|| wm.theme.image(asset, dot as u16, dot as u16))
+                    .flatten()
+                {
+                    blit(&mut canvas, &image, x0, y0, 1.0);
+                } else {
+                    fill_rounded_rect(
+                        &mut canvas,
+                        x0,
+                        y0,
+                        dot as u16,
+                        dot as u16,
+                        dot as f32 * 0.32,
+                        colour,
+                    );
                 }
             }
 
@@ -716,6 +828,44 @@ pub fn draw_count_badge(
         (y + size / 2) as f32 + px * 0.36,
         px,
         foreground.with_alpha(0xff),
+    );
+}
+
+fn fill_rounded_rect(
+    canvas: &mut Raster,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    radius: f32,
+    colour: Rgba,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(path) = crate::theme::rounded_rect(
+        x as f32,
+        y as f32,
+        f32::from(width),
+        f32::from(height),
+        radius,
+    ) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
     );
 }
 

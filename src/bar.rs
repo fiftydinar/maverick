@@ -34,6 +34,14 @@ use crate::x11::X11;
 const PADDING: f64 = 9.0;
 /// Glyph box for status icons, in logical pixels.
 const GLYPH: f64 = 18.0;
+/// Empty space the hover pill adds on each side of an item, in logical pixels.
+const HOVER_PADDING: f64 = 4.0;
+/// Between workspace pills and tray icons. Equal to two hover paddings, so a
+/// hovered item's pill ends exactly where the next item starts instead of
+/// covering it.
+const ITEM_GAP: f64 = HOVER_PADDING * 2.0;
+/// Workspace pill width before the gap, in logical pixels.
+const WORKSPACE_PILL: f64 = 21.0;
 /// How many launcher rows are shown at once.
 const MENU_ROWS: usize = 10;
 /// `strftime` format used by the clock when the config does not name one.
@@ -148,6 +156,8 @@ pub struct Bar {
     thumbnails: Option<ThumbPopup>,
     thumb_item: Option<usize>,
     launcher_pending: Option<String>,
+    /// Whether launcher rows show application icons.
+    launcher_icons: bool,
     popup_pending: Option<(usize, String)>,
     /// What opened the cascade, so a second click on the same app-menu button
     /// closes it, and a launcher context click knows which desktop entry it is
@@ -155,6 +165,9 @@ pub struct Bar {
     popup_source: Option<PopupSource>,
     last_paint: Option<SystemTime>,
     click_flash: Option<ClickFlash>,
+    /// Rounded hover pill beneath the bar item under the pointer, in bar
+    /// coordinates. Recomputed on motion so it follows the layout.
+    hover: Option<(i32, i32, u16, u16)>,
     geometry: (i16, i16, u16, u16),
 }
 
@@ -245,6 +258,7 @@ impl Bar {
         let modules = build_modules(&wm.config);
         let count = modules.len();
         let bar_clock_format = clock_format(wm.config.bar.module_options.get("clock"));
+        let launcher_icons = launcher_icons_enabled(wm.config.bar.module_options.get("launcher"));
 
         let mut bar = Self {
             window,
@@ -264,10 +278,12 @@ impl Bar {
             thumbnails: None,
             thumb_item: None,
             launcher_pending: None,
+            launcher_icons,
             popup_pending: None,
             popup_source: None,
             last_paint: None,
             click_flash: None,
+            hover: None,
             geometry: (0, 0, wm.x11.width, height_px),
         };
 
@@ -291,6 +307,7 @@ impl Bar {
         let (x, y, width, height) = bar_rect(self.position, ox, oy, ow, oh, margin, self.height_px);
 
         self.margin_px = margin.max(0) as u16;
+        self.hover = None;
         self.geometry = (x, y, width, height);
 
         wm.x11.conn.configure_window(
@@ -514,7 +531,7 @@ impl Bar {
         let x = i32::from(x).clamp(0, max_x) as i16;
         let y = i32::from(y).clamp(0, max_y) as i16;
 
-        match Menu::open(x11, (x, y, width, height), self.scale) {
+        match Menu::open(x11, (x, y, width, height), self.scale, self.launcher_icons) {
             Ok(menu) => self.menu = Some(menu),
             Err(err) => tracing::warn!(%err, "cannot open the launcher"),
         }
@@ -569,13 +586,22 @@ impl Bar {
             return Ok(false);
         }
 
-        let Some((module_index, offset, _)) = self.hit_test(x, y) else {
+        let target = self.hit_test(x, y);
+        let hover = target.and_then(|(index, offset, width)| self.hover_rect(index, offset, width));
+        let hover_changed = hover != self.hover;
+        if hover_changed {
+            self.hover = hover;
+            self.paint_bar(wm)?;
+            wm.x11.flush();
+        }
+
+        let Some((module_index, offset, _)) = target else {
             self.close_thumbnails(&wm.x11);
-            return Ok(false);
+            return Ok(hover_changed);
         };
         if self.modules[module_index].name() != "dock" {
             self.close_thumbnails(&wm.x11);
-            return Ok(false);
+            return Ok(hover_changed);
         }
 
         let (icon, gap, padding) = DockBarModule::metrics(self.scale);
@@ -586,6 +612,7 @@ impl Bar {
             return Ok(false);
         }
         let index = (relative / step) as usize;
+
         let context = wm.bar_context(self.output_index);
         let Some(item) = context.dock_items.get(index) else {
             self.close_thumbnails(&wm.x11);
@@ -657,6 +684,10 @@ impl Bar {
                 return;
             }
             self.close_thumbnails(&wm.x11);
+            if self.hover.take().is_some() {
+                let _ = self.paint_bar(wm);
+                wm.x11.flush();
+            }
         } else if self
             .thumbnails
             .as_ref()
@@ -1231,6 +1262,90 @@ impl Bar {
         None
     }
 
+    /// The pill under the pointer, in bar coordinates. Icons inside the dock,
+    /// tray and workspace modules get one cell each; text/icon modules get the
+    /// whole module, which already includes their padding.
+    fn hover_rect(&self, index: usize, offset: i32, width: u16) -> Option<(i32, i32, u16, u16)> {
+        let module = self.modules.get(index)?;
+        let name = module.name();
+        if name == "spacer" || width == 0 {
+            return None;
+        }
+
+        let left = self.positions.get(index).copied().unwrap_or(0);
+        let (start, length, content_end) = match name {
+            "dock" => {
+                let (icon, gap, padding) = DockBarModule::metrics(self.scale);
+                let relative = offset - padding;
+                let step = (icon + gap).max(1);
+                let item = item_index(relative, icon, gap)?;
+                (
+                    left + padding + item as i32 * step,
+                    icon,
+                    left + i32::from(width) - padding,
+                )
+            }
+            "tray" => {
+                let cell = (GLYPH * self.scale).round().max(1.0) as i32;
+                let gap = (ITEM_GAP * self.scale).round() as i32;
+                let step = cell + gap;
+                let relative = offset.max(0);
+                let item = item_index(relative, cell, gap)?;
+                (left + item as i32 * step, cell, left + i32::from(width))
+            }
+            "workspaces" => {
+                let pill = (WORKSPACE_PILL * self.scale).round().max(1.0) as i32;
+                let gap = (ITEM_GAP * self.scale).round() as i32;
+                let step = pill + gap;
+                let relative = offset.max(0);
+                let item = item_index(relative, pill, gap)?;
+                (left + item as i32 * step, pill, left + i32::from(width))
+            }
+            _ => (left, i32::from(width), left + i32::from(width)),
+        };
+
+        if start >= content_end || start + length > content_end {
+            return None;
+        }
+
+        // A little breathing room on each side makes the pill read as a
+        // button rather than a tight bounding box around a glyph.
+        let pad = (HOVER_PADDING * self.scale).round() as i32;
+        let axis_length = i32::from(if self.vertical() {
+            self.geometry.3
+        } else {
+            self.geometry.2
+        });
+        let raw_end = start + length;
+        let start = (start - pad).max(0);
+        let end = (raw_end + pad).min(axis_length);
+        let length = (end - start).max(1);
+
+        let margin = (4.0 * self.scale).round() as i32;
+        let thickness = if self.vertical() {
+            i32::from(self.geometry.2)
+        } else {
+            i32::from(self.geometry.3)
+        };
+        let cross = (thickness - margin * 2).max(1);
+
+        if self.vertical() {
+            Some((
+                margin.max(0),
+                start,
+                cross as u16,
+                length.clamp(1, i32::from(u16::MAX)) as u16,
+            ))
+        } else {
+            Some((
+                start,
+                margin.max(0),
+                length.clamp(1, i32::from(u16::MAX)) as u16,
+                cross as u16,
+            ))
+        }
+    }
+
     fn rasterise_glyphs(&self, wm: &mut Wm) -> HashMap<String, Raster> {
         let mut glyphs = HashMap::new();
         let size = (GLYPH * self.scale).round() as u16;
@@ -1278,6 +1393,18 @@ impl Bar {
             {
                 for (name, raster) in dock.bar_glyphs(x11, text, accent, size) {
                     glyphs.insert(name, raster);
+                }
+            }
+
+            // Optional SVG shapes for the running/focused squircle. The
+            // fallback is still the code-drawn rounded dot.
+            for (asset, weight) in [("indicator", 0.22), ("indicator-inactive", 0.15)] {
+                if !wm.theme.has_asset(asset) {
+                    continue;
+                }
+                let dot = ((i32::from(size) as f32 * weight).round() as u16).max(1);
+                if let Some(image) = wm.theme.image(asset, dot, dot) {
+                    glyphs.insert(format!("dock-{asset}-{dot}"), image);
                 }
             }
         }
@@ -1345,6 +1472,27 @@ impl Bar {
             blit(&mut canvas, &background, 0, 0, wm.theme.background_opacity);
         }
 
+        if let Some((x, y, width, height)) = self.hover {
+            if let Some(image) = wm
+                .theme
+                .has_asset("hover")
+                .then(|| wm.theme.image("hover", width, height))
+                .flatten()
+            {
+                blit(&mut canvas, &image, x, y, 1.0);
+            } else {
+                fill_rounded_rect(
+                    &mut canvas,
+                    x,
+                    y,
+                    width,
+                    height,
+                    height.min(width) as f32 / 2.0,
+                    wm.theme.hover_background,
+                );
+            }
+        }
+
         let context = wm.bar_context(self.output_index);
         let glyphs = self.rasterise_glyphs(wm);
         let clock = current_clock(&self.clock_format);
@@ -1375,7 +1523,8 @@ impl Bar {
             .map(|module| module.name() == "spacer")
             .collect();
 
-        self.positions = layout_modules(&mut self.widths, &spacers, axis_length);
+        let module_gap = (ITEM_GAP * self.scale).round() as i32;
+        self.positions = layout_modules(&mut self.widths, &spacers, axis_length, module_gap);
 
         for (index, module) in self.modules.iter().enumerate() {
             let x = self.positions[index];
@@ -1655,19 +1804,25 @@ fn bar_strut(
 ///
 /// The widths of the spacer modules are rewritten to the gaps they absorbed,
 /// so hit testing uses the same geometry as drawing.
-fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i32> {
+fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32, gap: i32) -> Vec<i32> {
     let count = widths.len();
     let mut positions = vec![0i32; count];
     if count == 0 {
         return positions;
     }
+    let gap = gap.max(0);
 
     let spacer_indices: Vec<usize> = (0..count)
         .filter(|&index| spacers.get(index).copied().unwrap_or(false))
         .collect();
 
-    let sum = |start: usize, end: usize, widths: &[u16]| -> i32 {
-        (start..end).map(|index| i32::from(widths[index])).sum()
+    let group = |start: usize, end: usize, widths: &[u16]| -> i32 {
+        let count = end.saturating_sub(start);
+        if count == 0 {
+            return 0;
+        }
+        let content: i32 = (start..end).map(|index| i32::from(widths[index])).sum();
+        content + gap * (count.saturating_sub(1) as i32)
     };
 
     match spacer_indices.as_slice() {
@@ -1676,6 +1831,9 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in 0..count {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < count {
+                    x += gap;
+                }
             }
         }
         [spacer] => {
@@ -1683,10 +1841,13 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in 0..*spacer {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < *spacer {
+                    x += gap;
+                }
             }
             let left_end = x;
 
-            let right_width = sum(spacer + 1, count, widths);
+            let right_width = group(spacer + 1, count, widths);
             let right_start = (bar_width - right_width).max(left_end);
 
             positions[*spacer] = left_end;
@@ -1696,6 +1857,9 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in spacer + 1..count {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < count {
+                    x += gap;
+                }
             }
         }
         _ => {
@@ -1706,11 +1870,14 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in 0..first {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < first {
+                    x += gap;
+                }
             }
             let left_end = x;
 
-            let centre_width = sum(first + 1, last, widths);
-            let right_width = sum(last + 1, count, widths);
+            let centre_width = group(first + 1, last, widths);
+            let right_width = group(last + 1, count, widths);
             let centre_start = ((bar_width - centre_width) / 2).max(left_end);
             let right_start = (bar_width - right_width).max(centre_start + centre_width);
 
@@ -1721,6 +1888,9 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in first + 1..last {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < last {
+                    x += gap;
+                }
             }
 
             positions[last] = x;
@@ -1730,11 +1900,34 @@ fn layout_modules(widths: &mut [u16], spacers: &[bool], bar_width: i32) -> Vec<i
             for index in last + 1..count {
                 positions[index] = x;
                 x += i32::from(widths[index]);
+                if index + 1 < count {
+                    x += gap;
+                }
             }
         }
     }
 
     positions
+}
+
+/// Which item a pointer along a module is nearest to.
+///
+/// Gaps are part of the hit area: the hover pill extends into them, so the
+/// pointer must not fall into a dead strip between two icons. The first half of
+/// a gap belongs to the item on its left, the second half to the next item.
+fn item_index(relative: i32, cell: i32, gap: i32) -> Option<usize> {
+    if relative < 0 || cell <= 0 {
+        return None;
+    }
+    let gap = gap.max(0);
+    let step = cell + gap;
+    let index = (relative / step).max(0) as usize;
+    let remainder = relative % step;
+    if gap > 0 && remainder >= cell && remainder - cell >= gap / 2 {
+        Some(index + 1)
+    } else {
+        Some(index)
+    }
 }
 
 /// Build the module list from the config, in the configured order.
@@ -1999,17 +2192,24 @@ impl Module for WorkspacesModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        ((21.0 * ctx.scale) as u16).saturating_mul(ctx.bar.workspaces as u16)
+        if ctx.bar.workspaces == 0 {
+            return 0;
+        }
+        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as u16;
+        let gap = (ITEM_GAP * ctx.scale).round() as u16;
+        pill.saturating_mul(ctx.bar.workspaces as u16)
+            .saturating_add(gap.saturating_mul(ctx.bar.workspaces.saturating_sub(1) as u16))
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let pill = (21.0 * ctx.scale) as i32;
+        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as i32;
+        let step = pill + (ITEM_GAP * ctx.scale).round() as i32;
         let px = 10.5 * ctx.scale as f32;
 
         for index in 0..ctx.bar.workspaces {
             let label = (index + 1).to_string();
             let text_width = ctx.text.measure(&label, px).0;
-            let centre = x + index as i32 * pill + pill / 2;
+            let centre = x + index as i32 * step + pill / 2;
             let baseline = if ctx.vertical {
                 centre as f32 + px * 0.36
             } else {
@@ -2017,7 +2217,7 @@ impl Module for WorkspacesModule {
             };
 
             let colour = if index == ctx.bar.current_workspace {
-                ctx.theme.accent
+                ctx.theme.selection
             } else {
                 ctx.theme.bar_foreground.with_alpha(0x90)
             };
@@ -2033,8 +2233,9 @@ impl Module for WorkspacesModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let pill = (21.0 * ctx.scale) as i32;
-        let index = (offset / pill.max(1)).max(0) as usize;
+        let pill = (WORKSPACE_PILL * ctx.scale).round().max(1.0) as i32;
+        let gap = (ITEM_GAP * ctx.scale).round() as i32;
+        let index = item_index(offset.max(0), pill, gap)?;
         (index < ctx.bar.workspaces).then_some(ClickAction::FocusWorkspace(index))
     }
 }
@@ -2287,27 +2488,50 @@ impl Module for TrayModule {
     }
 
     fn measure(&self, ctx: &ModuleCtx<'_>) -> u16 {
-        let cell = (GLYPH * ctx.scale).round() as u16;
+        if self.count == 0 {
+            return 0;
+        }
+        let cell = (GLYPH * ctx.scale).round().max(1.0) as u16;
+        let gap = (ITEM_GAP * ctx.scale).round() as u16;
         cell.saturating_mul(self.count as u16)
+            .saturating_add(gap.saturating_mul(self.count.saturating_sub(1) as u16))
     }
 
     fn draw(&self, ctx: &ModuleCtx<'_>, canvas: &mut Raster, x: i32, _width: u16) {
-        let cell = (GLYPH * ctx.scale).round() as u16;
+        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
+        let step = cell + (ITEM_GAP * ctx.scale).round() as i32;
 
         for index in 0..self.count {
             let (px, py) = if ctx.vertical {
                 (
-                    (i32::from(canvas.width) - i32::from(cell)) / 2,
-                    x + index as i32 * i32::from(cell),
+                    (i32::from(canvas.width) - cell) / 2,
+                    x + index as i32 * step,
                 )
             } else {
                 (
-                    x + index as i32 * i32::from(cell),
-                    (i32::from(canvas.height) - i32::from(cell)) / 2,
+                    x + index as i32 * step,
+                    (i32::from(canvas.height) - cell) / 2,
                 )
             };
             if let Some(image) = ctx.glyphs.get(&format!("tray-{index}")) {
                 blit(canvas, image, px, py, 1.0);
+            } else {
+                // An item whose icon could not be decoded still occupies a
+                // cell. Draw a placeholder instead of leaving a blank hover.
+                let title = self
+                    .host
+                    .snapshot()
+                    .get(index)
+                    .map(|item| item.title.clone())
+                    .unwrap_or_default();
+                let initial = title
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let placeholder =
+                    crate::icons::placeholder(cell as u16, ctx.theme.accent, ctx.text, &initial);
+                blit(canvas, &placeholder, px, py, 1.0);
             }
         }
     }
@@ -2324,8 +2548,9 @@ impl Module for TrayModule {
     }
 
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
-        let cell = (GLYPH * ctx.scale) as i32;
-        let index = (offset / cell.max(1)).max(0) as usize;
+        let cell = (GLYPH * ctx.scale).round().max(1.0) as i32;
+        let gap = (ITEM_GAP * ctx.scale).round() as i32;
+        let index = item_index(offset.max(0), cell, gap)?;
 
         if index >= self.count {
             return None;
@@ -2734,7 +2959,7 @@ impl Module for CaffeineModule {
 
 struct DockBarModule;
 
-const DOCK_BAR_GAP: f64 = 6.0;
+const DOCK_BAR_GAP: f64 = ITEM_GAP;
 
 impl DockBarModule {
     fn metrics(scale: f64) -> (i32, i32, i32) {
@@ -2775,41 +3000,67 @@ impl Module for DockBarModule {
 
             if let Some(image) = ctx.glyphs.get(&format!("dock-{index}")) {
                 blit(canvas, image, px, py, opacity);
+            } else {
+                // Missing dock icons still own a cell; an empty cell would make
+                // the hover pill look broken.
+                let initial = item
+                    .title
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let placeholder =
+                    crate::icons::placeholder(icon as u16, ctx.theme.accent, ctx.text, &initial);
+                blit(canvas, &placeholder, px, py, opacity);
             }
 
-            let indicator = if item.focused {
-                icon * 2 / 3
+            let (indicator, colour) = if item.focused {
+                (
+                    ((icon as f32 * 0.22).round() as i32).max(3),
+                    ctx.theme.indicator,
+                )
             } else if item.window.is_some() {
-                icon / 3
+                (
+                    ((icon as f32 * 0.15).round() as i32).max(2),
+                    ctx.theme.indicator_inactive,
+                )
             } else {
-                0
+                (0, ctx.theme.accent)
             };
             if indicator > 0 {
-                let colour = if item.focused {
-                    ctx.theme.accent
+                let dot = indicator.min(icon).max(1);
+                let (x0, y0) = if ctx.vertical {
+                    (
+                        if ctx.position == DockPosition::Right {
+                            (2.0 * ctx.scale).round() as i32
+                        } else {
+                            i32::from(canvas.width) - dot - (2.0 * ctx.scale).round() as i32
+                        },
+                        cursor + (icon - dot) / 2,
+                    )
                 } else {
-                    ctx.theme.bar_foreground
+                    (
+                        cursor + (icon - dot) / 2,
+                        i32::from(canvas.height) - dot - (2.0 * ctx.scale).round() as i32,
+                    )
                 };
-                if ctx.vertical {
-                    let x0 = if ctx.position == DockPosition::Right {
-                        1
-                    } else {
-                        i32::from(canvas.width) - 3
-                    };
-                    let y0 = cursor + (icon - indicator) / 2;
-                    for row in y0..(y0 + indicator).min(i32::from(canvas.height)) {
-                        for column in x0..(x0 + 2).min(i32::from(canvas.width)) {
-                            fill_rect(canvas, column, row, 1, 1, colour);
-                        }
-                    }
+                let asset = if item.focused {
+                    "indicator"
                 } else {
-                    let x0 = cursor + (icon - indicator) / 2;
-                    let y0 = i32::from(canvas.height) - 3;
-                    for row in y0..(y0 + 2).min(i32::from(canvas.height)) {
-                        for column in x0..(x0 + indicator).min(i32::from(canvas.width)) {
-                            fill_rect(canvas, column, row, 1, 1, colour);
-                        }
-                    }
+                    "indicator-inactive"
+                };
+                if let Some(image) = ctx.glyphs.get(&format!("dock-{asset}-{}", dot as u16)) {
+                    blit(canvas, image, x0, y0, 1.0);
+                } else {
+                    fill_rounded_rect(
+                        canvas,
+                        x0,
+                        y0,
+                        dot as u16,
+                        dot as u16,
+                        dot as f32 * 0.32,
+                        colour,
+                    );
                 }
             }
 
@@ -2834,14 +3085,7 @@ impl Module for DockBarModule {
     fn click(&mut self, offset: i32, _width: u16, ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         let (icon, gap, padding) = Self::metrics(ctx.scale);
         let relative = offset - padding;
-        if relative < 0 {
-            return None;
-        }
-        let step = icon + gap;
-        let index = (relative / step.max(1)) as usize;
-        if relative % step.max(1) >= icon {
-            return None;
-        }
+        let index = item_index(relative, icon, gap)?;
         let item = ctx.bar.dock_items.get(index)?;
         if let Some(window) = item.window {
             Some(ClickAction::DockWindow(window))
@@ -2914,6 +3158,15 @@ impl Module for ClockModule {
     fn click(&mut self, _offset: i32, _width: u16, _ctx: &ModuleCtx<'_>) -> Option<ClickAction> {
         Some(ClickAction::ToggleCalendar)
     }
+}
+
+/// Whether the launcher shows application icons, from
+/// `[bar.module_options.launcher] icons`.
+fn launcher_icons_enabled(options: Option<&toml::Value>) -> bool {
+    options
+        .and_then(|value| value.get("icons"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
 }
 
 /// The `strftime` format the clock uses, from `[bar.module_options.clock]`.
@@ -3536,6 +3789,9 @@ struct Menu {
     selected: Option<usize>,
     query: String,
     scale: f64,
+    show_icons: bool,
+    /// Icons are loaded lazily for visible rows and cached for this menu.
+    icons: crate::icons::IconCache,
     geometry: (i16, i16, u16, u16),
     /// Last rendered menu, reused while only an Expose asks for it again.
     canvas: Option<Raster>,
@@ -3553,7 +3809,12 @@ enum MenuKey {
 }
 
 impl Menu {
-    fn open(x11: &X11, geometry: (i16, i16, u16, u16), scale: f64) -> Result<Self> {
+    fn open(
+        x11: &X11,
+        geometry: (i16, i16, u16, u16),
+        scale: f64,
+        show_icons: bool,
+    ) -> Result<Self> {
         let (x, y, width, height) = geometry;
 
         let window = x11.create_window(
@@ -3593,6 +3854,8 @@ impl Menu {
             selected: None,
             query: String::new(),
             scale,
+            show_icons,
+            icons: crate::icons::IconCache::new(),
             geometry,
             canvas: None,
             dirty: true,
@@ -3783,6 +4046,21 @@ impl Menu {
         let row_height = (25.0 * self.scale).round() as i32;
         let padding = (PADDING * self.scale) as i32;
         let px = 10.0 * self.scale as f32;
+        let icon_size = if self.show_icons {
+            (18.0 * self.scale).round().max(1.0) as u16
+        } else {
+            0
+        };
+        let icon_gap = if self.show_icons {
+            (6.0 * self.scale).round() as i32
+        } else {
+            0
+        };
+        let text_padding = if self.show_icons {
+            padding + i32::from(icon_size) + icon_gap
+        } else {
+            padding
+        };
 
         let baseline = row_height as f32 / 2.0 + px * 0.36;
         let query = if self.query.is_empty() {
@@ -3849,15 +4127,30 @@ impl Menu {
             let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
 
             let colour = if self.selected == Some(*index) {
-                theme.accent
+                theme.selection
             } else {
                 theme.menu_foreground
             };
 
+            if self.show_icons {
+                let icon_name = entry.icon.clone();
+                let initial = entry
+                    .name
+                    .chars()
+                    .next()
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_default();
+                let icon = self.icons.themed(&icon_name, icon_size).unwrap_or_else(|| {
+                    crate::icons::placeholder(icon_size, theme.accent, text, &initial)
+                });
+                let icon_y = y + (row_height - i32::from(icon_size)) / 2;
+                blit(&mut canvas, &icon, padding, icon_y, 1.0);
+            }
+
             text.draw(
                 &mut canvas,
                 &entry.name,
-                padding as f32,
+                text_padding as f32,
                 baseline,
                 px,
                 colour,
@@ -3905,6 +4198,45 @@ impl Menu {
 
         canvas
     }
+}
+
+/// Fill a rounded rectangle in a canvas.
+fn fill_rounded_rect(
+    canvas: &mut Raster,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    radius: f32,
+    colour: crate::theme::Rgba,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(path) = crate::theme::rounded_rect(
+        x as f32,
+        y as f32,
+        f32::from(width),
+        f32::from(height),
+        radius,
+    ) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// Fill an axis-aligned rectangle in a canvas.
@@ -3976,7 +4308,7 @@ mod tests {
         let mut widths = vec![50, 0, 40, 0, 20];
         let spacers = [false, true, false, true, false];
 
-        let positions = layout_modules(&mut widths, &spacers, 200);
+        let positions = layout_modules(&mut widths, &spacers, 200, 0);
 
         assert_eq!(positions, vec![0, 50, 80, 120, 180]);
         assert_eq!(widths, vec![50, 30, 40, 60, 20]);
@@ -3987,7 +4319,7 @@ mod tests {
         let mut widths = vec![50, 0, 20];
         let spacers = [false, true, false];
 
-        let positions = layout_modules(&mut widths, &spacers, 200);
+        let positions = layout_modules(&mut widths, &spacers, 200, 0);
 
         assert_eq!(positions, vec![0, 50, 180]);
         assert_eq!(widths, vec![50, 130, 20]);
@@ -3998,7 +4330,7 @@ mod tests {
         let mut widths = vec![50, 40];
         let spacers = [false, false];
 
-        let positions = layout_modules(&mut widths, &spacers, 200);
+        let positions = layout_modules(&mut widths, &spacers, 200, 0);
 
         assert_eq!(positions, vec![0, 50]);
         assert_eq!(widths, vec![50, 40]);
@@ -4079,5 +4411,31 @@ mod tests {
         let right = bar_strut(DockPosition::Right, (1248, 0, 32, 720), 1280, 720);
         assert_eq!((right[0], right[1], right[2], right[3]), (0, 32, 0, 0));
         assert_eq!((right[6], right[7]), (0, 720));
+    }
+    #[test]
+    fn module_gaps_keep_hover_pills_apart() {
+        let mut widths = vec![20, 30];
+        let spacers = [false, false];
+        let positions = layout_modules(&mut widths, &spacers, 200, 8);
+
+        assert_eq!(positions, vec![0, 28]);
+        assert_eq!(widths, vec![20, 30]);
+
+        let mut widths = vec![20, 0, 30, 0, 20];
+        let spacers = [false, true, false, true, false];
+        let positions = layout_modules(&mut widths, &spacers, 200, 8);
+
+        assert_eq!(positions, vec![0, 20, 85, 115, 180]);
+        assert_eq!(widths, vec![20, 65, 30, 65, 20]);
+    }
+    #[test]
+    fn launcher_icons_default_to_on_and_can_be_disabled() {
+        assert!(launcher_icons_enabled(None));
+
+        let on: toml::Value = toml::from_str("icons = true").unwrap();
+        assert!(launcher_icons_enabled(Some(&on)));
+
+        let off: toml::Value = toml::from_str("icons = false").unwrap();
+        assert!(!launcher_icons_enabled(Some(&off)));
     }
 }

@@ -19,6 +19,11 @@ composites takes all three away. This one draws only its own windows.
 bar and decorations are rasterised at that scale. Same property the patched GTK
 and Qt builds read, so the desktop chrome and the applications agree.
 
+**The visual direction is a compact MeeGo/Metro hybrid.** Flat surfaces,
+generous item spacing, rounded hover pills, a dense edge bar and an
+icon-forward launcher are deliberate. Launcher icons are optional so the same
+layout can stay purely typographic.
+
 **Everything painted is vector.** SVG is rasterised by the WM at the target
 size; text is rasterised the same way. Nothing is a stretched bitmap, which is
 what makes fractional scales look right instead of fuzzy.
@@ -92,6 +97,9 @@ modules = ["start", "appmenu", "workspaces", "spacer", "dock", "spacer", "tray",
 [bar.module_options.clock]
 format = "%a %d %b %H:%M"     # any strftime format
 
+[bar.module_options.launcher]
+icons = true                  # application icons on launcher rows
+
 # `left`, `right`, `bottom`, or `top`; matching the bar's position puts the
 # dock inside the bar instead of in a separate window.
 [dock]
@@ -159,18 +167,29 @@ directory with the same asset names to replace it. Colors are `#rrggbb` or
 `#rrggbbaa`.
 
 The palette keys are `bar_background`, `bar_foreground`, `menu_background`,
-`menu_foreground`, `accent`, `border`, and `background_opacity` under
-`[colors]`; see [`themes/maverick/theme.toml`](themes/maverick/theme.toml) for
-the shipped palette.
+`menu_foreground`, `accent`, `border`, `hover_background`, `indicator`,
+`indicator_inactive`, `selection`, and `background_opacity` under `[colors]`;
+see [`themes/maverick/theme.toml`](themes/maverick/theme.toml) for the shipped
+palette. If the newer state colours are omitted they follow the foreground or
+accent they belong to, so an older theme keeps working.
 
 Shapes and geometry belong to the SVGs; colours a user may want to change belong
 to the palette. Assets keep valid default colours so they also render in a
 browser or editor. At draw time Maverick injects palette rules for elements
 carrying classes such as `mv-fill-accent`, `mv-fill-bar-bg`,
-`mv-fill-bar-fg`, `mv-stroke-bar-fg`, `mv-fill-menu-bg`, and
-`mv-fill-border`. A theme that wants its own artwork can use those classes or,
+`mv-fill-bar-fg`, `mv-stroke-bar-fg`, `mv-fill-menu-bg`, `mv-fill-menu-fg`,
+`mv-fill-hover`, `mv-fill-indicator`, `mv-fill-indicator-inactive`,
+`mv-fill-selection`, and `mv-fill-border`. A theme that wants its own artwork
+can use those classes or,
 for compatibility, token placeholders such as `fill="{{accent}}"`; a palette
 override recolours either form without editing the artwork.
+
+The hover pill and running/focused squircle also have optional shape overrides:
+put `hover.svg`, `indicator.svg`, or `indicator-inactive.svg` in the theme
+directory. When present they are stretched to the target box; when absent the
+WM uses its built-in rounded shape with the palette colours. Use
+`mv-fill-hover`, `mv-fill-indicator`, and `mv-fill-indicator-inactive` in those
+assets so the palette still controls them.
 
 Translucency is drawn by the WM only when a compositor owns `_NET_WM_CM_S0`.
 Without one, translucent colours are flattened to opaque: an alpha channel with
