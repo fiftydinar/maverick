@@ -4,8 +4,10 @@ An X11 stacking and tiling window manager, written in Rust directly against
 [`x11rb`](https://github.com/psychon/x11rb). No toolkit, no Xlib, no xcb.
 
 Status: **early**. It starts, manages windows, tiles and stacks, draws its own
-decorations and an edge bar, and reads per-output scale. `docs/GAPS.md` is the
-honest list of what is missing; read it before expecting a daily driver.
+decorations and an edge bar, and reads per-output scale. The target is a desktop
+or laptop with a keyboard and a mouse/touchpad; touch-only tablets and phones
+are explicitly out of scope for now. `docs/GAPS.md` is the honest list of what is
+missing; read it before expecting a daily driver.
 
 ## What it is for
 

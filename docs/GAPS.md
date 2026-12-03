@@ -128,6 +128,58 @@ needs the request translated from root coordinates into the frame before it is
 applied, and applying the root coordinates verbatim is exactly the bug that put
 clients at `0,0` in their own frame.
 
+## Input devices, touch and tablets
+
+The target for now is a **desktop or laptop with a keyboard and a mouse or
+touchpad**. Tablets and phones are not targets. A convertible tablet may work as
+a laptop while its keyboard is attached; touch-only use is not a supported
+workflow.
+
+### Touchpad
+
+Basic touchpad use comes from the X server and libinput, not from the WM: tap,
+click, drag and two-finger vertical scroll arrive as core pointer and button
+events. The WM only gives button 4/5 a special meaning over the bar, where they
+scroll the launcher while it is open. Horizontal scroll, tap-to-click, natural
+scrolling and tap-and-drag are the X server's settings; the WM does not override
+them.
+
+There are no WM-level touchpad gestures. Three-finger swipes, pinch and edge
+gestures are not implemented.
+
+### Touchscreen
+
+A touchscreen works only through X's core pointer emulation: one finger behaves
+like the mouse. Tap, drag, title-bar buttons, bar items, dock items, the launcher
+and its scrollbar all accept that pointer, so basic navigation works.
+
+Touch-specific behaviour is missing:
+
+* no multi-touch, pinch or rotate;
+* no long-press context menu;
+* no kinetic scrolling;
+* no virtual keyboard integration;
+* no touch-friendly row sizing beyond the regular spacing and hover padding.
+
+### Stylus and drawing tablets
+
+A stylus is seen as a pointer. The WM does not read pressure, tilt, rotation,
+eraser or tablet-pad buttons. Applications that use those through their own
+toolkit may still receive them from the X server; window decorations, the bar and
+the launcher ignore them.
+
+### Why gestures are absent
+
+The WM uses the X11 core event model (`ButtonPress`, `MotionNotify`, and the
+scroll buttons 4/5). It does not enable XInput2, so it never receives
+`TouchBegin`/`TouchUpdate`/`TouchEnd`, raw touchpad axes, or device classes that
+distinguish touch, touchpad and stylus. Adding gestures means adding XInput2 and
+a gesture state machine; it is not a small mapping on top of the current events.
+That work is out of scope while the target stays a keyboard-and-pointer desktop.
+
+Nested Xephyr sessions forward ordinary pointer events, not real touch or tablet
+events. Testing those would need Xorg with libinput and the actual hardware.
+
 ## Limitations that are structural
 
 These are not unfinished work. They are properties of the design, or of X11.

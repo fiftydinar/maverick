@@ -457,12 +457,12 @@ impl Bar {
     }
 
     /// Follow the pointer over the launcher. Returns true when it repainted.
-    pub fn menu_hover(&mut self, wm: &mut Wm, window: Window, y: i32) -> Result<bool> {
+    pub fn menu_hover(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
         let Some(menu) = self.menu.as_mut() else {
             return Ok(false);
         };
 
-        if menu.window != window || !menu.hover(y) {
+        if menu.window != window || !menu.hover(x, y) {
             return Ok(false);
         }
 
@@ -484,6 +484,14 @@ impl Bar {
         self.paint_menu(wm)?;
         wm.x11.flush();
         Ok(true)
+    }
+
+    pub fn menu_release(&mut self, window: Window) {
+        if let Some(menu) = self.menu.as_mut()
+            && menu.window == window
+        {
+            menu.scroll_drag = None;
+        }
     }
 
     /// The pointer left the launcher: clear the highlight.
@@ -702,6 +710,7 @@ impl Bar {
         self.launcher_pending = None;
         if let Some(menu) = self.menu.take() {
             let _ = x11.conn.destroy_window(menu.window);
+            let _ = x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
             x11.flush();
         }
     }
@@ -1150,9 +1159,17 @@ impl Bar {
             let command = self.menu.as_mut().and_then(|menu| menu.click(x, y));
             if let Some(command) = command {
                 self.launcher_pending = Some(command);
-                self.paint(wm)?;
-                wm.x11.flush();
             }
+            if let Some(window) = self.menu.as_ref().map(|menu| menu.window)
+                && self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.scroll_drag.is_some())
+            {
+                wm.grab_menu_pointer(window);
+            }
+            self.paint(wm)?;
+            wm.x11.flush();
             return Ok(());
         }
 
@@ -3651,6 +3668,7 @@ impl ThumbPopup {
                 .event_mask(
                     EventMask::EXPOSURE
                         | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
                         | EventMask::POINTER_MOTION
                         | EventMask::LEAVE_WINDOW,
                 ),
@@ -3776,6 +3794,17 @@ fn popup_item(label: impl Into<String>, action: impl Into<String>) -> crate::app
     }
 }
 
+#[derive(Clone, Copy)]
+struct Scrollbar {
+    track_x: i32,
+    track_y: i32,
+    track_width: i32,
+    track_height: i32,
+    thumb_y: i32,
+    thumb_height: i32,
+    max_scroll: usize,
+}
+
 struct Menu {
     window: Window,
     entries: Vec<crate::desktop::DesktopEntry>,
@@ -3783,6 +3812,8 @@ struct Menu {
     filtered: Vec<usize>,
     /// First visible result, in `filtered` indices.
     scroll: usize,
+    /// Pointer offset inside the scrollbar thumb while dragging it.
+    scroll_drag: Option<i32>,
     /// The highlighted result, in `filtered` indices. `None` means nothing is
     /// highlighted, which is what the menu shows until the pointer is over a
     /// row or the keyboard moves.
@@ -3851,6 +3882,7 @@ impl Menu {
             entries,
             filtered,
             scroll: 0,
+            scroll_drag: None,
             selected: None,
             query: String::new(),
             scale,
@@ -3973,6 +4005,83 @@ impl Menu {
         self.entries.get(index).map(|entry| entry.exec.clone())
     }
 
+    fn scrollbar(&self) -> Option<Scrollbar> {
+        if self.filtered.len() <= MENU_ROWS {
+            return None;
+        }
+        let (_, _, width, height) = self.geometry;
+        let row_height = (25.0 * self.scale).round() as i32;
+        let margin = (6.0 * self.scale).round().max(3.0) as i32;
+        let track_width = (6.0 * self.scale).round().max(3.0) as i32;
+        let track_x = i32::from(width) - margin - track_width;
+        let track_y = row_height + (4.0 * self.scale) as i32;
+        let track_height = i32::from(height) - track_y - (4.0 * self.scale) as i32;
+        if track_height <= 0 {
+            return None;
+        }
+        let thumb_height = ((MENU_ROWS as f32 / self.filtered.len() as f32) * track_height as f32)
+            .max(16.0 * self.scale as f32) as i32;
+        let max_scroll = self.filtered.len() - MENU_ROWS;
+        let thumb_y = track_y
+            + ((track_height - thumb_height) as f32 * self.scroll as f32 / max_scroll as f32)
+                as i32;
+        Some(Scrollbar {
+            track_x,
+            track_y,
+            track_width,
+            track_height,
+            thumb_y,
+            thumb_height,
+            max_scroll,
+        })
+    }
+
+    fn scroll_hit(&self, x: i32, y: i32) -> Option<Scrollbar> {
+        let bar = self.scrollbar()?;
+        let (_, _, width, height) = self.geometry;
+        let row_height = (25.0 * self.scale).round() as i32;
+        // Reserve the whole right-hand gutter, not just the painted thumb.
+        // Clicking there must never fall through to the application row.
+        let gutter = (20.0 * self.scale).round().max(12.0) as i32;
+        let hit_left = (i32::from(width) - gutter).max(0);
+        (x >= hit_left && x < i32::from(width) && y >= row_height && y < i32::from(height))
+            .then_some(bar)
+    }
+
+    fn set_scroll_from_thumb(&mut self, y: i32, grab: i32) -> bool {
+        let Some(bar) = self.scrollbar() else {
+            return false;
+        };
+        let travel = (bar.track_height - bar.thumb_height).max(1);
+        let top = (y - grab).clamp(bar.track_y, bar.track_y + travel);
+        let next =
+            (((top - bar.track_y) as f32 / travel as f32) * bar.max_scroll as f32).round() as usize;
+        let changed = next != self.scroll;
+        self.scroll = next;
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    fn begin_scroll(&mut self, x: i32, y: i32) -> bool {
+        let Some(bar) = self.scroll_hit(x, y) else {
+            return false;
+        };
+        let grab = if y >= bar.thumb_y && y < bar.thumb_y + bar.thumb_height {
+            y - bar.thumb_y
+        } else {
+            bar.thumb_height / 2
+        };
+        self.scroll_drag = Some(grab);
+        // Even when the thumb does not move (a click on the current thumb
+        // position), this press belongs to the scrollbar. Returning the
+        // "scroll changed" result here let the same click fall through to a
+        // row and launch the application.
+        self.set_scroll_from_thumb(y, grab);
+        true
+    }
+
     /// Row under a y coordinate inside the menu, excluding the search field.
     fn row_at(&self, y: i32) -> Option<usize> {
         let row_height = (25.0 * self.scale).round() as i32;
@@ -3986,7 +4095,20 @@ impl Menu {
     }
 
     /// Follow the pointer. Returns true when the highlight moved.
-    fn hover(&mut self, y: i32) -> bool {
+    fn hover(&mut self, x: i32, y: i32) -> bool {
+        if let Some(grab) = self.scroll_drag {
+            return self.set_scroll_from_thumb(y, grab);
+        }
+
+        if self.scroll_hit(x, y).is_some() {
+            let changed = self.selected.is_some();
+            self.selected = None;
+            if changed {
+                self.dirty = true;
+            }
+            return changed;
+        }
+
         let row = self.row_at(y);
         let changed = row != self.selected;
         self.selected = row;
@@ -4007,6 +4129,9 @@ impl Menu {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Option<String> {
+        if self.begin_scroll(x, y) {
+            return None;
+        }
         let row = self.row_at(y)?;
         self.selected = Some(row);
         self.flash = Some((x, y, Instant::now()));
@@ -4157,34 +4282,21 @@ impl Menu {
             );
         }
 
-        if self.filtered.len() > MENU_ROWS {
-            let margin = (6.0 * self.scale).round().max(3.0) as i32;
-            let track_width = (4.0 * self.scale).round().max(2.0) as i32;
-            let track_x = width as i32 - margin - track_width;
-            let track_y = row_height + (4.0 * self.scale) as i32;
-            let track_height = height as i32 - track_y - (4.0 * self.scale) as i32;
-            let thumb_height = ((MENU_ROWS as f32 / self.filtered.len() as f32)
-                * track_height as f32)
-                .max(16.0 * self.scale as f32) as i32;
-            let max_scroll = self.filtered.len() - MENU_ROWS;
-            let thumb_y = track_y
-                + ((track_height - thumb_height) as f32 * self.scroll as f32 / max_scroll as f32)
-                    as i32;
-
+        if let Some(bar) = self.scrollbar() {
             fill_rect(
                 &mut canvas,
-                track_x,
-                track_y,
-                track_width,
-                track_height,
+                bar.track_x,
+                bar.track_y,
+                bar.track_width,
+                bar.track_height,
                 theme.bar_foreground.with_alpha(0x28),
             );
             fill_rect(
                 &mut canvas,
-                track_x,
-                thumb_y,
-                track_width,
-                thumb_height,
+                bar.track_x,
+                bar.thumb_y,
+                bar.track_width,
+                bar.thumb_height,
                 theme.accent.with_alpha(0xb0),
             );
         }

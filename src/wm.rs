@@ -1936,6 +1936,27 @@ impl Wm {
         }
     }
 
+    /// Keep scrollbar motion and the release inside the launcher even when the
+    /// pointer leaves the menu. Without this, the menu stops seeing the drag on
+    /// release and can fall through to whatever is underneath.
+    pub fn grab_menu_pointer(&self, window: Window) -> bool {
+        self.x11
+            .conn
+            .grab_pointer(
+                false,
+                window,
+                EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| reply.status == x11rb::protocol::xproto::GrabStatus::SUCCESS)
+    }
+
     fn update_decor_hover(&mut self, frame: Window, x: i16, y: i16) {
         let Some(client) = self
             .clients
@@ -2167,7 +2188,20 @@ impl Wm {
             Event::ButtonPress(event) => {
                 self.handle_button_press(event);
             }
-            Event::ButtonRelease(_event) => {
+            Event::ButtonRelease(event) => {
+                if let Some(index) = self
+                    .bars
+                    .iter()
+                    .position(|bar| bar.menu_window() == Some(event.event))
+                {
+                    let mut bar = self.bars.remove(index);
+                    bar.menu_release(event.event);
+                    self.bars.insert(index, bar);
+                    let _ = self.x11.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    self.x11.flush();
+                    return Ok(());
+                }
+
                 if let Some(drag) = self.drag.take() {
                     tracing::debug!(window = drag.window, "drag end");
                     self.last_drag_redraw = None;
@@ -2241,7 +2275,12 @@ impl Wm {
                     .position(|bar| bar.menu_window() == Some(event.event))
                 {
                     let mut bar = self.bars.remove(index);
-                    let result = bar.menu_hover(self, event.event, i32::from(event.event_y));
+                    let result = bar.menu_hover(
+                        self,
+                        event.event,
+                        i32::from(event.event_x),
+                        i32::from(event.event_y),
+                    );
                     self.bars.insert(index, bar);
 
                     if let Err(err) = result {
