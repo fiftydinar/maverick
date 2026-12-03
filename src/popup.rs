@@ -129,6 +129,26 @@ impl Popup {
         self.levels.iter().any(|level| level.window == window)
     }
 
+    /// Highlight the row under the pointer and close any child levels that no
+    /// longer belong to the hovered row.
+    pub fn pointer_motion(&mut self, x11: &X11, window: Window, y: i32) -> bool {
+        let Some(level_index) = self.levels.iter().position(|level| level.window == window) else {
+            return false;
+        };
+        let selected = self.row_at(level_index, y).map(|row| row.index);
+        if self.active_level == level_index
+            && self.selected == selected
+            && self.levels.len() == level_index + 1
+        {
+            return false;
+        }
+
+        self.truncate(x11, level_index);
+        self.active_level = level_index;
+        self.selected = selected;
+        true
+    }
+
     /// Destroy every level.
     pub fn close(&mut self, x11: &X11) {
         while let Some(level) = self.levels.pop() {
@@ -466,16 +486,21 @@ fn first_selectable(entries: &[MenuEntry]) -> Option<usize> {
         .position(|entry| matches!(entry, MenuEntry::Item { .. }))
 }
 
-fn draw_selection(
-    canvas: &mut Raster,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    colour: crate::theme::Rgba,
-) {
-    let Some(path) = crate::theme::rounded_rect(x, y, width, height, radius) else {
+fn draw_selection(theme: &mut Theme, canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32) {
+    let x_px = x.round() as i32;
+    let y_px = y.round() as i32;
+    let width_px = width.round().max(1.0) as u16;
+    let height_px = height.round().max(1.0) as u16;
+
+    if theme.has_asset("hover")
+        && let Some(image) = theme.image("hover", width_px, height_px)
+    {
+        crate::decor::blit(canvas, &image, x_px, y_px, 1.0);
+        return;
+    }
+
+    let Some(path) = crate::theme::rounded_rect(x, y, width, height, height.min(width) / 2.0)
+    else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -483,7 +508,10 @@ fn draw_selection(
     };
     let mut paint = resvg::tiny_skia::Paint::default();
     paint.set_color(resvg::tiny_skia::Color::from_rgba8(
-        colour.r, colour.g, colour.b, colour.a,
+        theme.hover_background.r,
+        theme.hover_background.g,
+        theme.hover_background.b,
+        theme.hover_background.a,
     ));
     paint.anti_alias = true;
     pixmap.fill_path(
@@ -549,7 +577,7 @@ fn level_at(
             .background_pixel(0)
             .override_redirect(1)
             .backing_store(x11rb::protocol::xproto::BackingStore::ALWAYS)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::POINTER_MOTION),
     )?;
 
     x11.set_cardinals(window, x11.atoms.maverick_appmenu, &[1])?;
@@ -602,13 +630,12 @@ fn paint(
 
         if selected == Some(index) {
             draw_selection(
+                theme,
                 &mut canvas,
                 padding / 2.0,
                 top as f32 + 1.0,
                 f32::from(width) - padding,
                 entry_height as f32 - 2.0,
-                (6.0 * scale) as f32,
-                theme.hover_background,
             );
         }
 

@@ -165,9 +165,10 @@ pub struct Bar {
     popup: Option<crate::popup::Popup>,
     /// The month view opened from the clock.
     calendar: Option<Calendar>,
-    /// Window previews for a multi-window dock item.
+    /// The explicitly requested close-window picker.
     thumbnails: Option<ThumbPopup>,
-    thumb_item: Option<usize>,
+    /// True when the thumbnail picker is being used to close a window.
+    thumb_close: bool,
     /// Where the next DBusMenu context menu should open, in root coordinates.
     pending_tray_menu: Option<(i16, i16)>,
     /// The item that owns the currently open DBusMenu.
@@ -180,6 +181,7 @@ pub struct Bar {
     /// closes it, and a launcher context click knows which desktop entry it is
     /// acting on.
     popup_source: Option<PopupSource>,
+    dock_context: Option<DockContext>,
     last_paint: Option<SystemTime>,
     click_flash: Option<ClickFlash>,
     /// Rounded hover pill beneath the bar item under the pointer, in bar
@@ -197,6 +199,23 @@ enum PopupSource {
     Launcher(usize),
     /// A `com.canonical.dbusmenu` tree fetched for a tray item.
     Tray,
+    /// The shared application context menu, opened from the dock.
+    Dock,
+}
+
+#[derive(Clone, Copy)]
+enum DockAction {
+    Keep,
+    Close,
+    Pick,
+}
+
+#[derive(Debug, Clone)]
+struct DockContext {
+    entry: crate::desktop::DesktopEntry,
+    pinned: bool,
+    windows: Vec<Window>,
+    anchor: (i16, i16),
 }
 
 /// A short pulse at the last activated position in the bar.
@@ -295,13 +314,14 @@ impl Bar {
             popup: None,
             calendar: None,
             thumbnails: None,
-            thumb_item: None,
+            thumb_close: false,
             pending_tray_menu: None,
             tray_menu_id: None,
             launcher_pending: None,
             launcher_icons,
             popup_pending: None,
             popup_source: None,
+            dock_context: None,
             last_paint: None,
             click_flash: None,
             hover: None,
@@ -479,6 +499,9 @@ impl Bar {
 
     /// Follow the pointer over the launcher. Returns true when it repainted.
     pub fn menu_hover(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
+        if matches!(self.popup_source, Some(PopupSource::Launcher(_))) {
+            return Ok(false);
+        }
         let Some(menu) = self.menu.as_mut() else {
             return Ok(false);
         };
@@ -517,6 +540,9 @@ impl Bar {
 
     /// The pointer left the launcher: clear the highlight.
     pub fn menu_leave(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
+        if matches!(self.popup_source, Some(PopupSource::Launcher(_))) {
+            return Ok(false);
+        }
         let Some(menu) = self.menu.as_mut() else {
             return Ok(false);
         };
@@ -586,7 +612,7 @@ impl Bar {
     }
 
     fn close_thumbnails(&mut self, x11: &X11) {
-        self.thumb_item = None;
+        self.thumb_close = false;
         if let Some(thumbnails) = self.thumbnails.take() {
             let _ = x11.conn.destroy_window(thumbnails.window);
             x11.flush();
@@ -601,8 +627,7 @@ impl Bar {
                 .is_some_and(|thumbnails| thumbnails.window == window)
     }
 
-    /// Hover over the integrated dock: show previews for app items with more
-    /// than one window.
+    /// Update the bar's hover pill and application-menu cascade.
     pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
         if self
             .thumbnails
@@ -612,6 +637,11 @@ impl Bar {
             return Ok(true);
         }
         if window != self.window {
+            return Ok(false);
+        }
+        // A close-window picker is deliberate state. Keep it open for pointer
+        // motion inside the picker, but never create additional hover previews.
+        if self.thumb_close {
             return Ok(false);
         }
 
@@ -656,73 +686,7 @@ impl Bar {
             self.close_thumbnails(&wm.x11);
             return Ok(hover_changed);
         }
-
-        let (icon, gap, padding) = DockBarModule::metrics(self.scale);
-        let relative = offset - padding;
-        let step = (icon + gap).max(1);
-        if relative < 0 || relative % step >= icon {
-            self.close_thumbnails(&wm.x11);
-            return Ok(false);
-        }
-        let index = (relative / step) as usize;
-
-        let context = wm.bar_context(self.output_index);
-        let Some(item) = context.dock_items.get(index) else {
-            self.close_thumbnails(&wm.x11);
-            return Ok(false);
-        };
-        if item.windows.len() < 2 {
-            self.close_thumbnails(&wm.x11);
-            return Ok(false);
-        }
-        if self.thumb_item == Some(index) && self.thumbnails.is_some() {
-            return Ok(true);
-        }
-
-        let windows: Vec<(Window, String)> = item
-            .windows
-            .iter()
-            .map(|window| {
-                let title = wm
-                    .clients
-                    .iter()
-                    .find(|client| client.window == *window)
-                    .map(|client| client.title.clone())
-                    .unwrap_or_default();
-                (*window, title)
-            })
-            .collect();
-        let left = self.positions.get(module_index).copied().unwrap_or(0);
-        let along = left + padding + index as i32 * step + icon / 2;
-        let anchor = self.popup_anchor(along);
-        let placement = match self.position {
-            crate::config::DockPosition::Top => ThumbPlacement::Below,
-            crate::config::DockPosition::Bottom => ThumbPlacement::Above,
-            crate::config::DockPosition::Left => ThumbPlacement::Right,
-            crate::config::DockPosition::Right => ThumbPlacement::Left,
-        };
-
-        self.close_thumbnails(&wm.x11);
-        match ThumbPopup::open(
-            &wm.x11,
-            &mut wm.theme,
-            &wm.text,
-            &windows,
-            anchor,
-            placement,
-            self.scale,
-        ) {
-            Ok(Some(thumbnails)) => {
-                self.thumbnails = Some(thumbnails);
-                self.thumb_item = Some(index);
-                self.paint_thumbnails(wm)?;
-                wm.x11.flush();
-            }
-            Ok(None) => {}
-            Err(err) => tracing::warn!(%err, "cannot open dock thumbnails"),
-        }
-        let _ = y;
-        Ok(true)
+        Ok(hover_changed)
     }
 
     pub fn pointer_leave(&mut self, wm: &mut Wm, window: Window, root_x: i16, root_y: i16) {
@@ -752,7 +716,6 @@ impl Bar {
             .thumbnails
             .as_ref()
             .is_some_and(|thumbnails| thumbnails.window == window)
-            && !inside(self.geometry)
         {
             self.close_thumbnails(&wm.x11);
         }
@@ -772,6 +735,7 @@ impl Bar {
         self.popup_pending = None;
         self.pending_tray_menu = None;
         self.tray_menu_id = None;
+        self.dock_context = None;
         if let Some(mut popup) = self.popup.take() {
             popup.close(x11);
         }
@@ -790,8 +754,30 @@ impl Bar {
         self.popup.is_some()
     }
 
+    pub fn handles_popup_pointer(&self, window: Window) -> bool {
+        self.popup
+            .as_ref()
+            .is_some_and(|popup| popup.contains(window))
+    }
+
+    pub fn popup_pointer_motion(&mut self, wm: &mut Wm, window: Window, y: i32) -> Result<bool> {
+        let changed = self
+            .popup
+            .as_mut()
+            .is_some_and(|popup| popup.pointer_motion(&wm.x11, window, y));
+        if changed {
+            self.paint_popup(wm)?;
+            wm.x11.flush();
+        }
+        Ok(changed)
+    }
+
     pub fn calendar_open(&self) -> bool {
         self.calendar.is_some()
+    }
+
+    pub fn thumbnails_open(&self) -> bool {
+        self.thumbnails.is_some()
     }
 
     /// Close the cascade and the month view, if either is open. A click
@@ -799,6 +785,7 @@ impl Bar {
     pub fn close_popup(&mut self, x11: &X11) {
         self.close_appmenu(x11);
         self.close_calendar(x11);
+        self.close_thumbnails(x11);
     }
 
     /// Re-read which application is focused and what it publishes.
@@ -923,6 +910,147 @@ impl Bar {
         Ok(())
     }
 
+    pub fn open_dock_context(
+        &mut self,
+        wm: &mut Wm,
+        entry: crate::desktop::DesktopEntry,
+        pinned: bool,
+        windows: Vec<Window>,
+        anchor: (i16, i16),
+    ) -> Result<()> {
+        let mut entries = vec![popup_item("Open", "dock.open")];
+        for action in &entry.actions {
+            entries.push(popup_item(
+                action.name.clone(),
+                format!("dock.action.{}", action.id),
+            ));
+        }
+        if !windows.is_empty() {
+            entries.push(crate::appmenu::MenuEntry::Separator);
+            if windows.len() == 1 {
+                entries.push(popup_item("Close", "dock.close"));
+            } else {
+                entries.push(popup_item("Close Window...", "dock.close-pick"));
+                entries.push(popup_item("Close All Windows", "dock.close-all"));
+            }
+        }
+        entries.push(crate::appmenu::MenuEntry::Separator);
+        entries.push(if pinned {
+            popup_item("Remove from Dock", "dock.unpin")
+        } else {
+            popup_item("Add to Dock", "dock.pin")
+        });
+
+        self.close_launcher(&wm.x11);
+        self.close_calendar(&wm.x11);
+        self.close_appmenu(&wm.x11);
+        self.close_thumbnails(&wm.x11);
+        match crate::popup::Popup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            anchor,
+            entries,
+            self.scale,
+        ) {
+            Ok(popup) => {
+                self.popup = Some(popup);
+                self.popup_source = Some(PopupSource::Dock);
+                self.dock_context = Some(DockContext {
+                    entry,
+                    pinned,
+                    windows,
+                    anchor,
+                });
+                self.paint_popup(wm)?;
+                wm.x11.flush();
+            }
+            Err(err) => tracing::warn!(%err, "cannot open the dock context menu"),
+        }
+        Ok(())
+    }
+
+    fn activate_dock_context(&mut self, wm: &mut Wm, action: &str) -> DockAction {
+        let Some(context) = self.dock_context.clone() else {
+            return DockAction::Close;
+        };
+        if action == "dock.open" {
+            crate::spawn::command(&context.entry.exec);
+        } else if action == "dock.pin" {
+            if let Err(err) = wm.set_pinned(&context.entry.id, true) {
+                tracing::warn!(%err, id = %context.entry.id, "cannot pin the application");
+            }
+        } else if action == "dock.unpin" {
+            if let Err(err) = wm.set_pinned(&context.entry.id, false) {
+                tracing::warn!(%err, id = %context.entry.id, "cannot unpin the application");
+            }
+        } else if action == "dock.close" {
+            if let Some(window) = context.windows.first() {
+                let _ = wm.x11.ask_close(*window);
+            }
+            return DockAction::Close;
+        } else if action == "dock.close-all" {
+            for window in &context.windows {
+                let _ = wm.x11.ask_close(*window);
+            }
+            return DockAction::Close;
+        } else if action == "dock.close-pick" {
+            return DockAction::Pick;
+        } else if let Some(id) = action.strip_prefix("dock.action.")
+            && let Some(action) = context.entry.actions.iter().find(|action| action.id == id)
+        {
+            crate::spawn::command(&action.exec);
+        }
+        let _ = context.pinned;
+        DockAction::Keep
+    }
+
+    fn open_dock_close_picker(
+        &mut self,
+        wm: &mut Wm,
+        windows: Vec<Window>,
+        anchor: (i16, i16),
+    ) -> Result<()> {
+        let windows: Vec<(Window, String)> = windows
+            .into_iter()
+            .map(|window| {
+                let title = wm
+                    .clients
+                    .iter()
+                    .find(|client| client.window == window)
+                    .map(|client| client.title.clone())
+                    .unwrap_or_default();
+                (window, title)
+            })
+            .collect();
+        let placement = if i32::from(anchor.1) > wm.x11.height as i32 / 2 {
+            ThumbPlacement::Above
+        } else {
+            ThumbPlacement::Below
+        };
+        self.close_thumbnails(&wm.x11);
+        match ThumbPopup::open(
+            &wm.x11,
+            &mut wm.theme,
+            &wm.text,
+            &windows,
+            anchor,
+            placement,
+            self.scale,
+        ) {
+            Ok(Some(thumbnails)) => {
+                self.thumbnails = Some(thumbnails);
+                self.thumb_close = true;
+                self.paint_thumbnails(wm)?;
+                wm.x11.flush();
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(%err, "cannot open the close-window thumbnails"),
+        }
+        Ok(())
+    }
+
+    /// Open the context menu for one launcher row:
     /// Open the context menu for one launcher row: open it, run one of its
     /// desktop actions, or pin it to the dock.
     fn open_launcher_context(&mut self, wm: &mut Wm, y: i32, anchor: (i16, i16)) -> Result<()> {
@@ -1036,6 +1164,23 @@ impl Bar {
                         self.appmenu.host.activate(&action, target);
                     }
                     Some(PopupSource::Tray) => self.activate_tray_menu(&action),
+                    Some(PopupSource::Dock) => match self.activate_dock_context(wm, &action) {
+                        DockAction::Keep => {}
+                        DockAction::Close => {
+                            popup.close(&wm.x11);
+                            self.popup_source = None;
+                            self.dock_context = None;
+                            return Ok(());
+                        }
+                        DockAction::Pick => {
+                            popup.close(&wm.x11);
+                            self.popup_source = None;
+                            if let Some(context) = self.dock_context.take() {
+                                self.open_dock_close_picker(wm, context.windows, context.anchor)?;
+                            }
+                            return Ok(());
+                        }
+                    },
                     None => {}
                 }
                 self.popup = Some(popup);
@@ -1089,6 +1234,28 @@ impl Bar {
                         self.appmenu.host.activate(&action, target);
                     }
                     Some(PopupSource::Tray) => self.activate_tray_menu(&action),
+                    Some(PopupSource::Dock) => match self.activate_dock_context(wm, &action) {
+                        DockAction::Keep => {}
+                        DockAction::Close => {
+                            popup.close(&wm.x11);
+                            self.popup_source = None;
+                            self.dock_context = None;
+                            self.tray_menu_id = None;
+                            return true;
+                        }
+                        DockAction::Pick => {
+                            popup.close(&wm.x11);
+                            self.popup_source = None;
+                            if let Some(context) = self.dock_context.take() {
+                                let _ = self.open_dock_close_picker(
+                                    wm,
+                                    context.windows,
+                                    context.anchor,
+                                );
+                            }
+                            return true;
+                        }
+                    },
                     None => {}
                 }
                 popup.close(&wm.x11);
@@ -1259,11 +1426,22 @@ impl Bar {
                 .thumbnails
                 .as_ref()
                 .and_then(|thumbnails| thumbnails.click(x, y));
+            let close = self.thumb_close;
             self.close_thumbnails(&wm.x11);
             if let Some(target) = target {
-                wm.activate_dock_window(target);
+                if close {
+                    let _ = wm.x11.ask_close(target);
+                } else {
+                    wm.activate_dock_window(target);
+                }
             }
             return Ok(());
+        }
+
+        // Clicks on the bar outside the picker dismiss it as well. A click on
+        // the picker itself was handled above.
+        if self.thumb_close {
+            self.close_thumbnails(&wm.x11);
         }
 
         // A click on the cascade belongs to it, not to the bar behind it.
@@ -1273,6 +1451,14 @@ impl Bar {
             .is_some_and(|popup| popup.contains(window))
         {
             return self.click_popup(wm, window, x, y, button);
+        }
+
+        // A launcher context menu is modal to the pointer. Clicking another
+        // launcher row must only dismiss it; the row beneath is not activated
+        // by the same click.
+        if self.popup.is_some() && matches!(self.popup_source, Some(PopupSource::Launcher(_))) {
+            self.close_appmenu(&wm.x11);
+            return Ok(());
         }
 
         if self
@@ -1299,8 +1485,11 @@ impl Bar {
             .filter(|menu| menu.window == window)
             .map(|menu| (menu.geometry.0 + x as i16, menu.geometry.1 + y as i16))
         {
-            if button != crate::tray::TrayClick::Activate {
+            if button == crate::tray::TrayClick::ContextMenu {
                 self.open_launcher_context(wm, y, anchor)?;
+                return Ok(());
+            }
+            if button != crate::tray::TrayClick::Activate {
                 return Ok(());
             }
 
@@ -1333,7 +1522,9 @@ impl Bar {
         // The tray owns left/middle/right (activate, secondary, context menu).
         // Every other module treats only the primary button as a click; right
         // click is reserved for a real context menu later.
-        if button != crate::tray::TrayClick::Activate && self.modules[index].name() != "tray" {
+        if button != crate::tray::TrayClick::Activate
+            && !matches!(self.modules[index].name(), "tray" | "dock")
+        {
             self.close_appmenu(&wm.x11);
             self.close_calendar(&wm.x11);
             return Ok(());
@@ -1346,6 +1537,24 @@ impl Bar {
             i32::from(self.geometry.0) + x,
             i32::from(self.geometry.1) + y,
         );
+
+        if self.modules[index].name() == "dock" && button == crate::tray::TrayClick::ContextMenu {
+            let (icon, gap, padding) = DockBarModule::metrics(self.scale);
+            let relative = offset - padding;
+            if let Some(item_index) = item_index(relative, icon, gap)
+                && let Some(item) = context.dock_items.get(item_index)
+                && let Some(entry) = item.desktop.clone()
+            {
+                self.open_dock_context(
+                    wm,
+                    entry,
+                    item.pinned,
+                    item.windows.clone(),
+                    (pointer.0 as i16, pointer.1 as i16),
+                )?;
+            }
+            return Ok(());
+        }
 
         let tray_context =
             self.modules[index].name() == "tray" && button == crate::tray::TrayClick::ContextMenu;
@@ -3302,6 +3511,7 @@ impl Module for DockBarModule {
                     ctx.theme.indicator,
                     ctx.theme.indicator_inactive,
                     ctx.theme.accent,
+                    ctx.theme.border,
                     ctx.theme.bar_foreground,
                 );
             }
@@ -3810,8 +4020,6 @@ fn draw_calendar_day(
 pub(crate) enum ThumbPlacement {
     Below,
     Above,
-    Right,
-    Left,
 }
 
 pub(crate) struct ThumbPopup {
@@ -3879,14 +4087,6 @@ impl ThumbPopup {
             ThumbPlacement::Above => (
                 i32::from(anchor.0) - i32::from(width) / 2,
                 i32::from(anchor.1) - i32::from(height),
-            ),
-            ThumbPlacement::Right => (
-                i32::from(anchor.0),
-                i32::from(anchor.1) - i32::from(height) / 2,
-            ),
-            ThumbPlacement::Left => (
-                i32::from(anchor.0) - i32::from(width),
-                i32::from(anchor.1) - i32::from(height) / 2,
             ),
         };
         let x = x.clamp(0, max_x);

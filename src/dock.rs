@@ -24,7 +24,6 @@ use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, Window,
 };
 
-use crate::bar::{ThumbPlacement, ThumbPopup};
 use crate::client::{Client, Kind};
 use crate::config::{Dock as DockConfig, DockEntry, DockPosition};
 use crate::decor::blit;
@@ -59,6 +58,11 @@ pub struct Item {
     pub windows: Vec<Window>,
     /// Icon name from the desktop file, or the window class.
     pub icon: Option<String>,
+    /// The desktop entry behind this item, when one was found. Used by the
+    /// shared application context menu.
+    pub desktop: Option<crate::desktop::DesktopEntry>,
+    /// Whether this item is in the configured pinned list.
+    pub pinned: bool,
     pub focused: bool,
 }
 
@@ -86,8 +90,6 @@ pub struct Dock {
     /// Item under the pointer, for the rounded hover pill.
     hover: Option<usize>,
     click_flash: Option<ClickFlash>,
-    thumbnails: Option<ThumbPopup>,
-    thumb_item: Option<usize>,
     /// Kept across paints: the themed and `_NET_WM_ICON` rasters are the most
     /// expensive part of a dock repaint, and a focus change repaints the dock.
     icons: IconCache,
@@ -161,8 +163,6 @@ impl Dock {
             focused_class: None,
             hover: None,
             click_flash: None,
-            thumbnails: None,
-            thumb_item: None,
             icons: IconCache::new(),
         };
 
@@ -258,21 +258,10 @@ impl Dock {
 
     pub fn contains(&self, window: Window) -> bool {
         window == self.window
-            || self
-                .thumbnails
-                .as_ref()
-                .is_some_and(|thumbnails| thumbnails.window == window)
     }
 
     /// Show or move the rounded hover pill under the pointer.
     pub fn pointer_motion(&mut self, wm: &mut Wm, window: Window, x: i32, y: i32) -> Result<bool> {
-        if self
-            .thumbnails
-            .as_ref()
-            .is_some_and(|thumbnails| thumbnails.window == window)
-        {
-            return Ok(true);
-        }
         if window != self.window {
             return Ok(false);
         }
@@ -310,48 +299,14 @@ impl Dock {
         } else {
             false
         };
-        self.sync_thumbnails(wm)?;
         Ok(changed)
     }
 
-    pub fn pointer_leave(
-        &mut self,
-        wm: &mut Wm,
-        window: Window,
-        root_x: i16,
-        root_y: i16,
-    ) -> Result<bool> {
-        let point = (i32::from(root_x), i32::from(root_y));
-        let inside = |geometry: (i16, i16, u16, u16)| {
-            let (x, y, width, height) = geometry;
-            point.0 >= i32::from(x)
-                && point.0 < i32::from(x) + i32::from(width)
-                && point.1 >= i32::from(y)
-                && point.1 < i32::from(y) + i32::from(height)
-        };
-
-        let changed = if window == self.window {
-            if self
-                .thumbnails
-                .as_ref()
-                .is_some_and(|thumbnails| inside(thumbnails.geometry))
-            {
-                return Ok(false);
-            }
-            let had_hover = self.hover.take().is_some();
-            self.close_thumbnails(&wm.x11);
-            had_hover
-        } else if self
-            .thumbnails
-            .as_ref()
-            .is_some_and(|thumbnails| thumbnails.window == window)
-            && !inside(self.geometry)
-        {
-            self.close_thumbnails(&wm.x11);
-            true
-        } else {
-            false
-        };
+    pub fn pointer_leave(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
+        if window != self.window {
+            return Ok(false);
+        }
+        let changed = self.hover.take().is_some();
 
         if changed {
             self.paint(wm)?;
@@ -360,115 +315,7 @@ impl Dock {
         Ok(changed)
     }
 
-    fn sync_thumbnails(&mut self, wm: &mut Wm) -> Result<()> {
-        let Some(index) = self.hover else {
-            self.close_thumbnails(&wm.x11);
-            return Ok(());
-        };
-        let Some(item) = self.items.get(index) else {
-            self.close_thumbnails(&wm.x11);
-            return Ok(());
-        };
-        if item.windows.len() < 2 {
-            self.close_thumbnails(&wm.x11);
-            return Ok(());
-        }
-        if self.thumb_item == Some(index) && self.thumbnails.is_some() {
-            return Ok(());
-        }
-
-        let windows: Vec<(Window, String)> = item
-            .windows
-            .iter()
-            .map(|window| {
-                let title = wm
-                    .clients
-                    .iter()
-                    .find(|client| client.window == *window)
-                    .map(|client| client.title.clone())
-                    .unwrap_or_default();
-                (*window, title)
-            })
-            .collect();
-        let anchor = self.thumbnail_anchor(index);
-        let placement = match self.position {
-            DockPosition::Bottom => ThumbPlacement::Above,
-            DockPosition::Left => ThumbPlacement::Right,
-            DockPosition::Right => ThumbPlacement::Left,
-            DockPosition::Top => ThumbPlacement::Below,
-        };
-
-        self.close_thumbnails(&wm.x11);
-        match ThumbPopup::open(
-            &wm.x11,
-            &mut wm.theme,
-            &wm.text,
-            &windows,
-            anchor,
-            placement,
-            self.scale,
-        ) {
-            Ok(Some(thumbnails)) => {
-                self.thumbnails = Some(thumbnails);
-                self.thumb_item = Some(index);
-                self.paint_thumbnails(wm)?;
-                wm.x11.flush();
-            }
-            Ok(None) => {}
-            Err(err) => tracing::warn!(%err, "cannot open dock thumbnails"),
-        }
-        Ok(())
-    }
-
-    fn thumbnail_anchor(&self, index: usize) -> (i16, i16) {
-        let Some(slot) = self.slots.get(index) else {
-            return (self.geometry.0, self.geometry.1);
-        };
-        let (x, y, width, _) = self.geometry;
-        match self.position {
-            DockPosition::Bottom => (x.saturating_add((slot.left + slot.width / 2) as i16), y),
-            DockPosition::Left => (
-                x.saturating_add(width as i16),
-                y.saturating_add((slot.top + slot.height / 2) as i16),
-            ),
-            DockPosition::Right => (x, y.saturating_add((slot.top + slot.height / 2) as i16)),
-            DockPosition::Top => (x.saturating_add((slot.left + slot.width / 2) as i16), y),
-        }
-    }
-
-    fn close_thumbnails(&mut self, x11: &X11) {
-        self.thumb_item = None;
-        if let Some(thumbnails) = self.thumbnails.take() {
-            let _ = x11.conn.destroy_window(thumbnails.window);
-            x11.flush();
-        }
-    }
-
-    fn paint_thumbnails(&self, wm: &mut Wm) -> Result<()> {
-        let Some(thumbnails) = self.thumbnails.as_ref() else {
-            return Ok(());
-        };
-        let (_, _, width, height) = thumbnails.geometry;
-        wm.x11.put_rgba(
-            thumbnails.window,
-            wm.x11.frame_depth(),
-            width,
-            height,
-            &thumbnails.canvas.data,
-        )?;
-        Ok(())
-    }
-
     pub fn expose(&mut self, wm: &mut Wm, window: Window) -> Result<bool> {
-        if self
-            .thumbnails
-            .as_ref()
-            .is_some_and(|thumbnails| thumbnails.window == window)
-        {
-            self.paint_thumbnails(wm)?;
-            wm.x11.flush();
-            return Ok(true);
-        }
         if window == self.window {
             self.paint(wm)?;
             wm.x11.flush();
@@ -477,19 +324,22 @@ impl Dock {
         Ok(false)
     }
 
-    pub fn click_window(&mut self, x11: &X11, window: Window, x: i32, y: i32) -> Option<Click> {
-        if self
-            .thumbnails
-            .as_ref()
-            .is_some_and(|thumbnails| thumbnails.window == window)
-        {
-            let target = self
-                .thumbnails
-                .as_ref()
-                .and_then(|thumbnails| thumbnails.click(x, y));
-            self.close_thumbnails(x11);
-            return target.map(Click::Focus);
-        }
+    pub fn context_item(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> Option<(crate::desktop::DesktopEntry, bool, Vec<Window>)> {
+        let index = self.slots.iter().position(|slot| {
+            x >= slot.left
+                && x < slot.left + slot.width
+                && y >= slot.top
+                && y < slot.top + slot.height
+        })?;
+        let item = self.items.get(index)?;
+        Some((item.desktop.clone()?, item.pinned, item.windows.clone()))
+    }
+
+    pub fn click_window(&mut self, _x11: &X11, window: Window, x: i32, y: i32) -> Option<Click> {
         if window == self.window {
             return self.click(x, y);
         }
@@ -544,18 +394,33 @@ impl Dock {
         let mut out = Vec::with_capacity(self.items.len());
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
-            let raster = item
-                .window
-                .and_then(|window| self.icons.window_icon(x11, window, size))
-                .or_else(|| {
-                    item.icon
-                        .as_deref()
-                        .and_then(|name| self.icons.themed(name, size))
-                })
+            let raster = self
+                .item_icon(x11, &item, size)
                 .unwrap_or_else(|| placeholder(size, accent, text, &first_letter(&item.title)));
             out.push((format!("dock-{index}"), raster));
         }
         out
+    }
+
+    /// Prefer the resolved desktop-file icon for known applications. Some apps
+    /// publish a generic or stale `_NET_WM_ICON`; allowing that property to
+    /// override a valid desktop icon makes one app appear with another app's
+    /// icon after a dock rebuild. Unmatched windows still use their own icon
+    /// first, then fall back to a themed icon by class.
+    fn item_icon(&mut self, x11: &X11, item: &Item, size: u16) -> Option<Raster> {
+        let themed = item
+            .icon
+            .as_deref()
+            .and_then(|name| self.icons.themed(name, size));
+        let window = item
+            .window
+            .and_then(|window| self.icons.window_icon(x11, window, size));
+
+        if item.desktop.is_some() {
+            themed.or(window)
+        } else {
+            window.or(themed)
+        }
     }
 
     /// Thickness the dock reserves at the bottom edge, in device pixels.
@@ -595,7 +460,6 @@ impl Dock {
 
     /// Destroy the dock's window. Called when its output goes away.
     pub fn destroy(&mut self, x11: &X11) {
-        self.close_thumbnails(x11);
         let _ = x11.conn.destroy_window(self.window);
         x11.flush();
     }
@@ -624,7 +488,6 @@ impl Dock {
 
     /// Recompute the item list from the pinned config and the running windows.
     pub fn rebuild(&mut self, config: &DockConfig, wm: &Wm) {
-        self.close_thumbnails(&wm.x11);
         let mut items: Vec<Item> = Vec::new();
         let mut claimed: HashSet<Window> = HashSet::new();
         let desktop_entries = crate::desktop::all();
@@ -632,6 +495,10 @@ impl Dock {
         for query in &config.pinned {
             let entry = DockEntry::resolve_from(query, &desktop_entries);
             let key = entry.key();
+            let desktop = desktop_entries
+                .iter()
+                .find(|desktop| desktop.id.eq_ignore_ascii_case(&entry.id))
+                .cloned();
             let mut item = Item {
                 key: key.clone(),
                 title: entry.name.clone(),
@@ -639,6 +506,8 @@ impl Dock {
                 window: None,
                 windows: Vec::new(),
                 icon: Some(entry.icon.clone()),
+                desktop,
+                pinned: true,
                 focused: false,
             };
 
@@ -677,6 +546,14 @@ impl Dock {
         for client in running {
             let entry =
                 crate::desktop::for_window(&desktop_entries, &client.class, &client.instance);
+            tracing::debug!(
+                window = client.window,
+                title = %client.title,
+                class = %client.class,
+                instance = %client.instance,
+                desktop = ?entry.map(|entry| entry.id.as_str()),
+                "matched running window for dock"
+            );
             let key = entry
                 .map(|entry| entry.id.to_lowercase())
                 .unwrap_or_else(|| client.class.to_lowercase());
@@ -713,6 +590,8 @@ impl Dock {
                     .map(|entry| entry.icon.clone())
                     .filter(|icon| !icon.is_empty())
                     .or(Some(fallback_icon)),
+                desktop: entry.cloned(),
+                pinned: false,
                 focused: client.focused,
             });
         }
@@ -798,14 +677,8 @@ impl Dock {
         for index in 0..self.items.len() {
             let item = self.items[index].clone();
 
-            let raster = item
-                .window
-                .and_then(|window| self.icons.window_icon(&wm.x11, window, self.icon_px))
-                .or_else(|| {
-                    item.icon
-                        .as_deref()
-                        .and_then(|name| self.icons.themed(name, self.icon_px))
-                })
+            let raster = self
+                .item_icon(&wm.x11, &item, self.icon_px)
                 .unwrap_or_else(|| {
                     let initial = first_letter(&item.title);
                     placeholder(self.icon_px, wm.theme.accent, &wm.text, &initial)
@@ -837,6 +710,7 @@ impl Dock {
                     wm.theme.indicator,
                     wm.theme.indicator_inactive,
                     wm.theme.accent,
+                    wm.theme.border,
                     wm.theme.bar_foreground,
                 );
             }
@@ -876,7 +750,6 @@ impl Dock {
             height,
             &canvas.data,
         )?;
-        self.paint_thumbnails(wm)?;
         wm.x11.flush();
 
         Ok(())
@@ -944,65 +817,146 @@ pub fn draw_window_indicators(
     indicator: Rgba,
     inactive: Rgba,
     accent: Rgba,
+    outline: Rgba,
     foreground: Rgba,
 ) {
     if count == 0 || icon <= 0 {
         return;
     }
 
-    let dots = count.min(3);
+    // Three windows still get three squircles. The plus means four or more,
+    // with the exact total shown separately in the icon's upper-right corner.
+    let (dots, plus) = indicator_layout(count);
+    let markers = if plus { 3 } else { dots };
     let dot = ((icon as f32 * 0.10).round() as i32).max(2);
     let gap = (dot / 2).max(1);
-    let total = dots as i32 * dot + (dots.saturating_sub(1) as i32) * gap;
     let colour = if focused { indicator } else { inactive };
 
-    for index in 0..dots {
-        let (x, y) = if vertical {
-            let x = if right_side {
-                left + icon - dot - (2.0 * scale).round() as i32
-            } else {
-                left + (2.0 * scale).round() as i32
-            };
-            (x, top + (icon - total) / 2 + index as i32 * (dot + gap))
+    let edge = (2.0 * scale).round() as i32;
+    if vertical {
+        let total = markers as i32 * dot + (markers.saturating_sub(1) as i32) * gap;
+        let start_y = (top + icon - total - edge).max(top);
+        let dot_x = if right_side {
+            left + icon - dot - edge
         } else {
-            (
-                left + (icon - total) / 2 + index as i32 * (dot + gap),
-                top + icon - dot - (2.0 * scale).round() as i32,
-            )
+            left + edge
         };
-        fill_squircle(canvas, x, y, dot as u16, dot as u16, colour);
+        for index in 0..dots {
+            fill_squircle(
+                canvas,
+                dot_x,
+                start_y + index as i32 * (dot + gap),
+                dot as u16,
+                dot as u16,
+                colour,
+            );
+        }
+        if plus {
+            let centre_x = dot_x + dot / 2;
+            let centre_y = start_y + 2 * (dot + gap) + dot / 2;
+            draw_plus(canvas, centre_x, centre_y, dot, colour);
+        }
+    } else {
+        let total_width = markers as i32 * dot + (markers.saturating_sub(1) as i32) * gap;
+        let start_x = left + (icon - total_width) / 2;
+        // Keep the indicator row below the app image. In particular, the plus
+        // occupies the same third slot as a squircle and must not change row
+        // height or pull the whole row back over the icon.
+        let row_y = top + icon + edge / 2;
+        for index in 0..dots {
+            fill_squircle(
+                canvas,
+                start_x + index as i32 * (dot + gap),
+                row_y,
+                dot as u16,
+                dot as u16,
+                colour,
+            );
+        }
+        if plus {
+            let centre_x = start_x + 2 * (dot + gap) + dot / 2;
+            let centre_y = row_y + dot / 2;
+            draw_plus(canvas, centre_x, centre_y, dot, colour);
+        }
     }
 
-    if count > 3 {
+    if count >= 4 {
         let label = count.min(99).to_string();
         let px = (8.0 * scale).max(7.0) as f32;
-        let (label_width, _) = text.measure(&label, px);
-        let (x, baseline) = if vertical {
-            (
-                if right_side {
-                    left + icon - label_width.round() as i32 - 1
-                } else {
-                    left + 1
-                },
-                top + (2.0 * scale).round() as i32 + px as i32,
-            )
-        } else {
-            (
-                left + icon - label_width.round() as i32 - 1,
-                top + px as i32 + 1,
-            )
-        };
+        let (label_width, label_height) = text.measure(&label, px);
+        let label_width = label_width.ceil() as i32;
+        let label_height = label_height.ceil() as i32;
+        let padding = (1.0 * scale).round().max(1.0) as i32;
+        let outline_width = (0.5 * scale).round().max(1.0) as i32;
+        let badge_size = label_width
+            .max(label_height)
+            .saturating_add(2 * (padding + outline_width));
+        let badge_x = left + icon - badge_size / 2;
+        // Anchor the badge on the icon's top-right corner. It intentionally
+        // straddles the icon edge, like a notification badge, and may overlap
+        // the dock hover pill without pushing the running-window markers.
+        let badge_y = top - badge_size / 2;
+        fill_squircle(
+            canvas,
+            badge_x,
+            badge_y,
+            badge_size as u16,
+            badge_size as u16,
+            outline,
+        );
+        let inner_size = badge_size - 2 * outline_width;
+        fill_squircle(
+            canvas,
+            badge_x + outline_width,
+            badge_y + outline_width,
+            inner_size as u16,
+            inner_size as u16,
+            accent,
+        );
+        let text_x = badge_x + (badge_size - label_width) / 2;
+        let badge_baseline =
+            text.baseline_for(&label, badge_y as f32 + badge_size as f32 / 2.0, px);
         text.draw(
             canvas,
             &label,
-            x as f32,
-            baseline as f32,
+            text_x as f32,
+            badge_baseline,
             px,
             foreground.with_alpha(0xff),
         );
     }
+}
 
-    let _ = accent;
+fn indicator_layout(count: usize) -> (usize, bool) {
+    if count >= 4 {
+        (2, true)
+    } else {
+        (count.min(3), false)
+    }
+}
+
+fn draw_plus(canvas: &mut Raster, centre_x: i32, centre_y: i32, size: i32, colour: Rgba) {
+    let size = size.max(2);
+    let stroke = (size / 3).max(1) as u16;
+    let length = size as u16;
+    fill_rounded_rect(
+        canvas,
+        centre_x - size / 2,
+        centre_y - i32::from(stroke) / 2,
+        length,
+        stroke,
+        f32::from(stroke) / 2.0,
+        colour,
+    );
+    fill_rounded_rect(
+        canvas,
+        centre_x - i32::from(stroke) / 2,
+        centre_y - size / 2,
+        stroke,
+        length,
+        f32::from(stroke) / 2.0,
+        colour,
+    );
 }
 
 fn fill_squircle(canvas: &mut Raster, x: i32, y: i32, width: u16, height: u16, colour: Rgba) {
@@ -1236,6 +1190,15 @@ fn matches_identity(entry: &DockEntry, class: &str, instance: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_windows_keep_three_squircles_and_four_plus_use_two_and_a_plus() {
+        assert_eq!(indicator_layout(1), (1, false));
+        assert_eq!(indicator_layout(2), (2, false));
+        assert_eq!(indicator_layout(3), (3, false));
+        assert_eq!(indicator_layout(4), (2, true));
+        assert_eq!(indicator_layout(12), (2, true));
+    }
 
     #[test]
     fn initial_of_a_name_skips_leading_punctuation() {

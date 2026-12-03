@@ -159,15 +159,20 @@ pub fn for_window<'a>(
     let class = class.to_lowercase();
     let instance = instance.to_lowercase();
 
-    entries.iter().find(|entry| {
-        if entry
-            .wm_class
-            .as_deref()
-            .is_some_and(|wm_class| wm_class.to_lowercase() == class)
-        {
-            return true;
-        }
+    // Search all explicit StartupWMClass declarations first. Doing this inside
+    // one per-entry fallback pass lets an earlier, loosely matching desktop id
+    // steal a window from its exact class match (and consequently its icon).
+    if let Some(entry) = entries.iter().find(|entry| {
+        !class.is_empty()
+            && entry
+                .wm_class
+                .as_deref()
+                .is_some_and(|wm_class| wm_class.to_lowercase() == class)
+    }) {
+        return Some(entry);
+    }
 
+    entries.iter().find(|entry| {
         let id = entry.id.to_lowercase();
         let base = id.strip_suffix("-am").unwrap_or(&id);
         let executable = Path::new(&entry.executable)
@@ -961,6 +966,34 @@ mod tests {
         let found = for_window(&entries, "flashplayer", "adobe-flash-player")
             .expect("the window class should match");
         assert_eq!(found.id, "adobe-flash-player-AM");
+    }
+
+    #[test]
+    fn an_exact_startup_wm_class_beats_an_earlier_loose_desktop_id_match() {
+        let entries = [
+            DesktopEntry {
+                id: "com.belmoussaoui.Authenticator".into(),
+                name: "Unrelated fallback".into(),
+                exec: "unrelated".into(),
+                executable: "unrelated".into(),
+                icon: "extension-puzzle".into(),
+                wm_class: None,
+                actions: Vec::new(),
+            },
+            DesktopEntry {
+                id: "authenticator-AM".into(),
+                name: "Authenticator".into(),
+                exec: "authenticator".into(),
+                executable: "authenticator".into(),
+                icon: "authenticator".into(),
+                wm_class: Some("com.belmoussaoui.Authenticator".into()),
+                actions: Vec::new(),
+            },
+        ];
+
+        let found = for_window(&entries, "com.belmoussaoui.Authenticator", "authenticator")
+            .expect("the exact StartupWMClass should win");
+        assert_eq!(found.id, "authenticator-AM");
     }
 
     #[test]

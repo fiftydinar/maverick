@@ -2278,6 +2278,23 @@ impl Wm {
                     && let Some(index) = self
                         .bars
                         .iter()
+                        .position(|bar| bar.handles_popup_pointer(event.event))
+                {
+                    let mut bar = self.bars.remove(index);
+                    let result =
+                        bar.popup_pointer_motion(self, event.event, i32::from(event.event_y));
+                    self.bars.insert(index, bar);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "popup hover failed");
+                    }
+                    self.x11.flush();
+                    return Ok(());
+                }
+
+                if self.drag.is_none()
+                    && let Some(index) = self
+                        .bars
+                        .iter()
                         .position(|bar| bar.handles_pointer(event.event))
                 {
                     let mut bar = self.bars.remove(index);
@@ -2389,7 +2406,7 @@ impl Wm {
                     .position(|dock| dock.contains(event.event))
                 {
                     let mut dock = self.docks.remove(index);
-                    let result = dock.pointer_leave(self, event.event, event.root_x, event.root_y);
+                    let result = dock.pointer_leave(self, event.event);
                     self.docks.insert(index, dock);
                     if let Err(err) = result {
                         tracing::warn!(%err, "dock leave failed");
@@ -3134,6 +3151,32 @@ impl Wm {
             .position(|dock| dock.contains(event.event));
 
         if let Some(dock_index) = dock_index {
+            if event.detail == 3 {
+                let output_index = self.docks[dock_index].output_index();
+                if let Some((entry, pinned, windows)) = self.docks[dock_index]
+                    .context_item(i32::from(event.event_x), i32::from(event.event_y))
+                    && let Some(bar_index) = self
+                        .bars
+                        .iter()
+                        .position(|bar| bar.output_index() == output_index)
+                {
+                    let mut bar = self.bars.remove(bar_index);
+                    let result = bar.open_dock_context(
+                        self,
+                        entry,
+                        pinned,
+                        windows,
+                        (event.root_x, event.root_y),
+                    );
+                    self.bars.insert(bar_index, bar);
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "cannot open the dock context menu");
+                    }
+                }
+                self.x11.flush();
+                return;
+            }
+
             let click = self.docks[dock_index].click_window(
                 &self.x11,
                 event.event,
@@ -3214,7 +3257,7 @@ impl Wm {
         if self
             .bars
             .iter()
-            .any(|bar| bar.popup_open() || bar.calendar_open())
+            .any(|bar| bar.popup_open() || bar.calendar_open() || bar.thumbnails_open())
         {
             let mut bars = std::mem::take(&mut self.bars);
 
