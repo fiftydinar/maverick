@@ -391,7 +391,7 @@ impl Config {
             (None, None) => None,
         };
 
-        let mut config = match merged {
+        let config = match merged {
             Some(value) => value.try_into().context("invalid Maverick configuration")?,
             None => {
                 tracing::info!("no config file, using defaults");
