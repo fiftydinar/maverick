@@ -82,6 +82,10 @@ It refuses to start if another window manager owns the display, and says so.
 
 ## Configure
 
+The user config is merged over the system config (`/etc/maverick/config.toml`,
+shipped by distributions): tables are merged recursively and scalars or arrays
+replace the system value, so a user file only overrides the keys it sets.
+
 `examples/config.toml` is fully commented and every key is optional. The parts
 worth knowing:
 

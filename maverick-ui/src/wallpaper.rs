@@ -82,33 +82,54 @@ impl Wallpaper {
             return Self::load_for(Path::new(&path), Some(target));
         }
 
-        for path in [
-            Path::new("/etc/maverick/config.toml"),
-            Path::new("/etc/maverick/wallpaper.toml"),
-        ] {
-            if path.is_file() {
-                return Self::load_for(path, Some(target));
-            }
+        match Self::load_system_value()? {
+            Some((value, path)) => Self::from_value(value, &path, Some(target)),
+            None => Ok(Self::default()),
         }
-
-        Ok(Self::default())
     }
 
     /// Load the user's wallpaper, with the same `[wallpaper]` table the WM
-    /// uses, plus an optional `[lock.wallpaper]` override. If the user has no
-    /// config, the system config is used.
+    /// uses, plus an optional `[lock.wallpaper]` override. The system config is
+    /// the base and the user's own file overrides only the keys it sets.
     pub fn load_user_for(target: WallpaperTarget) -> Result<Self> {
         if let Some(path) = std::env::var_os("MAVERICK_WALLPAPER_CONFIG") {
             return Self::load_for(Path::new(&path), Some(target));
         }
 
-        if let Some(path) = user_config_path()
-            && path.is_file()
-        {
-            return Self::load_for(&path, Some(target));
-        }
+        let system = Self::load_system_value()?;
+        let user_path = user_config_path().filter(|path| path.is_file());
+        let user = match &user_path {
+            Some(path) => read_value(path)?,
+            None => None,
+        };
 
-        Self::load_system_for(target)
+        let merged = match (system, user) {
+            (Some((system_value, system_path)), Some(user_value)) => {
+                let origin = user_path.as_deref().unwrap_or(&system_path);
+                Some((merge_values(system_value, user_value), origin.to_path_buf()))
+            }
+            (Some((system_value, system_path)), None) => Some((system_value, system_path)),
+            (None, Some(user_value)) => Some((user_value, user_path.unwrap_or_default())),
+            (None, None) => None,
+        };
+
+        match merged {
+            Some((value, path)) => Self::from_value(value, &path, Some(target)),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// The system config as a raw TOML value, plus the path it came from.
+    fn load_system_value() -> Result<Option<(toml::Value, PathBuf)>> {
+        for path in [
+            Path::new("/etc/maverick/config.toml"),
+            Path::new("/etc/maverick/wallpaper.toml"),
+        ] {
+            if let Some(value) = read_value(path)? {
+                return Ok(Some((value, path.to_path_buf())));
+            }
+        }
+        Ok(None)
     }
 
     /// Parse either a full Maverick config or a standalone wallpaper table.
@@ -522,6 +543,38 @@ fn user_config_path() -> Option<PathBuf> {
     Some(base.join("maverick").join("config.toml"))
 }
 
+/// Read a TOML file if it exists.
+fn read_value(path: &Path) -> Result<Option<toml::Value>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let value =
+        toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    Ok(Some(value))
+}
+
+/// Deep-merge `overlay` onto `base`: tables merge, everything else replaces.
+fn merge_values(base: toml::Value, overlay: toml::Value) -> toml::Value {
+    match (base, overlay) {
+        (toml::Value::Table(mut base), toml::Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                match base.remove(&key) {
+                    Some(existing) => {
+                        base.insert(key, merge_values(existing, value));
+                    }
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            toml::Value::Table(base)
+        }
+        (_, overlay) => overlay,
+    }
+}
+
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
@@ -632,5 +685,32 @@ scaling = "stretched"
 
         assert_eq!(raster.data[..4], [0x80, 0x40, 0x20, 0xff]);
         assert_eq!(raster.data.len(), 4 * 2 * 4);
+    }
+
+    #[test]
+    fn the_user_wallpaper_overrides_only_the_keys_it_sets() {
+        let system: toml::Value = toml::from_str(
+            r##"
+[wallpaper]
+enabled = true
+image = "/system.jpg"
+scaling = "zoom"
+"##,
+        )
+        .unwrap();
+        let user: toml::Value = toml::from_str(
+            r##"
+[wallpaper]
+scaling = "stretched"
+"##,
+        )
+        .unwrap();
+
+        let wallpaper =
+            Wallpaper::from_value(merge_values(system, user), Path::new("test"), None).unwrap();
+
+        assert!(wallpaper.enabled);
+        assert_eq!(wallpaper.image.as_deref(), Some("/system.jpg"));
+        assert_eq!(wallpaper.scaling, WallpaperScaling::Stretched);
     }
 }

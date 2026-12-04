@@ -358,8 +358,10 @@ pub use maverick_ui::wallpaper::{
 };
 
 impl Config {
-    /// System-wide defaults, used when the user has no config of their own.
-    pub const SYSTEM_PATH: &'static str = "/etc/maverick/config.toml";
+    /// System-wide defaults shipped by a distribution.
+    pub const SYSTEM_CONFIG_PATH: &'static str = "/etc/maverick/config.toml";
+    /// System-wide dock pin state.
+    pub const SYSTEM_DOCK_PATH: &'static str = "/etc/maverick/dock.toml";
 
     /// `$XDG_CONFIG_HOME/maverick/config.toml`, else
     /// `$HOME/.config/maverick/config.toml`.
@@ -370,30 +372,33 @@ impl Config {
         Some(base.join("maverick").join("config.toml"))
     }
 
-    /// The user's config when it exists, otherwise the system one.
+    /// Load the system config, then overlay the user's on top of it.
     ///
-    /// An explicit `--config` bypasses this choice entirely.
-    fn resolve_path(user: Option<PathBuf>, system: &Path) -> PathBuf {
-        match user {
-            Some(path) if path.exists() => path,
-            _ => system.to_path_buf(),
-        }
-    }
-
+    /// Tables merge recursively and everything else (scalars and arrays) is
+    /// replaced, so a user only writes the keys they want to change and
+    /// inherits the rest from the distribution's defaults.
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = match path {
-            Some(path) => path.to_path_buf(),
-            None => Self::resolve_path(Self::default_path(), Path::new(Self::SYSTEM_PATH)),
+        let system = read_toml(Path::new(Self::SYSTEM_CONFIG_PATH))?;
+
+        let user_path = path.map(Path::to_path_buf).or_else(Self::default_path);
+        let user = match user_path.as_deref() {
+            Some(path) => read_toml(path)?,
+            None => None,
         };
 
-        let mut config = if !path.exists() {
-            tracing::info!(path = %path.display(), "no config file, using defaults");
-            Self::default()
-        } else {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
+        let merged = match (system, user) {
+            (Some(system), Some(user)) => Some(merge_tables(system, user)),
+            (Some(system), None) => Some(system),
+            (None, Some(user)) => Some(user),
+            (None, None) => None,
+        };
 
-            toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?
+        let mut config = match merged {
+            Some(value) => value.try_into().context("invalid Maverick configuration")?,
+            None => {
+                tracing::info!("no config file, using defaults");
+                Self::default()
+            }
         };
 
         config.apply_dock_state();
@@ -459,16 +464,24 @@ impl Config {
     }
 
     fn apply_dock_state(&mut self) {
-        let Some(path) = Self::dock_state_path() else {
-            return;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        match toml::from_str::<DockState>(&text) {
-            Ok(state) if !state.pinned.is_empty() => self.dock.pinned = state.pinned,
-            Ok(_) => {}
-            Err(err) => tracing::warn!(path = %path.display(), %err, "cannot parse dock state"),
+        // The distribution's state is the base; the user's own pins override it.
+        for path in [
+            Some(PathBuf::from(Self::SYSTEM_DOCK_PATH)),
+            Self::dock_state_path(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            match toml::from_str::<DockState>(&text) {
+                Ok(state) if !state.pinned.is_empty() => self.dock.pinned = state.pinned,
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), %err, "cannot parse dock state")
+                }
+            }
         }
     }
 
@@ -488,6 +501,38 @@ impl Config {
         let text = toml::to_string(&state).context("cannot serialise dock state")?;
         std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
+    }
+}
+
+/// Read a TOML file if it exists.
+fn read_toml(path: &Path) -> Result<Option<toml::Value>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let value =
+        toml::from_str(&text).with_context(|| format!("cannot parse {}", path.display()))?;
+    Ok(Some(value))
+}
+
+/// Deep-merge `overlay` onto `base`: tables merge, everything else replaces.
+fn merge_tables(base: toml::Value, overlay: toml::Value) -> toml::Value {
+    match (base, overlay) {
+        (toml::Value::Table(mut base), toml::Value::Table(overlay)) => {
+            for (key, value) in overlay {
+                match base.remove(&key) {
+                    Some(existing) => {
+                        base.insert(key, merge_tables(existing, value));
+                    }
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+            toml::Value::Table(base)
+        }
+        (_, overlay) => overlay,
     }
 }
 
@@ -778,27 +823,34 @@ scaling = "stretched"
     }
 
     #[test]
-    fn a_missing_user_config_falls_back_to_the_system_one() {
-        let dir = std::env::temp_dir().join(format!(
-            "maverick-config-path-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let user = dir.join("user.toml");
-        let system = dir.join("system.toml");
-        std::fs::write(&system, "").unwrap();
+    fn the_user_config_overrides_only_the_keys_it_sets() {
+        let system: toml::Value = toml::from_str(
+            r#"
+[bar]
+height = 40
+modules = ["start", "clock"]
 
-        // Without a user file the system file is used.
-        assert_eq!(Config::resolve_path(Some(user.clone()), &system), system);
+[dock]
+position = "bottom"
+pinned = ["reliabilitty"]
+"#,
+        )
+        .unwrap();
+        let user: toml::Value = toml::from_str(
+            r#"
+[dock]
+pinned = ["other"]
+"#,
+        )
+        .unwrap();
 
-        // A user file that exists wins over the system file.
-        std::fs::write(&user, "").unwrap();
-        assert_eq!(Config::resolve_path(Some(user.clone()), &system), user);
+        let merged: Config = merge_tables(system, user).try_into().unwrap();
 
-        // No home/config path at all still falls back to the system file.
-        assert_eq!(Config::resolve_path(None, &system), system);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        // The user's array replaces the system one.
+        assert_eq!(merged.dock.pinned, vec!["other"]);
+        // Keys the user did not mention are inherited from the system config.
+        assert_eq!(merged.dock.position, DockPosition::Bottom);
+        assert_eq!(merged.bar.height, 40);
+        assert_eq!(merged.bar.modules, vec!["start", "clock"]);
     }
 }
