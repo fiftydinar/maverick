@@ -360,8 +360,6 @@ pub use maverick_ui::wallpaper::{
 impl Config {
     /// System-wide defaults shipped by a distribution.
     pub const SYSTEM_CONFIG_PATH: &'static str = "/etc/maverick/config.toml";
-    /// System-wide dock pin state.
-    pub const SYSTEM_DOCK_PATH: &'static str = "/etc/maverick/dock.toml";
 
     /// `$XDG_CONFIG_HOME/maverick/config.toml`, else
     /// `$HOME/.config/maverick/config.toml`.
@@ -401,7 +399,6 @@ impl Config {
             }
         };
 
-        config.apply_dock_state();
         config.warn_about_an_invisible_dock();
         Ok(config)
     }
@@ -457,37 +454,14 @@ impl Config {
         }
     }
 
-    /// Pins changed at runtime live in their own file, so rewriting the user's
-    /// hand-written `config.toml` cannot drop comments or formatting.
-    fn dock_state_path() -> Option<PathBuf> {
-        Self::default_path().map(|path| path.with_file_name("dock.toml"))
-    }
-
-    fn apply_dock_state(&mut self) {
-        // The distribution's state is the base; the user's own pins override it.
-        for path in [
-            Some(PathBuf::from(Self::SYSTEM_DOCK_PATH)),
-            Self::dock_state_path(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            match toml::from_str::<DockState>(&text) {
-                Ok(state) if !state.pinned.is_empty() => self.dock.pinned = state.pinned,
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(path = %path.display(), %err, "cannot parse dock state")
-                }
-            }
-        }
-    }
-
-    /// Persist the current pinned list. Called after a dock pin changes.
+    /// Persist the current pinned list into the user's `config.toml`.
+    ///
+    /// Pins change at runtime from the dock; writing them back here keeps
+    /// `config.toml` the single source of truth. `toml_edit` is used so the
+    /// rest of the file, including comments and formatting, is preserved. With
+    /// no user file yet, one is created containing only `[dock] pinned`.
     pub fn save_dock_pins(&self) -> Result<()> {
-        let Some(path) = Self::dock_state_path() else {
+        let Some(path) = Self::default_path() else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
@@ -495,11 +469,19 @@ impl Config {
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
 
-        let state = DockState {
-            pinned: self.dock.pinned.clone(),
+        let mut document = if path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            text.parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("cannot parse {}", path.display()))?
+        } else {
+            toml_edit::DocumentMut::new()
         };
-        let text = toml::to_string(&state).context("cannot serialise dock state")?;
-        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+
+        set_pinned(&mut document, &self.dock.pinned);
+
+        std::fs::write(&path, document.to_string())
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
     }
 }
@@ -536,10 +518,17 @@ fn merge_tables(base: toml::Value, overlay: toml::Value) -> toml::Value {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-struct DockState {
-    pinned: Vec<String>,
+/// Replace `[dock] pinned` in an editable document, leaving everything else
+/// (other keys, comments, formatting) untouched.
+fn set_pinned(document: &mut toml_edit::DocumentMut, pinned: &[String]) {
+    let mut array = toml_edit::Array::new();
+    for entry in pinned {
+        array.push(entry.as_str());
+    }
+    if !document.contains_key("dock") {
+        document["dock"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    document["dock"]["pinned"] = toml_edit::value(array);
 }
 
 /// The default key bindings, used when the config file does not define `keys`.
@@ -852,5 +841,26 @@ pinned = ["other"]
         assert_eq!(merged.dock.position, DockPosition::Bottom);
         assert_eq!(merged.bar.height, 40);
         assert_eq!(merged.bar.modules, vec!["start", "clock"]);
+    }
+
+    #[test]
+    fn saving_pins_keeps_comments_and_other_keys() {
+        let mut document = "# keep me\n[bar]\nheight = 40 # bar height\n"
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+
+        set_pinned(&mut document, &["reliabilitty".to_string()]);
+        let text = document.to_string();
+
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("# bar height"));
+        assert!(text.contains("pinned = [\"reliabilitty\"]"));
+
+        let config: Config = toml::from_str::<toml::Value>(&text)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(config.dock.pinned, vec!["reliabilitty"]);
+        assert_eq!(config.bar.height, 40);
     }
 }

@@ -142,7 +142,9 @@ Right-clicking a dock item opens its application actions and pin/close commands.
 For apps with multiple windows, `Close Window...` opens an explicit thumbnail
 picker outside the dock edge; thumbnails do not appear on ordinary hover. A
 running item shows one to three squircles for its windows, then two squircles, a
-plus, and a count badge for four or more.
+plus, and a count badge for four or more. Pinning or unpinning from the dock
+writes only `[dock] pinned` back to the user's `config.toml`; comments and the
+rest of the file are left untouched.
 
 The clock's `format` is passed to `strftime`; `%a %d %b %H:%M` gives the local
 weekday, date and time.
