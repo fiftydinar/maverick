@@ -358,6 +358,9 @@ pub use maverick_ui::wallpaper::{
 };
 
 impl Config {
+    /// System-wide defaults, used when the user has no config of their own.
+    pub const SYSTEM_PATH: &'static str = "/etc/maverick/config.toml";
+
     /// `$XDG_CONFIG_HOME/maverick/config.toml`, else
     /// `$HOME/.config/maverick/config.toml`.
     pub fn default_path() -> Option<PathBuf> {
@@ -367,13 +370,20 @@ impl Config {
         Some(base.join("maverick").join("config.toml"))
     }
 
+    /// The user's config when it exists, otherwise the system one.
+    ///
+    /// An explicit `--config` bypasses this choice entirely.
+    fn resolve_path(user: Option<PathBuf>, system: &Path) -> PathBuf {
+        match user {
+            Some(path) if path.exists() => path,
+            _ => system.to_path_buf(),
+        }
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let path = match path {
             Some(path) => path.to_path_buf(),
-            None => match Self::default_path() {
-                Some(path) => path,
-                None => return Ok(Self::default()),
-            },
+            None => Self::resolve_path(Self::default_path(), Path::new(Self::SYSTEM_PATH)),
         };
 
         let mut config = if !path.exists() {
@@ -765,5 +775,30 @@ scaling = "stretched"
         }
 
         assert_eq!(bar.modules.last().map(String::as_str), Some("clock"));
+    }
+
+    #[test]
+    fn a_missing_user_config_falls_back_to_the_system_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "maverick-config-path-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = dir.join("user.toml");
+        let system = dir.join("system.toml");
+        std::fs::write(&system, "").unwrap();
+
+        // Without a user file the system file is used.
+        assert_eq!(Config::resolve_path(Some(user.clone()), &system), system);
+
+        // A user file that exists wins over the system file.
+        std::fs::write(&user, "").unwrap();
+        assert_eq!(Config::resolve_path(Some(user.clone()), &system), user);
+
+        // No home/config path at all still falls back to the system file.
+        assert_eq!(Config::resolve_path(None, &system), system);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

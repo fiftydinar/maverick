@@ -86,7 +86,8 @@ USAGE:
 
 OPTIONS:
     -c, --config <FILE>   Configuration file
-                          (default: $XDG_CONFIG_HOME/maverick/config.toml)
+                          (default: $XDG_CONFIG_HOME/maverick/config.toml,
+                          else /etc/maverick/config.toml)
         --log <FILTER>    Log filter, for example `warn` or `maverick=debug`
                           (default: $MAVERICK_LOG, else `warn`)
         --list-plugins    List the bar modules and WM plugins that exist
