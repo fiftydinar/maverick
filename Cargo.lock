@@ -547,7 +547,6 @@ dependencies = [
  "png",
  "resvg",
  "serde",
- "serde_json",
  "strsim",
  "tokio",
  "toml",
@@ -555,7 +554,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb",
- "xcursor",
  "zbus",
 ]
 
@@ -612,8 +610,11 @@ dependencies = [
  "image",
  "resvg",
  "serde",
+ "serde_json",
  "toml",
  "tracing",
+ "x11rb",
+ "xcursor",
 ]
 
 [[package]]

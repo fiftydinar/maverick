@@ -783,6 +783,9 @@ fn run() -> Result<()> {
         title,
     )?;
     conn.map_window(window)?;
+    if let Err(err) = maverick_ui::cursor::install(&conn, window, root) {
+        tracing::warn!(%err, "cannot install the cursor theme");
+    }
     conn.set_input_focus(
         x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
         window,

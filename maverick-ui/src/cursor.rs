@@ -1,21 +1,19 @@
-//! The pointer cursor.
+//! The pointer cursor, shared by the WM, the greeter and the lock screen.
 //!
-//! The window manager owns the root cursor, so it has to set it from the
-//! configured theme itself: yserver's built-in default cursor is used
-//! otherwise. The preferred source is the theme's `cursors_scalable` SVG (as
-//! shipped by Breeze Light), rasterised here at the requested size so the
-//! cursor follows the same vector-at-any-scale rule as the rest of the UI.
-//! Themes without scalable cursors fall back to their Xcursor raster.
+//! Those three are separate X clients, so each has to set the cursor on the
+//! window it owns; yserver's built-in default is used otherwise. The preferred
+//! source is the theme's `cursors_scalable` SVG (as shipped by Breeze Light),
+//! rasterised here at the requested size so the cursor follows the same
+//! vector-at-any-scale rule as the rest of the UI. Themes without scalable
+//! cursors fall back to their Xcursor raster.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use x11rb::connection::Connection;
 use x11rb::protocol::render::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux, ImageFormat,
+    ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux, ImageFormat, Window,
 };
-
-use crate::x11::X11;
 
 const DEFAULT_THEME: &str = "Breeze_Light";
 const DEFAULT_SIZE: u32 = 24;
@@ -28,7 +26,9 @@ struct ScalableFrame {
     nominal_size: f64,
 }
 
-pub fn install(x11: &X11) -> Result<()> {
+/// Install the configured cursor on `target`. Bitmaps are allocated on
+/// `drawable` (normally the root window) to identify the screen.
+pub fn install<C: Connection>(conn: &C, target: Window, drawable: Window) -> Result<()> {
     let theme_name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| DEFAULT_THEME.to_string());
     let requested = std::env::var("XCURSOR_SIZE")
         .ok()
@@ -38,7 +38,7 @@ pub fn install(x11: &X11) -> Result<()> {
     let theme = xcursor::CursorTheme::load(&theme_name);
 
     if let Some(directory) = theme.load_scalable("left_ptr") {
-        match install_scalable(x11, &directory, requested) {
+        match install_scalable(conn, target, drawable, &directory, requested) {
             Ok(()) => {
                 tracing::info!(theme = %theme_name, size = requested, "installed the scalable cursor");
                 return Ok(());
@@ -52,12 +52,18 @@ pub fn install(x11: &X11) -> Result<()> {
     let path = theme
         .load_icon("left_ptr")
         .with_context(|| format!("cursor theme {theme_name:?} has no left_ptr"))?;
-    install_xcursor(x11, &path, requested)?;
+    install_xcursor(conn, target, drawable, &path, requested)?;
     tracing::info!(theme = %theme_name, "installed the Xcursor fallback");
     Ok(())
 }
 
-fn install_scalable(x11: &X11, directory: &std::path::Path, requested: u32) -> Result<()> {
+fn install_scalable<C: Connection>(
+    conn: &C,
+    target: Window,
+    drawable: Window,
+    directory: &std::path::Path,
+    requested: u32,
+) -> Result<()> {
     let metadata = std::fs::read_to_string(directory.join("metadata.json"))
         .with_context(|| format!("cannot read {}/metadata.json", directory.display()))?;
     let frames: Vec<ScalableFrame> = serde_json::from_str(&metadata)
@@ -97,10 +103,16 @@ fn install_scalable(x11: &X11, directory: &std::path::Path, requested: u32) -> R
     let yhot = (frame.hotspot_y * scale)
         .round()
         .clamp(0.0, f64::from(height - 1)) as u16;
-    upload(x11, width, height, &data, xhot, yhot)
+    upload(conn, target, drawable, width, height, &data, xhot, yhot)
 }
 
-fn install_xcursor(x11: &X11, path: &std::path::Path, requested: u32) -> Result<()> {
+fn install_xcursor<C: Connection>(
+    conn: &C,
+    target: Window,
+    drawable: Window,
+    path: &std::path::Path,
+    requested: u32,
+) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let images = xcursor::parser::parse_xcursor(&bytes).context("cannot parse the cursor file")?;
     let image = images
@@ -110,7 +122,9 @@ fn install_xcursor(x11: &X11, path: &std::path::Path, requested: u32) -> Result<
     // `pixels_rgba` keeps the file's native byte order, which is the same
     // little-endian premultiplied ARGB32 a Render picture expects.
     upload(
-        x11,
+        conn,
+        target,
+        drawable,
         image.width,
         image.height,
         &image.pixels_rgba,
@@ -119,13 +133,22 @@ fn install_xcursor(x11: &X11, path: &std::path::Path, requested: u32) -> Result<
     )
 }
 
-fn upload(x11: &X11, width: u32, height: u32, data: &[u8], xhot: u16, yhot: u16) -> Result<()> {
-    let pixmap = x11.conn.generate_id()?;
-    x11.conn
-        .create_pixmap(32, pixmap, x11.root, width as u16, height as u16)?;
-    let gc = x11.conn.generate_id()?;
-    x11.conn.create_gc(gc, pixmap, &CreateGCAux::new())?;
-    x11.conn.put_image(
+#[allow(clippy::too_many_arguments)]
+fn upload<C: Connection>(
+    conn: &C,
+    target: Window,
+    drawable: Window,
+    width: u32,
+    height: u32,
+    data: &[u8],
+    xhot: u16,
+    yhot: u16,
+) -> Result<()> {
+    let pixmap = conn.generate_id()?;
+    conn.create_pixmap(32, pixmap, drawable, width as u16, height as u16)?;
+    let gc = conn.generate_id()?;
+    conn.create_gc(gc, pixmap, &CreateGCAux::new())?;
+    conn.put_image(
         ImageFormat::Z_PIXMAP,
         pixmap,
         gc,
@@ -137,9 +160,9 @@ fn upload(x11: &X11, width: u32, height: u32, data: &[u8], xhot: u16, yhot: u16)
         32,
         data,
     )?;
-    x11.conn.free_gc(gc)?;
+    conn.free_gc(gc)?;
 
-    let formats = x11.conn.render_query_pict_formats()?.reply()?.formats;
+    let formats = conn.render_query_pict_formats()?.reply()?.formats;
     let format = formats
         .iter()
         .find(|format| {
@@ -152,15 +175,13 @@ fn upload(x11: &X11, width: u32, height: u32, data: &[u8], xhot: u16, yhot: u16)
         })
         .context("the server has no ARGB32 picture format")?;
 
-    let picture = x11.conn.generate_id()?;
-    x11.conn
-        .render_create_picture(picture, pixmap, format.id, &render::CreatePictureAux::new())?;
-    let cursor = x11.conn.generate_id()?;
-    x11.conn.render_create_cursor(cursor, picture, xhot, yhot)?;
-    x11.conn.render_free_picture(picture)?;
-    x11.conn.free_pixmap(pixmap)?;
-    x11.conn
-        .change_window_attributes(x11.root, &ChangeWindowAttributesAux::new().cursor(cursor))?;
-    x11.conn.flush()?;
+    let picture = conn.generate_id()?;
+    conn.render_create_picture(picture, pixmap, format.id, &render::CreatePictureAux::new())?;
+    let cursor = conn.generate_id()?;
+    conn.render_create_cursor(cursor, picture, xhot, yhot)?;
+    conn.render_free_picture(picture)?;
+    conn.free_pixmap(pixmap)?;
+    conn.change_window_attributes(target, &ChangeWindowAttributesAux::new().cursor(cursor))?;
+    conn.flush()?;
     Ok(())
 }

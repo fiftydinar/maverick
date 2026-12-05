@@ -10,7 +10,6 @@ mod bar;
 mod caffeine;
 mod client;
 mod config;
-mod cursor;
 mod decor;
 mod desktop;
 mod dock;

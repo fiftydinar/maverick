@@ -1,9 +1,10 @@
 //! Shared visual primitives for Maverick's WM, greeter and lock screen.
 //!
-//! Keeping the theme loader, palette, text rasteriser and squircle/rounded
-//! paths here means all three binaries agree on the same colours, fonts and
-//! geometry instead of carrying three copies.
+//! Keeping the theme loader, palette, cursor, text rasteriser and
+//! squircle/rounded paths here means all three binaries agree on the same
+//! colours, fonts and geometry instead of carrying three copies.
 
+pub mod cursor;
 pub mod text;
 pub mod theme;
 pub mod wallpaper;

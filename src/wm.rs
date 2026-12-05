@@ -288,7 +288,7 @@ impl Wm {
             touch: TouchGesture::default(),
         };
 
-        if let Err(err) = crate::cursor::install(&wm.x11) {
+        if let Err(err) = maverick_ui::cursor::install(&wm.x11.conn, wm.x11.root, wm.x11.root) {
             tracing::warn!(%err, "cannot install the cursor theme");
         }
 

@@ -503,6 +503,9 @@ fn run() -> Result<()> {
         title,
     )?;
     conn.map_window(window)?;
+    if let Err(err) = maverick_ui::cursor::install(&conn, window, root) {
+        tracing::warn!(%err, "cannot install the cursor theme");
+    }
     conn.configure_window(
         window,
         &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
