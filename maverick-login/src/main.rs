@@ -94,42 +94,124 @@ impl Greetd {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Username,
+enum Screen {
+    Users,
     Password,
 }
 
+/// Local login accounts: regular users with a usable shell.
+fn user_list() -> Vec<String> {
+    let Ok(text) = fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let mut users: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let _password = fields.next()?;
+            let uid: u32 = fields.next()?.parse().ok()?;
+            let _gid = fields.next()?;
+            let _gecos = fields.next()?;
+            let _home = fields.next()?;
+            let shell = fields.next().unwrap_or("");
+            if !(1000..60000).contains(&uid) {
+                return None;
+            }
+            if shell.ends_with("nologin") || shell.ends_with("false") {
+                return None;
+            }
+            Some(name.to_string())
+        })
+        .collect();
+    users.sort();
+    users
+}
+
 struct Login {
+    users: Vec<String>,
+    selected: usize,
     username: String,
     password: String,
-    field: Field,
+    screen: Screen,
     message: String,
     session: String,
     greetd: Option<Greetd>,
+    retrying: bool,
 }
 
 impl Login {
     fn new() -> Self {
-        Self {
+        let users = user_list();
+        let mut login = Self {
+            users,
+            selected: 0,
             username: String::new(),
             password: String::new(),
-            field: Field::Username,
+            screen: Screen::Users,
             message: String::new(),
             session: session_command(),
             greetd: None,
+            retrying: false,
+        };
+        match login.users.len() {
+            0 => login.message = "No local users found".into(),
+            1 => {
+                login.username = login.users[0].clone();
+                login.screen = Screen::Password;
+                login.create_session();
+            }
+            _ => {}
         }
+        login
     }
 
     fn enter(&mut self) {
-        match self.field {
-            Field::Username => self.create_session(),
-            Field::Password => self.answer_auth(),
+        match self.screen {
+            Screen::Users => self.choose(),
+            Screen::Password => self.answer_auth(),
+        }
+    }
+
+    fn select(&mut self, delta: isize) {
+        if self.users.is_empty() {
+            return;
+        }
+        let len = self.users.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    fn select_first(&mut self) {
+        self.selected = 0;
+    }
+
+    fn select_last(&mut self) {
+        self.selected = self.users.len().saturating_sub(1);
+    }
+
+    fn choose(&mut self) {
+        let Some(username) = self.users.get(self.selected).cloned() else {
+            self.message = "No user selected".into();
+            return;
+        };
+        self.username = username;
+        self.password.clear();
+        self.screen = Screen::Password;
+        self.create_session();
+    }
+
+    fn back(&mut self) {
+        if self.screen == Screen::Password && self.users.len() > 1 {
+            self.cancel();
+            self.password.clear();
+            self.message.clear();
+            self.screen = Screen::Users;
         }
     }
 
     fn create_session(&mut self) {
         if self.username.is_empty() {
-            self.message = "Enter a username".into();
+            self.message = "No user selected".into();
             return;
         }
         let mut greetd = match Greetd::connect() {
@@ -175,18 +257,27 @@ impl Login {
                 error_type,
                 description,
             } => {
-                if matches!(error_type, ErrorType::AuthError) {
-                    self.password.clear();
-                }
+                self.screen = Screen::Password;
                 self.message = description;
-                self.field = Field::Password;
+                if matches!(error_type, ErrorType::AuthError) {
+                    // greetd ends the authentication session on a failed
+                    // attempt, so start a fresh one for the retry. Guard the
+                    // recreate to avoid recursing if CreateSession also fails.
+                    self.password.clear();
+                    self.greetd = None;
+                    if !self.retrying {
+                        self.retrying = true;
+                        self.create_session();
+                        self.retrying = false;
+                    }
+                }
             }
             Response::AuthMessage {
                 auth_message_type,
                 auth_message,
             } => {
+                self.screen = Screen::Password;
                 self.message = auth_message;
-                self.field = Field::Password;
                 if matches!(
                     auth_message_type,
                     AuthMessageType::Secret | AuthMessageType::Visible
@@ -318,44 +409,78 @@ impl App {
             self.theme.bar_foreground,
         );
 
-        let username_y = height * 0.43;
-        let username = self.login.username.clone();
-        let username_focused = self.login.field == Field::Username;
-        self.draw_field(
-            &mut canvas,
-            "Username",
-            &username,
-            left,
-            username_y,
-            field_width,
-            field_height,
-            label_px,
-            value_px,
-            username_focused,
-        );
-
-        let password_y = username_y + field_height + 18.0 * scale;
-        let password = "*".repeat(self.login.password.chars().count());
-        let password_focused = self.login.field == Field::Password;
-        self.draw_field(
-            &mut canvas,
-            "Password",
-            &password,
-            left,
-            password_y,
-            field_width,
-            field_height,
-            label_px,
-            value_px,
-            password_focused,
-        );
+        let message_y = match self.login.screen {
+            Screen::Users => {
+                const MAX_VISIBLE: usize = 6;
+                let users = self.login.users.clone();
+                let selected = self.login.selected;
+                let row_height = 42.0 * scale;
+                let gap = 8.0 * scale;
+                let visible = users.len().min(MAX_VISIBLE);
+                let offset = if selected < visible {
+                    0
+                } else {
+                    selected + 1 - visible
+                };
+                let list_height =
+                    visible as f32 * row_height + visible.saturating_sub(1) as f32 * gap;
+                let start_y = (height - list_height) / 2.0;
+                for (index, name) in users.iter().enumerate().skip(offset).take(visible) {
+                    let row_y = start_y + (index - offset) as f32 * (row_height + gap);
+                    self.draw_user_row(
+                        &mut canvas,
+                        name,
+                        left,
+                        row_y,
+                        field_width,
+                        row_height,
+                        index == selected,
+                        value_px,
+                    );
+                }
+                if users.is_empty() {
+                    height * 0.5
+                } else {
+                    start_y + list_height + 24.0 * scale
+                }
+            }
+            Screen::Password => {
+                let username_y = height * 0.43;
+                let username = self.login.username.clone();
+                self.draw_field(
+                    &mut canvas,
+                    "Username",
+                    &username,
+                    left,
+                    username_y,
+                    field_width,
+                    field_height,
+                    label_px,
+                    value_px,
+                    false,
+                );
+                let password_y = username_y + field_height + 18.0 * scale;
+                let password = "*".repeat(self.login.password.chars().count());
+                self.draw_field(
+                    &mut canvas,
+                    "Password",
+                    &password,
+                    left,
+                    password_y,
+                    field_width,
+                    field_height,
+                    label_px,
+                    value_px,
+                    true,
+                );
+                password_y + field_height + 32.0
+            }
+        };
 
         if !self.login.message.is_empty() {
-            let px = 12.0;
+            let px = 12.0 * scale;
             let (message_width, _) = self.text.measure(&self.login.message, px);
-            let baseline =
-                self.text
-                    .baseline_for(&self.login.message, password_y + field_height + 32.0, px);
+            let baseline = self.text.baseline_for(&self.login.message, message_y, px);
             self.text.draw(
                 &mut canvas,
                 &self.login.message,
@@ -366,7 +491,14 @@ impl App {
             );
         }
 
-        let hint = "Enter to continue  ·  Tab to switch  ·  Esc to quit";
+        let hint = match self.login.screen {
+            Screen::Users if self.login.users.len() > 1 => {
+                "Up/Down select  ·  Enter continue  ·  Esc to quit"
+            }
+            Screen::Users => "Enter to continue  ·  Esc to quit",
+            Screen::Password if self.login.users.len() > 1 => "Enter to log in  ·  Esc to go back",
+            Screen::Password => "Enter to log in  ·  Esc to quit",
+        };
         let px = 11.0 * scale;
         let (hint_width, _) = self.text.measure(hint, px);
         let baseline = self.text.baseline_for(hint, height - 34.0 * scale, px);
@@ -421,6 +553,40 @@ impl App {
                 .baseline_for(value, y + height - 14.0 * scale, value_px),
             value_px,
             self.theme.bar_foreground,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_user_row(
+        &mut self,
+        canvas: &mut Raster,
+        name: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        selected: bool,
+        value_px: f32,
+    ) {
+        let colour = if selected {
+            self.theme.hover_background
+        } else {
+            self.theme.hover_background.with_alpha(0x18)
+        };
+        fill_rounded(canvas, x, y, width, height, height / 2.0, colour);
+        let scale = self.scale as f32;
+        let text_colour = if selected {
+            self.theme.bar_foreground
+        } else {
+            self.theme.menu_foreground.with_alpha(0xb0)
+        };
+        self.text.draw(
+            canvas,
+            name,
+            x + 18.0 * scale,
+            self.text.baseline_for(name, y + height / 2.0, value_px),
+            value_px,
+            text_colour,
         );
     }
 }
@@ -651,35 +817,49 @@ fn run() -> Result<()> {
                     .unwrap_or(0);
                 match sym {
                     0xff1b => {
-                        app.login.cancel();
-                        break;
+                        if app.login.screen == Screen::Password && app.login.users.len() > 1 {
+                            app.login.back();
+                        } else {
+                            app.login.cancel();
+                            break;
+                        }
                     }
                     0xff0d => app.login.enter(),
-                    0xff09 => {
-                        app.login.field = match app.login.field {
-                            Field::Username => Field::Password,
-                            Field::Password => Field::Username,
+                    0xff50 => {
+                        if app.login.screen == Screen::Users {
+                            app.login.select_first();
                         }
                     }
-                    0xff08 => match app.login.field {
-                        Field::Username => {
-                            app.login.username.pop();
+                    0xff57 => {
+                        if app.login.screen == Screen::Users {
+                            app.login.select_last();
                         }
-                        Field::Password => {
+                    }
+                    0xff52 | 0xfe20 => {
+                        if app.login.screen == Screen::Users {
+                            app.login.select(-1);
+                        }
+                    }
+                    0xff54 | 0xff09 => {
+                        if app.login.screen == Screen::Users {
+                            app.login.select(1);
+                        }
+                    }
+                    0xff08 => {
+                        if app.login.screen == Screen::Password {
                             app.login.password.pop();
                         }
-                    },
+                    }
                     _ => {
-                        if let Some(ch) = key_to_char(
-                            &mapping.keysyms,
-                            min_keycode,
-                            mapping.keysyms_per_keycode,
-                            keycode,
-                            state.into(),
-                        ) {
-                            match app.login.field {
-                                Field::Username => app.login.username.push(ch),
-                                Field::Password => app.login.password.push(ch),
+                        if app.login.screen == Screen::Password {
+                            if let Some(ch) = key_to_char(
+                                &mapping.keysyms,
+                                min_keycode,
+                                mapping.keysyms_per_keycode,
+                                keycode,
+                                state.into(),
+                            ) {
+                                app.login.password.push(ch);
                             }
                         }
                     }
