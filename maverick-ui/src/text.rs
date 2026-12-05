@@ -30,6 +30,7 @@ impl TextEngine {
             vec![
                 fontdb::Family::Name("Inter"),
                 fontdb::Family::Name("Cantarell"),
+                fontdb::Family::Name("Noto Sans"),
                 fontdb::Family::Name("DejaVu Sans"),
                 fontdb::Family::SansSerif,
             ]
