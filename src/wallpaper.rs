@@ -216,9 +216,9 @@ impl WallpaperState {
     }
 
     fn clear(&mut self, x11: &X11) -> Result<()> {
-        if self.current.is_none() && self.pixmaps.is_empty() {
-            return Ok(());
-        }
+        // Always set the root background, even when no wallpaper pixmap was
+        // ever installed: otherwise a disabled wallpaper leaves the server's
+        // default root (a grey #505050 in yserver) on screen.
         x11.conn.change_window_attributes(
             x11.root,
             &ChangeWindowAttributesAux::new().background_pixel(0),
