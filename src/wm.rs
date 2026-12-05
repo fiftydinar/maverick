@@ -288,6 +288,10 @@ impl Wm {
             touch: TouchGesture::default(),
         };
 
+        if let Err(err) = crate::cursor::install(&wm.x11) {
+            tracing::warn!(%err, "cannot install the cursor theme");
+        }
+
         wm.announce();
         wm.grab_keys()?;
         wm.grab_buttons()?;
@@ -3730,7 +3734,7 @@ impl Wm {
 
         if event.atom == atoms.net_wm_window_type
             || event.atom == atoms.net_wm_name
-            || event.atom == AtomEnum::WM_NAME.into()
+            || event.atom == u32::from(AtomEnum::WM_NAME)
         {
             if let Some(index) = self
                 .clients
