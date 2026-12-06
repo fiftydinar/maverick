@@ -536,7 +536,7 @@ fn blend(canvas: &mut Raster, x: i32, y: i32, pixel: [u8; 4]) {
     canvas.data[offset + 3] = 255;
 }
 
-fn user_config_path() -> Option<PathBuf> {
+pub(crate) fn user_config_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
@@ -544,7 +544,7 @@ fn user_config_path() -> Option<PathBuf> {
 }
 
 /// Read a TOML file if it exists.
-fn read_value(path: &Path) -> Result<Option<toml::Value>> {
+pub(crate) fn read_value(path: &Path) -> Result<Option<toml::Value>> {
     if !path.is_file() {
         return Ok(None);
     }
@@ -556,7 +556,7 @@ fn read_value(path: &Path) -> Result<Option<toml::Value>> {
 }
 
 /// Deep-merge `overlay` onto `base`: tables merge, everything else replaces.
-fn merge_values(base: toml::Value, overlay: toml::Value) -> toml::Value {
+pub(crate) fn merge_values(base: toml::Value, overlay: toml::Value) -> toml::Value {
     match (base, overlay) {
         (toml::Value::Table(mut base), toml::Value::Table(overlay)) => {
             for (key, value) in overlay {

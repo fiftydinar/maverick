@@ -229,3 +229,15 @@ action = "fullscreen:toggle"
 [[keys]]
 keys = "super+r"
 action = "reload"
+
+# Per-output DPI. The default follows resolution with 1920x1080 as 96 DPI
+# (1x); 3840x2160 is 192 DPI (2x). Set scale to a number for a fixed value,
+# or override individual outputs by name.
+[display]
+scale = "auto"
+# scale = 2.5
+# dpi = 240
+# diagonal = 27.0   # inches; physical match with a 24" 1080p
+# ppi = 163.2
+# [display.outputs."DP-1"]
+# scale = 2.5

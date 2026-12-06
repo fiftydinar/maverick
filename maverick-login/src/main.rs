@@ -1229,6 +1229,9 @@ fn run() -> Result<()> {
         title,
     )?;
     conn.map_window(window)?;
+    if let Err(err) = maverick_ui::display::apply(&conn, screen.root, false) {
+        tracing::warn!(%err, "cannot apply the display DPI settings");
+    }
     let scale = display_scale(&conn, screen);
     let cursor_size = (24.0 * scale).round().max(1.0) as u32;
     if let Err(err) = maverick_ui::cursor::install_with_size(&conn, window, root, cursor_size) {

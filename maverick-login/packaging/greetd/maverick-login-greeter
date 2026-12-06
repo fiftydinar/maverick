@@ -1,4 +1,2 @@
 #!/bin/sh
-set -eu
-dpi=$(cat /etc/maverick/dpi 2>/dev/null || echo 96)
-exec /usr/bin/starty /usr/bin/maverick-login -- -dpi "$dpi"
+exec /usr/bin/starty /usr/bin/maverick-login

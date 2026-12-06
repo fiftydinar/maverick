@@ -5,6 +5,7 @@
 //! colours, fonts and geometry instead of carrying three copies.
 
 pub mod cursor;
+pub mod display;
 pub mod text;
 pub mod theme;
 pub mod wallpaper;

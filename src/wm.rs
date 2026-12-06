@@ -206,6 +206,9 @@ impl Wm {
     pub fn new(config: Config) -> Result<Self> {
         let x11 = X11::connect()?;
         x11.acquire_wm()?;
+        if let Err(err) = maverick_ui::display::apply(&x11.conn, x11.root, true) {
+            tracing::warn!(%err, "cannot apply the display DPI settings");
+        }
         let cursors = match x11.create_cursors() {
             Ok(cursors) => cursors,
             Err(err) => {
@@ -3885,6 +3888,9 @@ impl Wm {
     }
 
     fn handle_randr(&mut self) {
+        if let Err(err) = maverick_ui::display::apply(&self.x11.conn, self.x11.root, true) {
+            tracing::warn!(%err, "cannot update the display DPI settings");
+        }
         // Re-read before comparing: a `DPI` change moves no monitor, so the
         // geometry can be identical while the scale is not.
         self.x11.reread_scale();
