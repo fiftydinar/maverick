@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use maverick_ui::text::TextEngine;
@@ -22,6 +23,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 const DEFAULT_SESSION: &str = "maverick";
+const CLICK_FLASH_DURATION: Duration = Duration::from_millis(360);
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -340,6 +342,9 @@ struct App {
     wallpaper: Wallpaper,
     background: WallpaperRenderer,
     login: Login,
+    hover_button: bool,
+    flash: Option<(i32, i32, Instant)>,
+    field_focused: bool,
 }
 
 impl App {
@@ -359,6 +364,9 @@ impl App {
             wallpaper,
             background: WallpaperRenderer::default(),
             login: Login::new(),
+            hover_button: false,
+            flash: None,
+            field_focused: true,
         })
     }
 
@@ -393,7 +401,7 @@ impl App {
         let scale = self.scale as f32;
         let field_width = (width * 0.34).clamp(260.0 * scale, 460.0 * scale);
         let field_height = 48.0 * scale;
-        let left = (width - field_width) / 2.0;
+        let field_left = (width - field_width) / 2.0;
         let title_px = 34.0 * scale;
         let label_px = 12.0 * scale;
         let value_px = 16.0 * scale;
@@ -430,7 +438,7 @@ impl App {
                     self.draw_user_row(
                         &mut canvas,
                         name,
-                        left,
+                        field_left,
                         row_y,
                         field_width,
                         row_height,
@@ -445,6 +453,9 @@ impl App {
                 }
             }
             Screen::Password => {
+                let gap = 14.0 * scale;
+                let group_width = field_width + gap + field_height;
+                let left = (width - group_width) / 2.0;
                 let username_y = height * 0.43;
                 let username = self.login.username.clone();
                 self.draw_field(
@@ -473,9 +484,14 @@ impl App {
                     value_px,
                     true,
                 );
+                self.draw_caret(&mut canvas, &password, value_px);
                 password_y + field_height + 32.0
             }
         };
+
+        if let Some((x, y, width, height)) = self.button_rect() {
+            self.draw_button(&mut canvas, "→", x, y, width, height, value_px);
+        }
 
         if !self.login.message.is_empty() {
             let px = 12.0 * scale;
@@ -496,8 +512,8 @@ impl App {
                 "Up/Down select  ·  Enter continue  ·  Esc to quit"
             }
             Screen::Users => "Enter to continue  ·  Esc to quit",
-            Screen::Password if self.login.users.len() > 1 => "Enter to log in  ·  Esc to go back",
-            Screen::Password => "Enter to log in  ·  Esc to quit",
+            Screen::Password if self.login.users.len() > 1 => "Enter or click →  ·  Esc to go back",
+            Screen::Password => "Enter or click →  ·  Esc to quit",
         };
         let px = 11.0 * scale;
         let (hint_width, _) = self.text.measure(hint, px);
@@ -511,7 +527,158 @@ impl App {
             self.theme.menu_foreground.with_alpha(0x80),
         );
 
+        if let Some((x, y, started)) = self.flash {
+            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(&mut canvas, (x, y), self.scale, progress, self.theme.accent);
+            }
+        }
+
         Ok(canvas)
+    }
+
+    fn password_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        if self.login.screen != Screen::Password {
+            return None;
+        }
+        let width = f32::from(self.width);
+        let height = f32::from(self.height);
+        let scale = self.scale as f32;
+        let field_width = (width * 0.34).clamp(260.0 * scale, 460.0 * scale);
+        let field_height = 48.0 * scale;
+        let gap = 14.0 * scale;
+        let button_size = field_height;
+        let group_width = field_width + gap + button_size;
+        let left = (width - group_width) / 2.0;
+        let username_y = height * 0.43;
+        let password_y = username_y + field_height + 18.0 * scale;
+        Some((left, password_y, field_width, field_height))
+    }
+
+    fn password_at(&self, x: f32, y: f32) -> bool {
+        self.password_rect()
+            .is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+    }
+
+    fn focus_password(&mut self) {
+        self.field_focused = true;
+    }
+
+    fn button_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (left, password_y, field_width, field_height) = self.password_rect()?;
+        let gap = 14.0 * self.scale as f32;
+        let button_size = field_height;
+        Some((
+            left + field_width + gap,
+            password_y,
+            button_size,
+            field_height,
+        ))
+    }
+
+    fn button_at(&self, x: f32, y: f32) -> bool {
+        self.button_rect()
+            .is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+    }
+
+    fn button_center(&self) -> Option<(i32, i32)> {
+        self.button_rect().map(|(left, top, width, height)| {
+            ((left + width / 2.0) as i32, (top + height / 2.0) as i32)
+        })
+    }
+
+    fn pointer_motion(&mut self, x: f32, y: f32) -> bool {
+        let hover = self.button_at(x, y);
+        if hover == self.hover_button {
+            return false;
+        }
+        self.hover_button = hover;
+        true
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        if !self.hover_button {
+            return false;
+        }
+        self.hover_button = false;
+        true
+    }
+
+    fn start_flash(&mut self, point: (i32, i32)) {
+        self.flash = Some((point.0, point.1, Instant::now()));
+    }
+
+    fn finish_flash(&mut self) {
+        self.flash = None;
+    }
+
+    fn flash_progress(&self) -> Option<f32> {
+        self.flash.map(|(_, _, started)| {
+            (started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+        })
+    }
+
+    fn draw_caret(&self, canvas: &mut Raster, text: &str, px: f32) {
+        if !self.field_focused {
+            return;
+        }
+        let Some((x, y, _width, height)) = self.password_rect() else {
+            return;
+        };
+        let scale = self.scale as f32;
+        let (text_width, _) = self.text.measure(text, px);
+        let caret_width = (2.0 * scale).max(1.0);
+        let caret_height = (px * 1.15).max(4.0);
+        let caret_x = x + 18.0 * scale + text_width + 2.0 * scale;
+        let caret_y = y + height - 14.0 * scale - caret_height + 2.0 * scale;
+        fill_rounded(
+            canvas,
+            caret_x,
+            caret_y,
+            caret_width,
+            caret_height,
+            caret_width / 2.0,
+            self.theme.accent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &self,
+        canvas: &mut Raster,
+        label: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        px: f32,
+    ) {
+        let fill = if self.hover_button {
+            self.theme.hover_background
+        } else {
+            self.theme.hover_background.with_alpha(0x28)
+        };
+        fill_squircle(canvas, x, y, width, height, fill);
+
+        let colour = if self.hover_button {
+            self.theme.bar_foreground
+        } else {
+            self.theme.menu_foreground.with_alpha(0xb0)
+        };
+        let (text_width, _) = self.text.measure(label, px);
+        let baseline = y + height / 2.0 + px * 0.36;
+        self.text.draw(
+            canvas,
+            label,
+            x + (width - text_width) / 2.0,
+            baseline,
+            px,
+            colour,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,6 +758,27 @@ impl App {
     }
 }
 
+fn fill_squircle(canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32, colour: Rgba) {
+    let Some(path) = maverick_ui::theme::squircle_rect(x, y, width, height) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::Winding,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
 fn fill_rounded(
     canvas: &mut Raster,
     x: f32,
@@ -609,6 +797,66 @@ fn fill_rounded(
     let mut paint = resvg::tiny_skia::Paint::default();
     paint.set_color(resvg::tiny_skia::Color::from_rgba8(
         colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::Winding,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn animate_button(
+    app: &mut App,
+    conn: &RustConnection,
+    window: Window,
+    depth: u8,
+    width: u16,
+    height: u16,
+    point: (i32, i32),
+) -> Result<()> {
+    if app.button_rect().is_none() {
+        return Ok(());
+    }
+    app.start_flash(point);
+    loop {
+        let canvas = app.draw()?;
+        put_rgba(conn, window, depth, width, height, &canvas.data)?;
+        conn.flush()?;
+        if app.flash_progress().unwrap_or(1.0) >= 1.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    app.finish_flash();
+    Ok(())
+}
+
+fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    accent: Rgba,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - progress).powf(1.4);
+    let alpha = (150.0 * fade) as u8;
+    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) =
+        resvg::tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        accent.r, accent.g, accent.b, alpha,
     ));
     paint.anti_alias = true;
     pixmap.fill_path(
@@ -770,7 +1018,14 @@ fn run() -> Result<()> {
         &CreateWindowAux::new()
             .background_pixel(0)
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::KEY_PRESS
+                    | EventMask::KEY_RELEASE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW,
+            ),
     )?;
     let title = b"maverick-login";
     conn.change_property(
@@ -806,6 +1061,45 @@ fn run() -> Result<()> {
                 let canvas = app.draw()?;
                 put_rgba(&conn, window, depth, width, height, &canvas.data)?;
             }
+            Event::ButtonPress(event) if event.event == window && event.detail == 1 => {
+                let x = f32::from(event.event_x);
+                let y = f32::from(event.event_y);
+                if app.button_at(x, y) {
+                    animate_button(
+                        &mut app,
+                        &conn,
+                        window,
+                        depth,
+                        width,
+                        height,
+                        (i32::from(event.event_x), i32::from(event.event_y)),
+                    )?;
+                    app.login.enter();
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                } else if app.password_at(x, y) {
+                    conn.set_input_focus(
+                        x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
+                        window,
+                        x11rb::CURRENT_TIME,
+                    )?;
+                    app.focus_password();
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
+            Event::MotionNotify(event) if event.event == window => {
+                if app.pointer_motion(f32::from(event.event_x), f32::from(event.event_y)) {
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
+            Event::LeaveNotify(event) if event.event == window => {
+                if app.pointer_leave() {
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
             Event::KeyPress(event) if event.event == window => {
                 let keycode = event.detail;
                 let state = event.state;
@@ -827,7 +1121,12 @@ fn run() -> Result<()> {
                             break;
                         }
                     }
-                    0xff0d => app.login.enter(),
+                    0xff0d => {
+                        if let Some(point) = app.button_center() {
+                            animate_button(&mut app, &conn, window, depth, width, height, point)?;
+                        }
+                        app.login.enter();
+                    }
                     0xff50 => {
                         if app.login.screen == Screen::Users {
                             app.login.select_first();

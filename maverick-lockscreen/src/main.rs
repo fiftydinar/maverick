@@ -6,6 +6,7 @@
 //! DPMS, suspend and brightness belong to `maverick-power-management`.
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use maverick_ui::text::TextEngine;
@@ -22,6 +23,7 @@ use x11rb::rust_connection::RustConnection;
 use zeroize::{Zeroize, Zeroizing};
 
 const PAM_SERVICE: &str = "maverick-lockscreen";
+const CLICK_FLASH_DURATION: Duration = Duration::from_millis(360);
 
 #[derive(Debug)]
 struct Args {
@@ -69,6 +71,9 @@ struct App {
     text: TextEngine,
     wallpaper: Wallpaper,
     background: WallpaperRenderer,
+    hover_button: bool,
+    flash: Option<(i32, i32, Instant)>,
+    field_focused: bool,
 }
 
 impl App {
@@ -91,6 +96,9 @@ impl App {
             text,
             wallpaper,
             background: WallpaperRenderer::default(),
+            hover_button: false,
+            flash: None,
+            field_focused: true,
         })
     }
 
@@ -126,7 +134,9 @@ impl App {
         let scale = self.scale as f32;
         let field_width = (width * 0.32).clamp(250.0 * scale, 420.0 * scale);
         let field_height = 48.0 * scale;
-        let left = (width - field_width) / 2.0;
+        let gap = 14.0 * scale;
+        let group_width = field_width + gap + field_height;
+        let left = (width - group_width) / 2.0;
 
         let title = if self.preview {
             "Lock preview"
@@ -194,6 +204,12 @@ impl App {
             self.theme.bar_foreground,
         );
 
+        self.draw_caret(&mut canvas, &password, value_px);
+
+        if let Some((x, y, width, height)) = self.button_rect() {
+            self.draw_button(&mut canvas, "→", x, y, width, height, value_px);
+        }
+
         if !self.message.is_empty() {
             let px = 12.0 * scale;
             let (message_width, _) = self.text.measure(&self.message, px);
@@ -213,7 +229,7 @@ impl App {
         let hint = if self.preview {
             "Preview only  ·  Esc to quit"
         } else {
-            "Enter to unlock"
+            "Enter or click →"
         };
         let px = 11.0 * scale;
         let (hint_width, _) = self.text.measure(hint, px);
@@ -227,7 +243,154 @@ impl App {
             self.theme.menu_foreground.with_alpha(0x80),
         );
 
+        if let Some((x, y, started)) = self.flash {
+            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(&mut canvas, (x, y), self.scale, progress, self.theme.accent);
+            }
+        }
+
         Ok(canvas)
+    }
+
+    fn password_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let width = f32::from(self.width);
+        let height = f32::from(self.height);
+        let scale = self.scale as f32;
+        let field_width = (width * 0.32).clamp(250.0 * scale, 420.0 * scale);
+        let field_height = 48.0 * scale;
+        let gap = 14.0 * scale;
+        let button_size = field_height;
+        let group_width = field_width + gap + button_size;
+        let left = (width - group_width) / 2.0;
+        let password_y = height * 0.46;
+        Some((left, password_y, field_width, field_height))
+    }
+
+    fn password_at(&self, x: f32, y: f32) -> bool {
+        self.password_rect()
+            .is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+    }
+
+    fn focus_password(&mut self) {
+        self.field_focused = true;
+    }
+
+    fn button_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (left, password_y, field_width, field_height) = self.password_rect()?;
+        let gap = 14.0 * self.scale as f32;
+        let button_size = field_height;
+        Some((
+            left + field_width + gap,
+            password_y,
+            button_size,
+            field_height,
+        ))
+    }
+
+    fn button_at(&self, x: f32, y: f32) -> bool {
+        self.button_rect()
+            .is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+    }
+
+    fn button_center(&self) -> Option<(i32, i32)> {
+        self.button_rect().map(|(left, top, width, height)| {
+            ((left + width / 2.0) as i32, (top + height / 2.0) as i32)
+        })
+    }
+
+    fn pointer_motion(&mut self, x: f32, y: f32) -> bool {
+        let hover = self.button_at(x, y);
+        if hover == self.hover_button {
+            return false;
+        }
+        self.hover_button = hover;
+        true
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        if !self.hover_button {
+            return false;
+        }
+        self.hover_button = false;
+        true
+    }
+
+    fn start_flash(&mut self, point: (i32, i32)) {
+        self.flash = Some((point.0, point.1, Instant::now()));
+    }
+
+    fn finish_flash(&mut self) {
+        self.flash = None;
+    }
+
+    fn flash_progress(&self) -> Option<f32> {
+        self.flash.map(|(_, _, started)| {
+            (started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+        })
+    }
+
+    fn draw_caret(&self, canvas: &mut Raster, text: &str, px: f32) {
+        if !self.field_focused {
+            return;
+        }
+        let Some((x, y, _width, height)) = self.password_rect() else {
+            return;
+        };
+        let scale = self.scale as f32;
+        let (text_width, _) = self.text.measure(text, px);
+        let caret_width = (2.0 * scale).max(1.0);
+        let caret_height = (px * 1.15).max(4.0);
+        let caret_x = x + 18.0 * scale + text_width + 2.0 * scale;
+        let caret_y = y + height - 14.0 * scale - caret_height + 2.0 * scale;
+        fill_rounded(
+            canvas,
+            caret_x,
+            caret_y,
+            caret_width,
+            caret_height,
+            caret_width / 2.0,
+            self.theme.accent,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button(
+        &self,
+        canvas: &mut Raster,
+        label: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        px: f32,
+    ) {
+        let fill = if self.hover_button {
+            self.theme.hover_background
+        } else {
+            self.theme.hover_background.with_alpha(0x28)
+        };
+        fill_squircle(canvas, x, y, width, height, fill);
+
+        let colour = if self.hover_button {
+            self.theme.bar_foreground
+        } else {
+            self.theme.menu_foreground.with_alpha(0xb0)
+        };
+        let (text_width, _) = self.text.measure(label, px);
+        let baseline = y + height / 2.0 + px * 0.36;
+        self.text.draw(
+            canvas,
+            label,
+            x + (width - text_width) / 2.0,
+            baseline,
+            px,
+            colour,
+        );
     }
 
     fn authenticate(&mut self) -> bool {
@@ -295,6 +458,27 @@ enum Key {
     Other,
 }
 
+fn fill_squircle(canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32, colour: Rgba) {
+    let Some(path) = maverick_ui::theme::squircle_rect(x, y, width, height) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::Winding,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
 fn fill_rounded(
     canvas: &mut Raster,
     x: f32,
@@ -313,6 +497,63 @@ fn fill_rounded(
     let mut paint = resvg::tiny_skia::Paint::default();
     paint.set_color(resvg::tiny_skia::Color::from_rgba8(
         colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        resvg::tiny_skia::FillRule::Winding,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn animate_button(
+    app: &mut App,
+    conn: &RustConnection,
+    window: Window,
+    depth: u8,
+    width: u16,
+    height: u16,
+    point: (i32, i32),
+) -> Result<()> {
+    app.start_flash(point);
+    loop {
+        let canvas = app.draw()?;
+        put_rgba(conn, window, depth, width, height, &canvas.data)?;
+        conn.flush()?;
+        if app.flash_progress().unwrap_or(1.0) >= 1.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    app.finish_flash();
+    Ok(())
+}
+
+fn draw_click_flash(
+    canvas: &mut Raster,
+    point: (i32, i32),
+    scale: f64,
+    progress: f32,
+    accent: Rgba,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+    let fade = (1.0 - progress).powf(1.4);
+    let alpha = (150.0 * fade) as u8;
+    let radius = ((4.0 + 21.0 * progress) * scale as f32).max(1.0);
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let Some(path) =
+        resvg::tiny_skia::PathBuilder::from_circle(point.0 as f32, point.1 as f32, radius)
+    else {
+        return;
+    };
+
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        accent.r, accent.g, accent.b, alpha,
     ));
     paint.anti_alias = true;
     pixmap.fill_path(
@@ -489,6 +730,9 @@ fn run() -> Result<()> {
                 EventMask::EXPOSURE
                     | EventMask::KEY_PRESS
                     | EventMask::KEY_RELEASE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::POINTER_MOTION
+                    | EventMask::LEAVE_WINDOW
                     | EventMask::VISIBILITY_CHANGE,
             ),
     )?;
@@ -571,6 +815,43 @@ fn run() -> Result<()> {
                 )?;
                 conn.flush()?;
             }
+            Event::ButtonPress(event) if event.event == window && event.detail == 1 => {
+                let x = f32::from(event.event_x);
+                let y = f32::from(event.event_y);
+                if app.button_at(x, y) {
+                    animate_button(
+                        &mut app,
+                        &conn,
+                        window,
+                        depth,
+                        width,
+                        height,
+                        (i32::from(event.event_x), i32::from(event.event_y)),
+                    )?;
+                    if app.handle_key(Key::Enter) {
+                        break 'event;
+                    }
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                } else if app.password_at(x, y) {
+                    conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
+                    app.focus_password();
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
+            Event::MotionNotify(event) if event.event == window => {
+                if app.pointer_motion(f32::from(event.event_x), f32::from(event.event_y)) {
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
+            Event::LeaveNotify(event) if event.event == window => {
+                if app.pointer_leave() {
+                    let canvas = app.draw()?;
+                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                }
+            }
             Event::KeyPress(event) if event.event == window => {
                 let keycode = event.detail;
                 let state = event.state;
@@ -597,6 +878,11 @@ fn run() -> Result<()> {
                     .map(Key::Character)
                     .unwrap_or(Key::Other),
                 };
+                if key == Key::Enter
+                    && let Some(point) = app.button_center()
+                {
+                    animate_button(&mut app, &conn, window, depth, width, height, point)?;
+                }
                 if app.handle_key(key) {
                     break 'event;
                 }
