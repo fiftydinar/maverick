@@ -1550,7 +1550,9 @@ impl Bar {
             self.close_appmenu(&wm.x11);
             let command = self.menu.as_mut().and_then(|menu| menu.click(x, y));
             if let Some(command) = command {
-                self.launcher_pending = Some(command);
+                self.close_launcher(&wm.x11);
+                crate::spawn::command(&command);
+                return Ok(());
             }
             if let Some(window) = self.menu.as_ref().map(|menu| menu.window)
                 && self
@@ -4464,14 +4466,7 @@ impl Menu {
     }
 
     fn refilter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.filtered = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| crate::search::matches(entry, &query))
-            .map(|(index, _)| index)
-            .collect();
+        self.filtered = crate::search::rank(&self.entries, &self.query);
         self.scroll = 0;
         self.selected = (!self.filtered.is_empty()).then_some(0);
         self.dirty = true;
