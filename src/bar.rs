@@ -4425,6 +4425,8 @@ struct Menu {
     filtered: Vec<usize>,
     /// First filtered index of each alphabet section. Empty while searching.
     sections: Vec<crate::alphabet::Section>,
+    /// Full side-strip labels (base alphabet plus any extra present letters).
+    index_labels: Vec<String>,
     /// First visible result, in `filtered` indices.
     scroll: usize,
     /// Pointer offset inside the scrollbar thumb while dragging it.
@@ -4491,12 +4493,14 @@ impl Menu {
         // Built here: opening the menu is the request for this index.
         let entries = crate::desktop::all();
         let (filtered, sections) = crate::alphabet::ordered_entries(&entries);
+        let index_labels = crate::alphabet::index_labels(&sections);
 
         Ok(Self {
             window,
             entries,
             filtered,
             sections,
+            index_labels,
             scroll: 0,
             scroll_drag: None,
             selected: None,
@@ -4515,11 +4519,13 @@ impl Menu {
     fn refilter(&mut self) {
         if self.query.trim().is_empty() {
             let (filtered, sections) = crate::alphabet::ordered_entries(&self.entries);
+            self.index_labels = crate::alphabet::index_labels(&sections);
             self.filtered = filtered;
             self.sections = sections;
         } else {
             self.filtered = crate::search::rank(&self.entries, &self.query);
             self.sections.clear();
+            self.index_labels.clear();
         }
         self.scroll = 0;
         self.selected = (!self.filtered.is_empty()).then_some(0);
@@ -4648,17 +4654,25 @@ impl Menu {
         Some(current)
     }
 
+    fn alphabet_track(&self) -> (i32, i32) {
+        let height = i32::from(self.geometry.3);
+        let track_y = self.list_top() + (4.0 * self.scale) as i32;
+        let track_height = height - track_y - (4.0 * self.scale) as i32;
+        (track_y, track_height)
+    }
+
     fn alphabet_marks(&self) -> Vec<(usize, i32)> {
-        if self.sections.is_empty() {
+        if self.index_labels.is_empty() {
             return Vec::new();
         }
-        let Some(bar) = self.scrollbar() else {
+        let (track_y, track_height) = self.alphabet_track();
+        if track_height <= 0 {
             return Vec::new();
-        };
+        }
         let font = (9.0 * self.scale).max(8.0);
         let gap = (font * 0.9).max(1.0) as i32;
-        let max_marks = (bar.track_height / gap).max(1) as usize;
-        let count = self.sections.len();
+        let max_marks = (track_height / gap).max(1) as usize;
+        let count = self.index_labels.len();
         let mut indices = Vec::new();
         if count <= max_marks {
             indices.extend(0..count);
@@ -4679,22 +4693,26 @@ impl Menu {
             .into_iter()
             .enumerate()
             .map(|(position, index)| {
-                let y = bar.track_y
-                    + ((position as f32 + 0.5) / count as f32 * bar.track_height as f32) as i32;
+                let y =
+                    track_y + ((position as f32 + 0.5) / count as f32 * track_height as f32) as i32;
                 (index, y)
             })
             .collect()
     }
 
-    fn alphabet_section_at(&self, x: i32, y: i32) -> Option<usize> {
-        if self.sections.is_empty() {
-            return None;
+    fn alphabet_contains(&self, x: i32, y: i32) -> bool {
+        if self.index_labels.is_empty() {
+            return false;
         }
         if x < self.content_width() || x >= i32::from(self.geometry.2) {
-            return None;
+            return false;
         }
-        let bar = self.scrollbar()?;
-        if y < bar.track_y || y >= bar.track_y + bar.track_height {
+        let (track_y, track_height) = self.alphabet_track();
+        track_height > 0 && y >= track_y && y < track_y + track_height
+    }
+
+    fn alphabet_label_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !self.alphabet_contains(x, y) {
             return None;
         }
         self.alphabet_marks()
@@ -4848,8 +4866,16 @@ impl Menu {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Option<String> {
-        if let Some(section) = self.alphabet_section_at(x, y) {
-            self.jump_to_section(section);
+        if self.alphabet_contains(x, y) {
+            if let Some(label_index) = self.alphabet_label_at(x, y)
+                && let Some(label) = self.index_labels.get(label_index)
+                && let Some(section) = self
+                    .sections
+                    .iter()
+                    .position(|section| section.label == *label)
+            {
+                self.jump_to_section(section);
+            }
             return None;
         }
         if x >= self.content_width() {
@@ -5083,21 +5109,24 @@ impl Menu {
             theme.menu_foreground.with_alpha(0x20),
         );
 
-        if let Some(current) = current_section {
+        let current_label = current_section
+            .and_then(|index| self.sections.get(index))
+            .map(|section| section.label.as_str());
+        if !self.index_labels.is_empty() {
             let font = ((9.0 * self.scale).max(8.0)) as f32;
             for (index, y) in self.alphabet_marks() {
-                let Some(section) = self.sections.get(index) else {
+                let Some(label) = self.index_labels.get(index) else {
                     continue;
                 };
-                let (label_width, _) = text.measure(&section.label, font);
+                let (label_width, _) = text.measure(label, font);
                 let x = content_width as f32 + (alphabet_width as f32 - label_width) / 2.0;
                 let baseline = y as f32 + font * 0.36;
-                let colour = if current == index {
+                let colour = if current_label == Some(label.as_str()) {
                     theme.accent
                 } else {
                     theme.menu_foreground.with_alpha(0x90)
                 };
-                text.draw(&mut canvas, &section.label, x, baseline, font, colour);
+                text.draw(&mut canvas, label, x, baseline, font, colour);
             }
         }
 

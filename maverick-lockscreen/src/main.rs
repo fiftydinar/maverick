@@ -15,6 +15,7 @@ use maverick_ui::wallpaper::{Wallpaper, WallpaperRenderer, WallpaperTarget};
 use pam::Client;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus,
     InputFocus, StackMode, Visibility, Window, WindowClass,
@@ -71,6 +72,7 @@ struct App {
     text: TextEngine,
     wallpaper: Wallpaper,
     background: WallpaperRenderer,
+    background_canvas: Option<Raster>,
     hover_button: bool,
     flash: Option<(i32, i32, Instant)>,
     field_focused: bool,
@@ -96,6 +98,7 @@ impl App {
             text,
             wallpaper,
             background: WallpaperRenderer::default(),
+            background_canvas: None,
             hover_button: false,
             flash: None,
             field_focused: true,
@@ -105,30 +108,36 @@ impl App {
     fn draw(&mut self) -> Result<Raster> {
         let width = f32::from(self.width);
         let height = f32::from(self.height);
-        let use_wallpaper = self.wallpaper.enabled && self.wallpaper.has_source();
-        let mut canvas = if use_wallpaper {
-            let mut canvas = self
-                .background
-                .render(&self.wallpaper, self.width, self.height);
-            fill_rounded(
-                &mut canvas,
-                0.0,
-                0.0,
-                width,
-                height,
-                0.0,
-                Rgba {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 0x66,
-                },
-            );
-            canvas
+        let mut canvas = if let Some(background) = &self.background_canvas {
+            background.clone()
         } else {
-            self.theme
-                .image("menu", self.width, self.height)
-                .unwrap_or_else(|| Raster::new(self.width, self.height))
+            let use_wallpaper = self.wallpaper.enabled && self.wallpaper.has_source();
+            let background = if use_wallpaper {
+                let mut canvas = self
+                    .background
+                    .render(&self.wallpaper, self.width, self.height);
+                fill_rounded(
+                    &mut canvas,
+                    0.0,
+                    0.0,
+                    width,
+                    height,
+                    0.0,
+                    Rgba {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 0x66,
+                    },
+                );
+                canvas
+            } else {
+                self.theme
+                    .image("menu", self.width, self.height)
+                    .unwrap_or_else(|| Raster::new(self.width, self.height))
+            };
+            self.background_canvas = Some(background.clone());
+            background
         };
 
         let scale = self.scale as f32;
@@ -251,6 +260,39 @@ impl App {
         }
 
         Ok(canvas)
+    }
+
+    fn dirty_regions(&self) -> Vec<Rect> {
+        let scale = self.scale as f32;
+        let mut regions = Vec::new();
+        if let Some((x, y, width, height)) = self.password_rect() {
+            regions.push(Rect::from_f32(x, y, width, height));
+        }
+        if let Some((x, y, width, height)) = self.button_rect() {
+            let pad = (30.0 * scale) as i32;
+            regions.push(Rect {
+                x: x as i32 - pad,
+                y: y as i32 - pad,
+                w: width as i32 + 2 * pad,
+                h: height as i32 + 2 * pad,
+            });
+        }
+        let width = f32::from(self.width);
+        let height = f32::from(self.height);
+        let field_width = (width * 0.32).clamp(250.0 * scale, 420.0 * scale);
+        let field_height = 48.0 * scale;
+        let gap = 14.0 * scale;
+        let group_width = field_width + gap + field_height;
+        let left = (width - group_width) / 2.0;
+        let password_y = height * 0.46;
+        let _ = left;
+        regions.push(Rect {
+            x: 0,
+            y: (password_y + field_height + 16.0 * scale) as i32,
+            w: width as i32,
+            h: (48.0 * scale) as i32,
+        });
+        regions
     }
 
     fn password_rect(&self) -> Option<(f32, f32, f32, f32)> {
@@ -519,9 +561,7 @@ fn animate_button(
 ) -> Result<()> {
     app.start_flash(point);
     loop {
-        let canvas = app.draw()?;
-        put_rgba(conn, window, depth, width, height, &canvas.data)?;
-        conn.flush()?;
+        present(app, conn, window, depth, width, height, false)?;
         if app.flash_progress().unwrap_or(1.0) >= 1.0 {
             break;
         }
@@ -563,6 +603,114 @@ fn draw_click_flash(
         resvg::tiny_skia::Transform::identity(),
         None,
     );
+}
+
+fn present(
+    app: &mut App,
+    conn: &RustConnection,
+    window: Window,
+    depth: u8,
+    width: u16,
+    height: u16,
+    full: bool,
+) -> Result<()> {
+    let full = full || app.background_canvas.is_none();
+    let canvas = app.draw()?;
+    if full {
+        put_rgba(conn, window, depth, width, height, &canvas.data)?;
+    } else {
+        for region in app.dirty_regions() {
+            put_rgba_region(conn, window, depth, width, height, region, &canvas.data)?;
+        }
+    }
+    conn.flush()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    fn from_f32(x: f32, y: f32, w: f32, h: f32) -> Self {
+        let left = x.floor() as i32;
+        let top = y.floor() as i32;
+        let right = (x + w).ceil() as i32;
+        let bottom = (y + h).ceil() as i32;
+        Self {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        }
+    }
+}
+
+fn put_rgba_region(
+    conn: &RustConnection,
+    window: Window,
+    depth: u8,
+    screen_width: u16,
+    screen_height: u16,
+    region: Rect,
+    pixels: &[u8],
+) -> Result<()> {
+    let left = region.x.max(0);
+    let top = region.y.max(0);
+    let right = (region.x + region.w).min(i32::from(screen_width));
+    let bottom = (region.y + region.h).min(i32::from(screen_height));
+    if right <= left || bottom <= top {
+        return Ok(());
+    }
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let stride = usize::from(screen_width);
+    let base_x = left as usize;
+    let base_y = top as usize;
+    let gc = conn.generate_id()?;
+    conn.create_gc(gc, window, &x11rb::protocol::xproto::CreateGCAux::new())?;
+
+    let max_bytes = conn.maximum_request_bytes().saturating_sub(1024).max(4);
+    let max_pixels = (max_bytes / 4).max(1);
+    let mut col = 0;
+    while col < width {
+        let cols = (width - col).min(max_pixels);
+        let rows = (max_pixels / cols).max(1);
+        let mut row = 0;
+        while row < height {
+            let chunk_rows = (height - row).min(rows);
+            let mut data = Vec::with_capacity(cols * chunk_rows * 4);
+            for y in row..row + chunk_rows {
+                for x in col..col + cols {
+                    let at = ((base_y + y) * stride + (base_x + x)) * 4;
+                    data.push(pixels[at + 2]);
+                    data.push(pixels[at + 1]);
+                    data.push(pixels[at]);
+                    data.push(pixels[at + 3]);
+                }
+            }
+            conn.put_image(
+                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+                window,
+                gc,
+                cols as u16,
+                chunk_rows as u16,
+                (base_x + col) as i16,
+                (base_y + row) as i16,
+                0,
+                depth,
+                &data,
+            )?;
+            row += chunk_rows;
+        }
+        col += cols;
+    }
+    conn.free_gc(gc)?;
+    Ok(())
 }
 
 fn put_rgba(
@@ -640,8 +788,52 @@ fn xft_dpi(conn: &RustConnection, root: Window) -> Option<f64> {
     })
 }
 
+fn output_dpi(conn: &RustConnection, root: Window) -> Option<f64> {
+    let atom = conn.intern_atom(false, b"DPI").ok()?.reply().ok()?.atom;
+    if atom == x11rb::NONE {
+        return None;
+    }
+    let integer = u32::from(x11rb::protocol::xproto::AtomEnum::INTEGER);
+    let read = |output| -> Option<f64> {
+        let reply = conn
+            .randr_get_output_property(output, atom, integer, 0, 1, false, false)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.type_ != integer
+            || reply.format != 32
+            || reply.num_items != 1
+            || reply.bytes_after != 0
+        {
+            return None;
+        }
+        let dpi = i32::from_ne_bytes(reply.data.as_slice().try_into().ok()?);
+        (dpi > 0).then(|| (f64::from(dpi)).clamp(48.0, 384.0))
+    };
+    if let Some(reply) = conn
+        .randr_get_monitors(root, true)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    {
+        for monitor in reply.monitors {
+            for output in monitor.outputs {
+                if let Some(dpi) = read(output) {
+                    return Some(dpi);
+                }
+            }
+        }
+    }
+    let resources = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
+    resources.outputs.into_iter().find_map(read)
+}
+
 fn display_scale(conn: &RustConnection, screen: &x11rb::protocol::xproto::Screen) -> f64 {
-    let dpi = xft_dpi(conn, screen.root)
+    let dpi = output_dpi(conn, screen.root)
+        .or_else(|| xft_dpi(conn, screen.root))
         .or_else(|| std::env::var("XFT_DPI").ok()?.parse().ok())
         .or_else(|| {
             std::env::var("GDK_SCALE")
@@ -747,7 +939,9 @@ fn run() -> Result<()> {
         title,
     )?;
     conn.map_window(window)?;
-    if let Err(err) = maverick_ui::cursor::install(&conn, window, root) {
+    let scale = display_scale(&conn, screen);
+    let cursor_size = (24.0 * scale).round().max(1.0) as u32;
+    if let Err(err) = maverick_ui::cursor::install_with_size(&conn, window, root, cursor_size) {
         tracing::warn!(%err, "cannot install the cursor theme");
     }
     conn.configure_window(
@@ -796,15 +990,13 @@ fn run() -> Result<()> {
     let min_keycode = conn.setup().min_keycode;
     let count = conn.setup().max_keycode - min_keycode + 1;
     let mapping = conn.get_keyboard_mapping(min_keycode, count)?.reply()?;
-    let scale = display_scale(&conn, screen);
     let mut app = App::new(width, height, scale, args.preview, user)?;
 
     'event: loop {
         let event = conn.wait_for_event()?;
         match event {
             Event::Expose(event) if event.window == window => {
-                let canvas = app.draw()?;
-                put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                present(&mut app, &conn, window, depth, width, height, true)?;
             }
             Event::VisibilityNotify(event)
                 if event.window == window && event.state != Visibility::UNOBSCURED =>
@@ -831,25 +1023,21 @@ fn run() -> Result<()> {
                     if app.handle_key(Key::Enter) {
                         break 'event;
                     }
-                    let canvas = app.draw()?;
-                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                    present(&mut app, &conn, window, depth, width, height, false)?;
                 } else if app.password_at(x, y) {
                     conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
                     app.focus_password();
-                    let canvas = app.draw()?;
-                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                    present(&mut app, &conn, window, depth, width, height, false)?;
                 }
             }
             Event::MotionNotify(event) if event.event == window => {
                 if app.pointer_motion(f32::from(event.event_x), f32::from(event.event_y)) {
-                    let canvas = app.draw()?;
-                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                    present(&mut app, &conn, window, depth, width, height, false)?;
                 }
             }
             Event::LeaveNotify(event) if event.event == window => {
                 if app.pointer_leave() {
-                    let canvas = app.draw()?;
-                    put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                    present(&mut app, &conn, window, depth, width, height, false)?;
                 }
             }
             Event::KeyPress(event) if event.event == window => {
@@ -886,8 +1074,7 @@ fn run() -> Result<()> {
                 if app.handle_key(key) {
                     break 'event;
                 }
-                let canvas = app.draw()?;
-                put_rgba(&conn, window, depth, width, height, &canvas.data)?;
+                present(&mut app, &conn, window, depth, width, height, false)?;
             }
             _ => {}
         }

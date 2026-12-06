@@ -102,6 +102,16 @@ fn ordered_entries_for(entries: &[DesktopEntry], script: Script) -> (Vec<usize>,
     (filtered, sections)
 }
 
+/// The side strip shows every initial that actually occurs in the desktop
+/// entries, in collation order. It is independent of whether the list is long
+/// enough to need a scrollbar.
+pub(crate) fn index_labels(sections: &[Section]) -> Vec<String> {
+    sections
+        .iter()
+        .map(|section| section.label.clone())
+        .collect()
+}
+
 fn sort_name(name: &str, script: Script) -> String {
     let name = name.trim_start_matches(|ch: char| !ch.is_alphanumeric());
     let converted = match script {

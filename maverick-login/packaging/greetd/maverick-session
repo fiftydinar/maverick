@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
-exec /usr/bin/starty /bin/sh -c '
+dpi=$(cat /etc/maverick/dpi 2>/dev/null || echo 96)
+MAVERICK_DPI="$dpi" exec /usr/bin/starty /bin/sh -c '
+    if command -v xrdb >/dev/null 2>&1; then
+        echo "Xft.dpi: $MAVERICK_DPI" | xrdb -merge
+    fi
     if command -v maverick-power-management >/dev/null 2>&1; then
         maverick-power-management &
         power=$!
@@ -9,4 +13,4 @@ exec /usr/bin/starty /bin/sh -c '
     status=$?
     [ -n "${power:-}" ] && kill "$power" 2>/dev/null
     exit "$status"
-'
+' -- -dpi "$dpi"

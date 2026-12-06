@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
-export XDG_SESSION_TYPE=x11
-exec /usr/bin/starty /usr/bin/maverick-login
+dpi=$(cat /etc/maverick/dpi 2>/dev/null || echo 96)
+exec /usr/bin/starty /usr/bin/maverick-login -- -dpi "$dpi"

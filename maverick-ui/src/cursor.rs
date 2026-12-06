@@ -29,12 +29,23 @@ struct ScalableFrame {
 /// Install the configured cursor on `target`. Bitmaps are allocated on
 /// `drawable` (normally the root window) to identify the screen.
 pub fn install<C: Connection>(conn: &C, target: Window, drawable: Window) -> Result<()> {
-    let theme_name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| DEFAULT_THEME.to_string());
     let requested = std::env::var("XCURSOR_SIZE")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_SIZE)
-        .max(1);
+        .unwrap_or(DEFAULT_SIZE);
+    install_with_size(conn, target, drawable, requested)
+}
+
+/// Install the configured cursor at an explicit pixel size. Callers pass the
+/// output scale (24 × DPI/96) so the pointer grows with per-monitor scaling.
+pub fn install_with_size<C: Connection>(
+    conn: &C,
+    target: Window,
+    drawable: Window,
+    requested: u32,
+) -> Result<()> {
+    let theme_name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| DEFAULT_THEME.to_string());
+    let requested = requested.max(1);
     let theme = xcursor::CursorTheme::load(&theme_name);
 
     if let Some(directory) = theme.load_scalable("left_ptr") {

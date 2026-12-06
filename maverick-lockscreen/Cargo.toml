@@ -10,7 +10,7 @@ repository = "https://github.com/fiftydinar/maverick"
 
 [dependencies]
 maverick-ui = { path = "../maverick-ui" }
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["randr"] }
 resvg = "0.50"
 anyhow = "1"
 pam = "0.8"

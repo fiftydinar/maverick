@@ -288,7 +288,18 @@ impl Wm {
             touch: TouchGesture::default(),
         };
 
-        if let Err(err) = maverick_ui::cursor::install(&wm.x11.conn, wm.x11.root, wm.x11.root) {
+        let cursor_scale = wm
+            .outputs
+            .iter()
+            .map(|output| output.scale)
+            .fold(1.0_f64, f64::max);
+        let cursor_size = (24.0 * cursor_scale).round().max(1.0) as u32;
+        if let Err(err) = maverick_ui::cursor::install_with_size(
+            &wm.x11.conn,
+            wm.x11.root,
+            wm.x11.root,
+            cursor_size,
+        ) {
             tracing::warn!(%err, "cannot install the cursor theme");
         }
 
@@ -3895,6 +3906,20 @@ impl Wm {
             );
         }
         self.outputs = outputs;
+        let cursor_scale = self
+            .outputs
+            .iter()
+            .map(|output| output.scale)
+            .fold(1.0_f64, f64::max);
+        let cursor_size = (24.0 * cursor_scale).round().max(1.0) as u32;
+        if let Err(err) = maverick_ui::cursor::install_with_size(
+            &self.x11.conn,
+            self.x11.root,
+            self.x11.root,
+            cursor_size,
+        ) {
+            tracing::warn!(%err, "cannot reinstall the cursor theme after a DPI change");
+        }
 
         // Scale may have changed for a window: recompute over its whole
         // rectangle, and re-rasterise the decoration at the new scale rather
