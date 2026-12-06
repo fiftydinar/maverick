@@ -480,8 +480,15 @@ impl Config {
 
         set_pinned(&mut document, &self.dock.pinned);
 
-        std::fs::write(&path, document.to_string())
-            .with_context(|| format!("cannot write {}", path.display()))?;
+        let temp = path.with_extension("toml.tmp");
+        if let Err(err) = std::fs::write(&temp, document.to_string()) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err).with_context(|| format!("cannot write {}", temp.display()));
+        }
+        if let Err(err) = std::fs::rename(&temp, &path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err).with_context(|| format!("cannot replace {}", path.display()));
+        }
         Ok(())
     }
 }

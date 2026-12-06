@@ -5,7 +5,7 @@
 //! to the rules. Everything EWMH-visible on the root is maintained here.
 
 use std::os::fd::AsRawFd;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use x11rb::connection::{Connection, RequestConnection};
@@ -83,6 +83,12 @@ pub struct Wm {
     /// the unchanged-rect fast path must not skip their next configure.
     placement_dirty: std::collections::HashSet<Window>,
     touch: TouchGesture,
+    /// Last seen mtimes of the system and user config files.
+    config_mtimes: (Option<SystemTime>, Option<SystemTime>),
+    /// Set after a config mtime change and cleared once the write settles.
+    config_dirty_at: Option<Instant>,
+    /// Throttles the config stat calls to the clock tick rate.
+    config_checked_at: Instant,
 }
 
 #[derive(Default)]
@@ -202,6 +208,16 @@ pub enum Direction {
     Down,
 }
 
+fn config_mtimes() -> (Option<SystemTime>, Option<SystemTime>) {
+    let system = std::fs::metadata(Config::SYSTEM_CONFIG_PATH)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+    let user = Config::default_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|metadata| metadata.modified().ok());
+    (system, user)
+}
+
 impl Wm {
     pub fn new(config: Config) -> Result<Self> {
         let x11 = X11::connect()?;
@@ -289,6 +305,9 @@ impl Wm {
             arrange_pending: false,
             placement_dirty: std::collections::HashSet::new(),
             touch: TouchGesture::default(),
+            config_mtimes: config_mtimes(),
+            config_dirty_at: None,
+            config_checked_at: Instant::now(),
         };
 
         let cursor_scale = wm
@@ -477,6 +496,7 @@ impl Wm {
             self.docks = docks;
 
             self.expire_sync();
+            self.watch_config();
 
             // Requests made by the handlers above have to reach the server
             // before the loop blocks, or the reply we are waiting for is still
@@ -2921,16 +2941,8 @@ impl Wm {
             Action::ResizeDir(direction) => self.resize_focused(direction),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
             Action::Reload => {
-                if let Ok(config) = Config::load(None) {
-                    self.config = config;
-                    let _ = self.grab_keys();
-                    let _ = self.grab_buttons();
-                    self.reshape_bars_and_docks();
-                    self.update_work_area().ok();
-                    self.refresh_dock();
-                    self.redraw_bar().ok();
-                    self.arrange_current();
-                    self.apply_wallpaper();
+                if let Err(err) = self.reload() {
+                    tracing::warn!(%err, "cannot reload the configuration");
                 }
             }
             Action::Quit => {
@@ -3885,6 +3897,50 @@ impl Wm {
         }
 
         self.x11.flush();
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        self.config = Config::load(None)?;
+        // Re-applies the [display] DPI, output scales, bars/docks and cursor.
+        self.handle_randr();
+
+        let composited = compositor_running(&self.x11);
+        let metrics = DecorMetrics::from_config(&self.config.decorations);
+        self.theme = Theme::load(&self.config.theme, metrics.radius, composited)?;
+        self.text = TextEngine::new(&self.config.bar.font.clone())?;
+
+        self.grab_keys()?;
+        self.grab_buttons()?;
+        self.reshape_bars_and_docks();
+        self.update_work_area().ok();
+        self.refresh_dock();
+        self.redraw_bar().ok();
+        self.arrange_current();
+        self.apply_wallpaper();
+        Ok(())
+    }
+
+    fn watch_config(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.config_checked_at) < Duration::from_millis(500) {
+            return;
+        }
+        self.config_checked_at = now;
+
+        let mtimes = config_mtimes();
+        if mtimes != self.config_mtimes {
+            self.config_mtimes = mtimes;
+            self.config_dirty_at = Some(now);
+        }
+        if self
+            .config_dirty_at
+            .is_some_and(|dirty| now.duration_since(dirty) >= Duration::from_millis(250))
+        {
+            self.config_dirty_at = None;
+            if let Err(err) = self.reload() {
+                tracing::warn!(%err, "cannot hot-reload the configuration");
+            }
+        }
     }
 
     fn handle_randr(&mut self) {

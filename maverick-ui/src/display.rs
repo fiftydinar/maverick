@@ -1,4 +1,4 @@
-//! Per-output DPI properties and the Xft resources derived from them.
+//! Per-output DPI properties.
 //!
 //! The factory default is resolution-derived: 1920x1080 is 96 DPI (1x),
 //! 3840x2160 is 192 DPI (2x), and so on. Physical panel size is deliberately
@@ -39,9 +39,10 @@ struct Settings {
     outputs: HashMap<String, Rule>,
 }
 
-/// Apply the configured or resolution-derived DPI to every output and publish
-/// the matching global Xft.dpi. `user` includes the user config on top of the
-/// system config (the greeter uses only the system file).
+/// Apply the configured or resolution-derived DPI to every output. `user`
+/// includes the user config on top of the system config (the greeter uses only
+/// the system file). Xft.dpi is deliberately left untouched; patched toolkits
+/// read the RandR property and stock clients keep their own/global setting.
 pub fn apply<C: Connection>(conn: &C, root: Window, user: bool) -> Result<()> {
     let settings = load(user).unwrap_or_default();
     let atom = conn.intern_atom(false, b"DPI")?.reply()?.atom;
@@ -50,7 +51,6 @@ pub fn apply<C: Connection>(conn: &C, root: Window, user: bool) -> Result<()> {
     }
 
     let monitors = conn.randr_get_monitors(root, true)?.reply()?;
-    let mut xft_dpi = None;
 
     for monitor in &monitors.monitors {
         for output in &monitor.outputs {
@@ -63,15 +63,9 @@ pub fn apply<C: Connection>(conn: &C, root: Window, user: bool) -> Result<()> {
             let rule = settings.outputs.get(&name).unwrap_or(&settings.base);
             let dpi = resolve_dpi(rule, monitor.width, monitor.height);
             set_output_dpi(conn, *output, atom, dpi)?;
-            if monitor.primary || xft_dpi.is_none() {
-                xft_dpi = Some(dpi);
-            }
         }
     }
 
-    if let Some(dpi) = xft_dpi {
-        set_xft_dpi(conn, root, dpi)?;
-    }
     conn.flush()?;
     Ok(())
 }
@@ -131,36 +125,6 @@ fn set_output_dpi<C: Connection>(
         PropMode::REPLACE,
         1,
         &dpi.to_ne_bytes(),
-    )?;
-    Ok(())
-}
-
-fn set_xft_dpi<C: Connection>(conn: &C, root: Window, dpi: i32) -> Result<()> {
-    let property = AtomEnum::RESOURCE_MANAGER;
-    let reply = conn
-        .get_property(false, root, property, AtomEnum::STRING, 0, 1 << 20)?
-        .reply()?;
-    let current = String::from_utf8_lossy(&reply.value).into_owned();
-    let wanted = format!("Xft.dpi: {dpi}");
-
-    let mut lines: Vec<String> = current
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("Xft.dpi:"))
-        .map(str::to_string)
-        .collect();
-    lines.push(wanted);
-    let next = lines.join("\n") + "\n";
-    if next == current {
-        return Ok(());
-    }
-    conn.change_property(
-        PropMode::REPLACE,
-        root,
-        property,
-        AtomEnum::STRING,
-        8,
-        next.len() as u32,
-        next.as_bytes(),
     )?;
     Ok(())
 }
