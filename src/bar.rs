@@ -44,6 +44,8 @@ const ITEM_GAP: f64 = HOVER_PADDING * 2.0;
 const WORKSPACE_PILL: f64 = 21.0;
 /// How many launcher rows are shown at once.
 const MENU_ROWS: usize = 10;
+const MENU_HEADER_HEIGHT: f64 = 18.0;
+const MENU_ALPHABET_WIDTH: f64 = 22.0;
 /// `strftime` format used by the clock when the config does not name one.
 const DEFAULT_CLOCK_FORMAT: &str = "%a %d %b %H:%M";
 /// Duration of the small press pulse shown on bar modules.
@@ -489,6 +491,10 @@ impl Bar {
                 .popup
                 .as_ref()
                 .is_some_and(|popup| popup.animation_pending())
+            || self
+                .calendar
+                .as_ref()
+                .is_some_and(|calendar| calendar.flash_active())
     }
 
     /// The launcher window, when it is open.
@@ -569,8 +575,10 @@ impl Bar {
             return;
         }
 
-        let width = (460.0 * self.scale).round().max(1.0) as u16;
-        let height = ((MENU_ROWS as f64 + 1.5) * 25.0 * self.scale)
+        let width = ((460.0 + MENU_ALPHABET_WIDTH) * self.scale)
+            .round()
+            .max(1.0) as u16;
+        let height = (((MENU_ROWS as f64 + 1.5) * 25.0 + MENU_HEADER_HEIGHT) * self.scale)
             .round()
             .max(1.0) as u16;
         let (x, y, bar_width, bar_height) = self.geometry;
@@ -1451,6 +1459,19 @@ impl Bar {
             dirty = true;
         }
 
+        if let Some(calendar) = self.calendar.as_mut() {
+            if let Some((_, _, started)) = calendar.flash {
+                if started.elapsed() < CLICK_FLASH_DURATION {
+                    calendar.dirty = true;
+                    dirty = true;
+                } else {
+                    calendar.flash = None;
+                    calendar.dirty = true;
+                    dirty = true;
+                }
+            }
+        }
+
         let stale = self
             .last_paint
             .map(|last| now.duration_since(last).unwrap_or_default() > Duration::from_secs(30))
@@ -1539,6 +1560,14 @@ impl Bar {
             .filter(|menu| menu.window == window)
             .map(|menu| (menu.geometry.0 + x as i16, menu.geometry.1 + y as i16))
         {
+            if button == crate::tray::TrayClick::ContextMenu
+                && self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|menu| x >= menu.content_width())
+            {
+                return Ok(());
+            }
             if button == crate::tray::TrayClick::ContextMenu {
                 self.open_launcher_context(wm, y, anchor)?;
                 return Ok(());
@@ -3760,6 +3789,7 @@ struct Calendar {
     month: u32,
     scale: f64,
     hover_button: Option<usize>,
+    flash: Option<(i32, i32, Instant)>,
     canvas: Option<Raster>,
     dirty: bool,
 }
@@ -3808,6 +3838,7 @@ impl Calendar {
             month: (now.tm_mon + 1).max(1) as u32,
             scale,
             hover_button: None,
+            flash: None,
             canvas: None,
             dirty: true,
         })
@@ -3862,6 +3893,11 @@ impl Calendar {
         true
     }
 
+    fn flash_active(&self) -> bool {
+        self.flash
+            .is_some_and(|(_, _, started)| started.elapsed() < CLICK_FLASH_DURATION)
+    }
+
     /// A click in the header arrows moves a month or a year. `false` means the
     /// click was elsewhere and the caller should close the calendar.
     fn click(&mut self, x: i32, y: i32) -> bool {
@@ -3880,6 +3916,7 @@ impl Calendar {
                 2 => self.next_month(),
                 _ => self.year += 1,
             }
+            self.flash = Some((x, y, Instant::now()));
             self.dirty = true;
             return true;
         }
@@ -4091,6 +4128,13 @@ impl Calendar {
                 muted,
                 false,
             );
+        }
+
+        if let Some((x, y, started)) = self.flash {
+            let progress = started.elapsed().as_secs_f32() / CLICK_FLASH_DURATION.as_secs_f32();
+            if progress < 1.0 {
+                draw_click_flash(&mut canvas, (x, y), self.scale, progress, theme.accent);
+            }
         }
 
         let _ = height;
@@ -4379,6 +4423,8 @@ struct Menu {
     entries: Vec<crate::desktop::DesktopEntry>,
     /// Every entry matching the query, not just the visible page.
     filtered: Vec<usize>,
+    /// First filtered index of each alphabet section. Empty while searching.
+    sections: Vec<crate::alphabet::Section>,
     /// First visible result, in `filtered` indices.
     scroll: usize,
     /// Pointer offset inside the scrollbar thumb while dragging it.
@@ -4444,12 +4490,13 @@ impl Menu {
 
         // Built here: opening the menu is the request for this index.
         let entries = crate::desktop::all();
-        let filtered = (0..entries.len()).collect();
+        let (filtered, sections) = crate::alphabet::ordered_entries(&entries);
 
         Ok(Self {
             window,
             entries,
             filtered,
+            sections,
             scroll: 0,
             scroll_drag: None,
             selected: None,
@@ -4466,7 +4513,14 @@ impl Menu {
     }
 
     fn refilter(&mut self) {
-        self.filtered = crate::search::rank(&self.entries, &self.query);
+        if self.query.trim().is_empty() {
+            let (filtered, sections) = crate::alphabet::ordered_entries(&self.entries);
+            self.filtered = filtered;
+            self.sections = sections;
+        } else {
+            self.filtered = crate::search::rank(&self.entries, &self.query);
+            self.sections.clear();
+        }
         self.scroll = 0;
         self.selected = (!self.filtered.is_empty()).then_some(0);
         self.dirty = true;
@@ -4563,16 +4617,113 @@ impl Menu {
         self.entries.get(index).map(|entry| entry.exec.clone())
     }
 
+    fn header_height(&self) -> i32 {
+        (MENU_HEADER_HEIGHT * self.scale).round().max(1.0) as i32
+    }
+
+    fn alphabet_width(&self) -> i32 {
+        (MENU_ALPHABET_WIDTH * self.scale).round().max(12.0) as i32
+    }
+
+    fn content_width(&self) -> i32 {
+        i32::from(self.geometry.2) - self.alphabet_width()
+    }
+
+    fn list_top(&self) -> i32 {
+        (25.0 * self.scale).round() as i32 + self.header_height()
+    }
+
+    fn current_section(&self) -> Option<usize> {
+        if self.sections.is_empty() {
+            return None;
+        }
+        let mut current = 0;
+        for (index, section) in self.sections.iter().enumerate() {
+            if section.first <= self.scroll {
+                current = index;
+            } else {
+                break;
+            }
+        }
+        Some(current)
+    }
+
+    fn alphabet_marks(&self) -> Vec<(usize, i32)> {
+        if self.sections.is_empty() {
+            return Vec::new();
+        }
+        let Some(bar) = self.scrollbar() else {
+            return Vec::new();
+        };
+        let font = (9.0 * self.scale).max(8.0);
+        let gap = (font * 0.9).max(1.0) as i32;
+        let max_marks = (bar.track_height / gap).max(1) as usize;
+        let count = self.sections.len();
+        let mut indices = Vec::new();
+        if count <= max_marks {
+            indices.extend(0..count);
+        } else {
+            let denominator = max_marks.saturating_sub(1).max(1);
+            for position in 0..max_marks {
+                let index = position * (count - 1) / denominator;
+                if indices.last() != Some(&index) {
+                    indices.push(index);
+                }
+            }
+        }
+        let count = indices.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        indices
+            .into_iter()
+            .enumerate()
+            .map(|(position, index)| {
+                let y = bar.track_y
+                    + ((position as f32 + 0.5) / count as f32 * bar.track_height as f32) as i32;
+                (index, y)
+            })
+            .collect()
+    }
+
+    fn alphabet_section_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.sections.is_empty() {
+            return None;
+        }
+        if x < self.content_width() || x >= i32::from(self.geometry.2) {
+            return None;
+        }
+        let bar = self.scrollbar()?;
+        if y < bar.track_y || y >= bar.track_y + bar.track_height {
+            return None;
+        }
+        self.alphabet_marks()
+            .into_iter()
+            .min_by_key(|(_, mark_y)| (y - *mark_y).abs())
+            .map(|(index, _)| index)
+    }
+
+    fn jump_to_section(&mut self, index: usize) -> bool {
+        let Some(section) = self.sections.get(index) else {
+            return false;
+        };
+        let max_scroll = self.filtered.len().saturating_sub(MENU_ROWS);
+        self.scroll = section.first.min(max_scroll);
+        self.selected = Some(section.first.min(self.filtered.len().saturating_sub(1)));
+        self.dirty = true;
+        true
+    }
+
     fn scrollbar(&self) -> Option<Scrollbar> {
         if self.filtered.len() <= MENU_ROWS {
             return None;
         }
-        let (_, _, width, height) = self.geometry;
-        let row_height = (25.0 * self.scale).round() as i32;
+        let (_, _, _, height) = self.geometry;
+        let content_width = self.content_width();
         let margin = (6.0 * self.scale).round().max(3.0) as i32;
         let track_width = (6.0 * self.scale).round().max(3.0) as i32;
-        let track_x = i32::from(width) - margin - track_width;
-        let track_y = row_height + (4.0 * self.scale) as i32;
+        let track_x = content_width - margin - track_width;
+        let track_y = self.list_top() + (4.0 * self.scale) as i32;
         let track_height = i32::from(height) - track_y - (4.0 * self.scale) as i32;
         if track_height <= 0 {
             return None;
@@ -4596,13 +4747,13 @@ impl Menu {
 
     fn scroll_hit(&self, x: i32, y: i32) -> Option<Scrollbar> {
         let bar = self.scrollbar()?;
-        let (_, _, width, height) = self.geometry;
-        let row_height = (25.0 * self.scale).round() as i32;
+        let (_, _, _, height) = self.geometry;
+        let content_width = self.content_width();
         // Reserve the whole right-hand gutter, not just the painted thumb.
         // Clicking there must never fall through to the application row.
         let gutter = (20.0 * self.scale).round().max(12.0) as i32;
-        let hit_left = (i32::from(width) - gutter).max(0);
-        (x >= hit_left && x < i32::from(width) && y >= row_height && y < i32::from(height))
+        let hit_left = (content_width - gutter).max(0);
+        (x >= hit_left && x < content_width && y >= self.list_top() && y < i32::from(height))
             .then_some(bar)
     }
 
@@ -4643,11 +4794,12 @@ impl Menu {
     /// Row under a y coordinate inside the menu, excluding the search field.
     fn row_at(&self, y: i32) -> Option<usize> {
         let row_height = (25.0 * self.scale).round() as i32;
-        if y < row_height {
+        let list_top = self.list_top();
+        if y < list_top {
             return None;
         }
 
-        let row = (y / row_height - 1).max(0) as usize;
+        let row = ((y - list_top) / row_height).max(0) as usize;
         let index = self.scroll + row;
         (index < self.filtered.len()).then_some(index)
     }
@@ -4656,6 +4808,15 @@ impl Menu {
     fn hover(&mut self, x: i32, y: i32) -> bool {
         if let Some(grab) = self.scroll_drag {
             return self.set_scroll_from_thumb(y, grab);
+        }
+
+        if x >= self.content_width() {
+            let changed = self.selected.is_some();
+            self.selected = None;
+            if changed {
+                self.dirty = true;
+            }
+            return changed;
         }
 
         if self.scroll_hit(x, y).is_some() {
@@ -4687,6 +4848,13 @@ impl Menu {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Option<String> {
+        if let Some(section) = self.alphabet_section_at(x, y) {
+            self.jump_to_section(section);
+            return None;
+        }
+        if x >= self.content_width() {
+            return None;
+        }
         if self.begin_scroll(x, y) {
             return None;
         }
@@ -4727,6 +4895,10 @@ impl Menu {
         };
 
         let row_height = (25.0 * self.scale).round() as i32;
+        let header_height = self.header_height();
+        let list_top = self.list_top();
+        let content_width = self.content_width();
+        let alphabet_width = self.alphabet_width();
         let padding = (PADDING * self.scale) as i32;
         let px = 10.0 * self.scale as f32;
         let icon_size = if self.show_icons {
@@ -4783,7 +4955,7 @@ impl Menu {
             let count = format!("{}", self.filtered.len());
             let small = px * 0.85;
             let (count_width, _) = text.measure(&count, small);
-            let right = width as i32 - padding - (10.0 * self.scale) as i32;
+            let right = content_width - padding - (10.0 * self.scale) as i32;
             text.draw(
                 &mut canvas,
                 &count,
@@ -4793,6 +4965,41 @@ impl Menu {
                 theme.menu_foreground.with_alpha(0x90),
             );
         }
+
+        let current_section = if self.query.trim().is_empty() {
+            self.current_section()
+        } else {
+            None
+        };
+
+        if let Some(section) = current_section.and_then(|index| self.sections.get(index)) {
+            fill_rect(
+                &mut canvas,
+                0,
+                row_height,
+                content_width.max(0),
+                header_height.max(0),
+                theme.menu_background.with_alpha(0xf0),
+            );
+            let small = px * 0.9;
+            let baseline = row_height as f32 + header_height as f32 / 2.0 + small * 0.36;
+            text.draw(
+                &mut canvas,
+                &section.label,
+                padding as f32,
+                baseline,
+                small,
+                theme.accent,
+            );
+        }
+        fill_rect(
+            &mut canvas,
+            0,
+            list_top - 1,
+            content_width.max(0),
+            1,
+            theme.menu_foreground.with_alpha(0x20),
+        );
 
         for (offset, index) in self
             .filtered
@@ -4806,7 +5013,7 @@ impl Menu {
             };
 
             let row = offset.saturating_sub(self.scroll);
-            let y = (row as i32 + 1) * row_height;
+            let y = list_top + row as i32 * row_height;
             let baseline = y as f32 + row_height as f32 / 2.0 + px * 0.36;
 
             let colour = if self.selected == Some(offset) {
@@ -4857,6 +5064,41 @@ impl Menu {
                 bar.thumb_height,
                 theme.accent.with_alpha(0xb0),
             );
+        }
+
+        fill_rect(
+            &mut canvas,
+            content_width,
+            row_height,
+            alphabet_width.max(0),
+            (i32::from(height) - row_height).max(0),
+            theme.menu_background.with_alpha(0xf0),
+        );
+        fill_rect(
+            &mut canvas,
+            content_width,
+            row_height,
+            1,
+            (i32::from(height) - row_height).max(0),
+            theme.menu_foreground.with_alpha(0x20),
+        );
+
+        if let Some(current) = current_section {
+            let font = ((9.0 * self.scale).max(8.0)) as f32;
+            for (index, y) in self.alphabet_marks() {
+                let Some(section) = self.sections.get(index) else {
+                    continue;
+                };
+                let (label_width, _) = text.measure(&section.label, font);
+                let x = content_width as f32 + (alphabet_width as f32 - label_width) / 2.0;
+                let baseline = y as f32 + font * 0.36;
+                let colour = if current == index {
+                    theme.accent
+                } else {
+                    theme.menu_foreground.with_alpha(0x90)
+                };
+                text.draw(&mut canvas, &section.label, x, baseline, font, colour);
+            }
         }
 
         if let Some((x, y, started)) = self.flash {
@@ -4951,6 +5193,7 @@ mod tests {
             month: 1,
             scale: 1.0,
             hover_button: None,
+            flash: None,
             canvas: None,
             dirty: false,
         };
@@ -4972,6 +5215,7 @@ mod tests {
             month: 1,
             scale: 1.0,
             hover_button: None,
+            flash: None,
             canvas: None,
             dirty: false,
         };

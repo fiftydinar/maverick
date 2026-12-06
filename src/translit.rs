@@ -50,7 +50,7 @@ pub fn fold(text: &str) -> String {
         .to_lowercase()
 }
 
-fn to_cyrillic(text: &str) -> String {
+pub(crate) fn to_cyrillic(text: &str) -> String {
     // Longest sequences first: `shch` must win over `sh`, `dž` over `d`.
     const DIGRAPHS: &[(&str, char)] = &[
         ("shch", 'щ'),
@@ -200,7 +200,7 @@ fn to_cyrillic(text: &str) -> String {
     out
 }
 
-fn to_latin(text: &str) -> String {
+pub(crate) fn to_latin(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {

@@ -5,6 +5,7 @@
 //! rasterised at the output's own scale factor, so a 1.5x or 2x output gets
 //! sharp edges instead of a stretched 1x bitmap.
 
+mod alphabet;
 mod appmenu;
 mod bar;
 mod caffeine;
