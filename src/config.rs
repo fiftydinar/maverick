@@ -27,6 +27,9 @@ pub struct Config {
     pub login: SessionBackground,
     /// Background override for the lock screen.
     pub lock: SessionBackground,
+    /// Display/DPI settings consumed by `maverick-ui::display`. Kept as a raw
+    /// TOML value so the strict parser accepts system and user overrides.
+    pub display: Option<toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -586,6 +589,15 @@ pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_section_is_accepted_by_the_strict_parser() {
+        let config: Config = toml::from_str(
+            "[display]\nscale = \"auto\"\n[display.outputs.\"DP-1\"]\ndiagonal = 27.0\n",
+        )
+        .unwrap();
+        assert!(config.display.is_some());
+    }
 
     /// The two defaults have to agree with each other.
     ///
