@@ -495,6 +495,8 @@ fn draw_arrow(
     let arm = width.min(height) * 0.18;
     let thickness = (2.4 * scale as f32).max(1.0);
     let mut builder = resvg::tiny_skia::PathBuilder::new();
+    builder.move_to(centre_x - arm * 1.6, centre_y);
+    builder.line_to(centre_x + arm, centre_y);
     builder.move_to(centre_x - arm, centre_y - arm);
     builder.line_to(centre_x + arm, centre_y);
     builder.line_to(centre_x - arm, centre_y + arm);
