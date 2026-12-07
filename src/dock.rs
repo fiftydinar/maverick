@@ -837,7 +837,9 @@ pub fn draw_window_indicators(
     // with the exact total shown separately in the icon's upper-right corner.
     let (dots, plus) = indicator_layout(count);
     let markers = if plus { 3 } else { dots };
-    let dot = ((icon as f32 * 0.10).round() as i32).max(2);
+    // A 10% dot was visually a circle at HiDPI. A larger square gives the
+    // Meego squircle corners room to read, matching the hover surface.
+    let dot = ((icon as f32 * 0.22).round() as i32).max(5);
     let gap = (dot / 2).max(1);
     let colour = if focused { indicator } else { inactive };
 

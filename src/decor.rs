@@ -324,7 +324,7 @@ pub fn draw_frame(
         draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
     }
 
-    crate::theme::paint_surface_outline(
+    crate::theme::paint_surface_outline_gradient(
         &mut canvas,
         0.0,
         0.0,
@@ -332,7 +332,9 @@ pub fn draw_frame(
         f32::from(height),
         [radius as f32; 4],
         scale as f32,
-        crate::theme::outline_colour(theme),
+        theme.outline_top(),
+        theme.outline_bottom(),
+        crate::theme::OmitEdge::None,
     );
     if let Some(pulse) = pulse {
         let progress = pulse.progress.clamp(0.0, 1.0);
@@ -385,7 +387,9 @@ pub fn draw_frame(
         strip_height.max(1),
         metrics.side,
         metrics.bottom,
-        crate::theme::outline_colour(theme).over(theme.bar_background),
+        radius,
+        theme.outline_top().over(theme.bar_background),
+        theme.outline_bottom().over(theme.bar_background),
         pulse,
         theme.accent,
         theme.bar_background,
@@ -393,6 +397,44 @@ pub fn draw_frame(
     )?;
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_corner_arc(
+    x11: &X11,
+    frame: Window,
+    width: u16,
+    height: u16,
+    radius: u16,
+    span: u16,
+    origin_x: u16,
+    origin_y: u16,
+    thickness: f32,
+    colour: crate::theme::Rgba,
+    background: crate::theme::Rgba,
+) -> Result<()> {
+    let mut raster = Raster::new(span, span);
+    for pixel in raster.data.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[background.r, background.g, background.b, 0xff]);
+    }
+    crate::theme::paint_surface_outline(
+        &mut raster,
+        -f32::from(origin_x),
+        -f32::from(origin_y),
+        f32::from(width),
+        f32::from(height),
+        [radius as f32; 4],
+        thickness,
+        colour,
+    );
+    x11.put_rgba_region(
+        frame,
+        x11.frame_depth(),
+        (origin_x as i16, origin_y as i16),
+        span,
+        span,
+        &raster.data,
+    )
 }
 
 /// The title canvas only contains the strip. Extend the rim down the side
@@ -406,7 +448,9 @@ fn paint_frame_edges(
     strip: u16,
     side_width: u16,
     bottom: u16,
-    colour: crate::theme::Rgba,
+    radius: u16,
+    outline_top: crate::theme::Rgba,
+    outline_bottom: crate::theme::Rgba,
     pulse: Option<Pulse>,
     accent: crate::theme::Rgba,
     background: crate::theme::Rgba,
@@ -507,9 +551,84 @@ fn paint_frame_edges(
         Ok(())
     };
 
-    let outline_pixel = [colour.r, colour.g, colour.b, 0xff];
-    paint_column(0, side_height, outline_pixel)?;
-    paint_row(0, outline_pixel)?;
+    let outline_thickness = (scale as f32).round().max(1.0) as u16;
+    let outline_bottom_pixel = [outline_bottom.r, outline_bottom.g, outline_bottom.b, 0xff];
+    if side_height > 0 && outline_thickness > 0 {
+        let t = usize::from(outline_thickness);
+        let mut column = vec![0u8; t * usize::from(side_height) * 4];
+        for row in 0..usize::from(side_height) {
+            let y = usize::from(strip) + row;
+            let t_fraction = if height > 1 {
+                y as f32 / f32::from(height - 1)
+            } else {
+                0.0
+            };
+            let colour = outline_top.mix(outline_bottom, t_fraction);
+            let pixel = [colour.r, colour.g, colour.b, 0xff];
+            for offset in 0..t {
+                let at = (row * t + offset) * 4;
+                column[at..at + 4].copy_from_slice(&pixel);
+            }
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (0, strip as i16),
+            outline_thickness,
+            side_height,
+            &column,
+        )?;
+        x11.put_rgba_region(
+            frame,
+            depth,
+            ((width - outline_thickness) as i16, strip as i16),
+            outline_thickness,
+            side_height,
+            &column,
+        )?;
+    }
+    for offset in 0..outline_thickness {
+        paint_row(offset, outline_bottom_pixel)?;
+    }
+
+    // The straight side and bottom lines stop at the rounded corners. Paint
+    // the two bottom corner arcs separately with the same AA path as the
+    // title strip, otherwise the curve is the only part with no rim.
+    let corner_span = u32::from(radius)
+        .saturating_add(u32::from(outline_thickness))
+        .saturating_add(2)
+        .min(u32::from(width))
+        .min(u32::from(height));
+    if radius > 0 && corner_span > 2 {
+        let span = corner_span as u16;
+        let origin_y = height.saturating_sub(span);
+        paint_corner_arc(
+            x11,
+            frame,
+            width,
+            height,
+            radius,
+            span,
+            0,
+            origin_y,
+            f32::from(outline_thickness),
+            outline_bottom,
+            background,
+        )?;
+        paint_corner_arc(
+            x11,
+            frame,
+            width,
+            height,
+            radius,
+            span,
+            width.saturating_sub(span),
+            origin_y,
+            f32::from(outline_thickness),
+            outline_bottom,
+            background,
+        )?;
+    }
 
     if let Some(pulse) = pulse {
         let progress = pulse.progress.clamp(0.0, 1.0);

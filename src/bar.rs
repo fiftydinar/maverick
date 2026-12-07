@@ -919,6 +919,7 @@ impl Bar {
             entries,
             self.scale,
             true,
+            false,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1006,6 +1007,7 @@ impl Bar {
             anchor,
             entries,
             self.scale,
+            true,
             true,
         ) {
             Ok(popup) => {
@@ -1143,6 +1145,7 @@ impl Bar {
             anchor,
             entries,
             self.scale,
+            false,
             false,
         ) {
             Ok(popup) => {
@@ -1396,6 +1399,7 @@ impl Bar {
                     entries,
                     self.scale,
                     true,
+                    false,
                 ) {
                     Ok(popup) => {
                         self.popup = Some(popup);
@@ -1634,12 +1638,25 @@ impl Bar {
                 && let Some(item) = context.dock_items.get(item_index)
                 && let Some(entry) = item.desktop.clone()
             {
+                let item_left = padding + item_index as i32 * (icon + gap);
+                let bar_anchor = self.dock_preview_anchor((pointer.0 as i16, pointer.1 as i16));
+                let anchor_along =
+                    i32::from(self.geometry.0) + self.positions[index] + item_left + icon / 2;
+                let anchor = if self.vertical() {
+                    (
+                        pointer.0 as i16,
+                        (i32::from(self.geometry.1) + self.positions[index] + item_left + icon / 2)
+                            as i16,
+                    )
+                } else {
+                    (anchor_along as i16, bar_anchor.1)
+                };
                 self.open_dock_context(
                     wm,
                     entry,
                     item.pinned,
                     item.windows.clone(),
-                    (pointer.0 as i16, pointer.1 as i16),
+                    anchor,
                     self.position,
                     self.dock_preview_anchor((pointer.0 as i16, pointer.1 as i16)),
                 )?;
@@ -2081,6 +2098,19 @@ impl Bar {
                 );
             }
         }
+
+        crate::theme::paint_surface_outline_gradient(
+            &mut canvas,
+            0.0,
+            0.0,
+            f32::from(width),
+            f32::from(height),
+            [0.0; 4],
+            self.scale as f32,
+            wm.theme.outline_top(),
+            wm.theme.outline_bottom(),
+            crate::theme::OmitEdge::None,
+        );
 
         wm.x11.put_rgba(
             self.window,
@@ -4151,7 +4181,7 @@ impl Calendar {
         }
 
         let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
-        crate::theme::paint_surface_outline(
+        crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
             0.0,
@@ -4159,7 +4189,9 @@ impl Calendar {
             f32::from(height),
             [0.0, 0.0, radius, radius],
             self.scale as f32,
-            crate::theme::outline_colour(theme),
+            theme.outline_top(),
+            theme.outline_bottom(),
+            crate::theme::OmitEdge::Top,
         );
 
         let _ = height;
@@ -4357,7 +4389,13 @@ impl ThumbPopup {
             slots.push((cell_x, cell_y, cell_w as u16, cell_h as u16, *target));
         }
 
-        crate::theme::paint_surface_outline(
+        let omit = match placement {
+            ThumbPlacement::Below => crate::theme::OmitEdge::Top,
+            ThumbPlacement::Above => crate::theme::OmitEdge::Bottom,
+            ThumbPlacement::Right => crate::theme::OmitEdge::Left,
+            ThumbPlacement::Left => crate::theme::OmitEdge::Right,
+        };
+        crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
             0.0,
@@ -4365,7 +4403,9 @@ impl ThumbPopup {
             f32::from(height),
             corners.radii(),
             scale as f32,
-            crate::theme::outline_colour(theme),
+            theme.outline_top(),
+            theme.outline_bottom(),
+            omit,
         );
 
         x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
@@ -4715,7 +4755,11 @@ impl Menu {
     fn alphabet_track(&self) -> (i32, i32) {
         let height = i32::from(self.geometry.3);
         let track_y = self.list_top() + (4.0 * self.scale) as i32;
-        let track_height = height - track_y - (4.0 * self.scale) as i32;
+        let corner =
+            maverick_ui::shape::attached_radius(self.geometry.2, self.geometry.3, self.scale)
+                as i32;
+        let bottom = corner.max((4.0 * self.scale) as i32);
+        let track_height = height - track_y - bottom;
         (track_y, track_height)
     }
 
@@ -5196,7 +5240,7 @@ impl Menu {
         }
 
         let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
-        crate::theme::paint_surface_outline(
+        crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
             0.0,
@@ -5204,7 +5248,9 @@ impl Menu {
             f32::from(height),
             [0.0, 0.0, radius, radius],
             self.scale as f32,
-            crate::theme::outline_colour(theme),
+            theme.outline_top(),
+            theme.outline_bottom(),
+            crate::theme::OmitEdge::Top,
         );
 
         canvas

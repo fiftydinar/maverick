@@ -93,6 +93,7 @@ pub struct Popup {
 
 impl Popup {
     /// Open a first level at `anchor`.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         x11: &X11,
         theme: &mut Theme,
@@ -101,14 +102,18 @@ impl Popup {
         entries: Vec<MenuEntry>,
         scale: f64,
         attached_to_bar: bool,
+        centered: bool,
     ) -> Result<Self> {
         // A context menu can be anchored anywhere, including the bottom of the
         // screen. Keep its first level inside the output instead of running off
         // it, exactly as a submenu would be flipped.
         let (width, height) = measure(&entries, scale, text);
-        let x = i32::from(anchor.0)
-            .min(i32::from(x11.width) - i32::from(width))
-            .max(0);
+        let anchor_x = if centered {
+            i32::from(anchor.0) - i32::from(width) / 2
+        } else {
+            i32::from(anchor.0)
+        };
+        let x = anchor_x.min(i32::from(x11.width) - i32::from(width)).max(0);
         let y = i32::from(anchor.1)
             .min(i32::from(x11.height) - i32::from(height))
             .max(0);
@@ -538,7 +543,8 @@ fn draw_selection(theme: &mut Theme, canvas: &mut Raster, x: f32, y: f32, width:
         return;
     }
 
-    let Some(path) = crate::theme::squircle_rect(x, y, width, height) else {
+    let radius = (height.min(width) * 0.30).max(1.0);
+    let Some(path) = crate::theme::squircle_surface(x, y, width, height, radius) else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -660,6 +666,33 @@ fn level_at(
     Ok(level)
 }
 
+fn omitted_edge(corners: Corners) -> crate::theme::OmitEdge {
+    use crate::theme::OmitEdge;
+    if corners.top_left == 0
+        && corners.top_right == 0
+        && (corners.bottom_left > 0 || corners.bottom_right > 0)
+    {
+        OmitEdge::Top
+    } else if corners.bottom_left == 0
+        && corners.bottom_right == 0
+        && (corners.top_left > 0 || corners.top_right > 0)
+    {
+        OmitEdge::Bottom
+    } else if corners.top_left == 0
+        && corners.bottom_left == 0
+        && (corners.top_right > 0 || corners.bottom_right > 0)
+    {
+        OmitEdge::Left
+    } else if corners.top_right == 0
+        && corners.bottom_right == 0
+        && (corners.top_left > 0 || corners.bottom_left > 0)
+    {
+        OmitEdge::Right
+    } else {
+        OmitEdge::None
+    }
+}
+
 fn paint(
     theme: &mut Theme,
     text: &TextEngine,
@@ -741,7 +774,8 @@ fn paint(
         top += entry_height;
     }
 
-    crate::theme::paint_surface_outline(
+    let omit = omitted_edge(level.corners);
+    crate::theme::paint_surface_outline_gradient(
         &mut canvas,
         0.0,
         0.0,
@@ -749,7 +783,9 @@ fn paint(
         f32::from(height),
         level.corners.radii(),
         scale as f32,
-        crate::theme::outline_colour(theme),
+        theme.outline_top(),
+        theme.outline_bottom(),
+        omit,
     );
 
     (level.window, width, height, canvas)

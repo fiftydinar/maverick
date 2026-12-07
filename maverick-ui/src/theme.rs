@@ -170,6 +170,20 @@ impl Rgba {
         Self { a, ..self }
     }
 
+    /// Mix the RGB channels toward another colour, keeping this colour's alpha.
+    pub fn mix(self, other: Self, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| -> u8 {
+            (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+        };
+        Self {
+            r: mix(self.r, other.r),
+            g: mix(self.g, other.g),
+            b: mix(self.b, other.b),
+            a: self.a,
+        }
+    }
+
     /// Composite this colour over an opaque surface. Frames are 24-bit, so
     /// the side/bottom rim needs a pre-blended opaque colour rather than an
     /// alpha value the server would ignore.
@@ -208,8 +222,12 @@ pub struct Theme {
     /// widths during a resize. Parsing was the expensive half of the work.
     svg_trees: HashMap<String, resvg::usvg::Tree>,
     pub bar_background: Rgba,
+    pub bar_background_top: Rgba,
+    pub bar_background_bottom: Rgba,
     pub bar_foreground: Rgba,
     pub menu_background: Rgba,
+    pub menu_background_top: Rgba,
+    pub menu_background_bottom: Rgba,
     pub menu_foreground: Rgba,
     pub accent: Rgba,
     pub border: Rgba,
@@ -299,14 +317,38 @@ impl Theme {
         .unwrap_or_else(|| accent.with_alpha(0xb0));
         let selection =
             optional(config.selection.as_ref(), colors.selection.as_ref())?.unwrap_or(accent);
+        let gradient = |base: Rgba| -> (Rgba, Rgba) {
+            let white = Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: base.a,
+            };
+            let black = Rgba {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: base.a,
+            };
+            (
+                base.mix(accent, 0.06).mix(white, 0.02),
+                base.mix(black, 0.12),
+            )
+        };
+        let (bar_background_top, bar_background_bottom) = gradient(bar_background);
+        let (menu_background_top, menu_background_bottom) = gradient(menu_background);
 
         let mut theme = Self {
             dir,
             cache: HashMap::new(),
             svg_trees: HashMap::new(),
             bar_background,
+            bar_background_top,
+            bar_background_bottom,
             bar_foreground,
             menu_background,
+            menu_background_top,
+            menu_background_bottom,
             menu_foreground,
             accent,
             border,
@@ -320,11 +362,25 @@ impl Theme {
 
         if !composited {
             theme.bar_background = theme.bar_background.with_alpha(0xff);
+            theme.bar_background_top = theme.bar_background_top.with_alpha(0xff);
+            theme.bar_background_bottom = theme.bar_background_bottom.with_alpha(0xff);
             theme.menu_background = theme.menu_background.with_alpha(0xff);
+            theme.menu_background_top = theme.menu_background_top.with_alpha(0xff);
+            theme.menu_background_bottom = theme.menu_background_bottom.with_alpha(0xff);
             theme.background_opacity = 1.0;
         }
 
         Ok(theme)
+    }
+
+    pub fn outline_top(&self) -> Rgba {
+        self.bar_foreground.with_alpha(0x48)
+    }
+
+    pub fn outline_bottom(&self) -> Rgba {
+        // Still visible on a dark surface: the rim fades down, but does not
+        // disappear into the background at the bottom.
+        self.bar_foreground.with_alpha(0x28)
     }
 
     /// Whether the selected theme ships this SVG asset. Callers that have a
@@ -412,10 +468,14 @@ impl Theme {
     /// the file itself depend on Maverick.
     fn stylesheet(&self) -> String {
         format!(
-            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-stop-menu-bg{{stop-color:{menu_bg}}}             .mv-fill-menu-fg{{fill:{menu_fg}}}             .mv-stroke-menu-fg{{stroke:{menu_fg}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}             .mv-fill-hover{{fill:{hover_bg};fill-opacity:{hover_alpha}}}             .mv-fill-indicator{{fill:{indicator}}}             .mv-fill-indicator-inactive{{fill:{indicator_inactive};fill-opacity:{indicator_inactive_alpha}}}             .mv-fill-selection{{fill:{selection};fill-opacity:{selection_alpha}}}             .mv-stroke-selection{{stroke:{selection}}}",
+            ".mv-fill-bar-bg{{fill:{bar_bg}}}             .mv-stop-bar-bg{{stop-color:{bar_bg}}}             .mv-stop-bar-top{{stop-color:{bar_top}}}             .mv-stop-bar-bottom{{stop-color:{bar_bottom}}}             .mv-fill-bar-fg{{fill:{bar_fg}}}             .mv-stroke-bar-fg{{stroke:{bar_fg}}}             .mv-fill-menu-bg{{fill:{menu_bg};fill-opacity:{menu_alpha}}}             .mv-stop-menu-bg{{stop-color:{menu_bg}}}             .mv-stop-menu-top{{stop-color:{menu_top}}}             .mv-stop-menu-bottom{{stop-color:{menu_bottom}}}             .mv-fill-menu-fg{{fill:{menu_fg}}}             .mv-stroke-menu-fg{{stroke:{menu_fg}}}             .mv-fill-accent{{fill:{accent}}}             .mv-fill-border{{fill:{border}}}             .mv-stroke-border{{stroke:{border}}}             .mv-fill-hover{{fill:{hover_bg};fill-opacity:{hover_alpha}}}             .mv-fill-indicator{{fill:{indicator}}}             .mv-fill-indicator-inactive{{fill:{indicator_inactive};fill-opacity:{indicator_inactive_alpha}}}             .mv-fill-selection{{fill:{selection};fill-opacity:{selection_alpha}}}             .mv-stroke-selection{{stroke:{selection}}}",
             bar_bg = self.bar_background.hex6(),
+            bar_top = self.bar_background_top.hex6(),
+            bar_bottom = self.bar_background_bottom.hex6(),
             bar_fg = self.bar_foreground.hex6(),
             menu_bg = self.menu_background.hex6(),
+            menu_top = self.menu_background_top.hex6(),
+            menu_bottom = self.menu_background_bottom.hex6(),
             menu_alpha = self.menu_background.alpha(),
             menu_fg = self.menu_foreground.hex6(),
             accent = self.accent.hex6(),
@@ -438,8 +498,12 @@ impl Theme {
         let mut out = text.to_string();
         for (name, colour) in [
             ("bar_background", self.bar_background),
+            ("bar_background_top", self.bar_background_top),
+            ("bar_background_bottom", self.bar_background_bottom),
             ("bar_foreground", self.bar_foreground),
             ("menu_background", self.menu_background),
+            ("menu_background_top", self.menu_background_top),
+            ("menu_background_bottom", self.menu_background_bottom),
             ("menu_foreground", self.menu_foreground),
             ("accent", self.accent),
             ("border", self.border),
@@ -471,11 +535,19 @@ impl Theme {
             return;
         }
 
-        let (colour, radius) = match name {
-            "bar" => (self.bar_background, 0),
-            "menu" => (self.menu_background, self.corner_radius),
-            "title" => (self.bar_background, self.corner_radius),
-            _ => (self.bar_background, 0),
+        let (top, bottom, radius) = match name {
+            "bar" => (self.bar_background_top, self.bar_background_bottom, 0),
+            "menu" => (
+                self.menu_background_top,
+                self.menu_background_bottom,
+                self.corner_radius,
+            ),
+            "title" => (
+                self.bar_background_top,
+                self.bar_background_bottom,
+                self.corner_radius,
+            ),
+            _ => (self.bar_background_top, self.bar_background_bottom, 0),
         };
 
         let Some(mut pixmap) = raster.pixmap() else {
@@ -484,10 +556,23 @@ impl Theme {
 
         let width = pixmap.width() as f32;
         let height = pixmap.height() as f32;
-
-        let mut paint = tiny_skia::Paint::default();
-        paint.set_color(colour.to_tiny());
-        paint.anti_alias = true;
+        let Some(shader) = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, 0.0),
+            tiny_skia::Point::from_xy(0.0, height.max(1.0)),
+            vec![
+                tiny_skia::GradientStop::new(0.0, top.to_tiny()),
+                tiny_skia::GradientStop::new(1.0, bottom.to_tiny()),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::Transform::identity(),
+        ) else {
+            return;
+        };
+        let paint = tiny_skia::Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
 
         let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, width, height);
         let Some(rect) = rect else { return };
@@ -623,6 +708,17 @@ pub fn outline_colour(theme: &Theme) -> Rgba {
     theme.bar_foreground.with_alpha(0x40)
 }
 
+/// Which edge of a surface is attached to its parent/bar. Attached edges must
+/// not get a second outline where the parent already has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OmitEdge {
+    None,
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
 /// Outline a window surface with the same per-corner squircle contour as its
 /// X Shape mask. The stroke is centred on the contour and clipped by the
 /// window shape, leaving a one-pixel rim on the inside.
@@ -637,10 +733,35 @@ pub fn paint_surface_outline(
     thickness: f32,
     colour: Rgba,
 ) {
+    paint_surface_outline_edges(
+        canvas,
+        x,
+        y,
+        width,
+        height,
+        radii,
+        thickness,
+        colour,
+        OmitEdge::None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_surface_outline_edges(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [f32; 4],
+    thickness: f32,
+    colour: Rgba,
+    omit: OmitEdge,
+) {
     if width <= 0.0 || height <= 0.0 || thickness <= 0.0 {
         return;
     }
-    let Some(path) = squircle_path(x, y, width, height, radii) else {
+    let Some(path) = outline_path(x, y, width, height, radii, omit) else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -663,6 +784,74 @@ pub fn paint_surface_outline(
         tiny_skia::Transform::identity(),
         None,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_surface_outline_gradient(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [f32; 4],
+    thickness: f32,
+    top: Rgba,
+    bottom: Rgba,
+    omit: OmitEdge,
+) {
+    if width <= 0.0 || height <= 0.0 || thickness <= 0.0 {
+        return;
+    }
+    let Some(path) = outline_path(x, y, width, height, radii, omit) else {
+        return;
+    };
+    let Some(shader) = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(x, y),
+        tiny_skia::Point::from_xy(x, y + height),
+        vec![
+            tiny_skia::GradientStop::new(0.0, top.to_tiny()),
+            tiny_skia::GradientStop::new(1.0, bottom.to_tiny()),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+    let stroke = tiny_skia::Stroke {
+        width: 2.0 * thickness,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+fn outline_path(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [f32; 4],
+    omit: OmitEdge,
+) -> Option<tiny_skia::Path> {
+    if omit == OmitEdge::None {
+        squircle_path(x, y, width, height, radii)
+    } else {
+        squircle_path_omitting(x, y, width, height, radii, omit)
+    }
 }
 
 /// Build the per-corner squircle contour used for outlines and filled
@@ -705,12 +894,129 @@ pub fn squircle_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<
     builder.finish()
 }
 
+fn squircle_path_omitting(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    omit: OmitEdge,
+) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let clamp = |r: f32| r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let [tl, tr, br, bl] = [
+        clamp(radii[0]),
+        clamp(radii[1]),
+        clamp(radii[2]),
+        clamp(radii[3]),
+    ];
+    let top = omit != OmitEdge::Top;
+    let right = omit != OmitEdge::Right;
+    let bottom = omit != OmitEdge::Bottom;
+    let left = omit != OmitEdge::Left;
+    let steps = 18usize;
+
+    let mut segments: Vec<Option<Vec<(f32, f32)>>> = Vec::with_capacity(8);
+    segments.push(top.then(|| vec![(x + tl, y), (x + w - tr, y)]));
+    segments.push((top && right).then(|| {
+        (0..=steps)
+            .map(|step| {
+                let edge = tr * step as f32 / steps as f32;
+                (x + w - corner_offset(edge, tr), y + edge)
+            })
+            .collect()
+    }));
+    segments.push(right.then(|| vec![(x + w, y + tr), (x + w, y + h - br)]));
+    segments.push((right && bottom).then(|| {
+        (0..=steps)
+            .map(|step| {
+                let edge = br * (1.0 - step as f32 / steps as f32);
+                (x + w - corner_offset(edge, br), y + h - edge)
+            })
+            .collect()
+    }));
+    segments.push(bottom.then(|| vec![(x + w - br, y + h), (x + bl, y + h)]));
+    segments.push((bottom && left).then(|| {
+        (0..=steps)
+            .map(|step| {
+                let edge = bl * step as f32 / steps as f32;
+                (x + corner_offset(edge, bl), y + h - edge)
+            })
+            .collect()
+    }));
+    segments.push(left.then(|| vec![(x, y + h - bl), (x, y + tl)]));
+    segments.push((left && top).then(|| {
+        (0..=steps)
+            .map(|step| {
+                let edge = tl * (1.0 - step as f32 / steps as f32);
+                (x + corner_offset(edge, tl), y + edge)
+            })
+            .collect()
+    }));
+
+    let mut builder = tiny_skia::PathBuilder::new();
+    let mut previous = false;
+    for segment in segments.into_iter().flatten() {
+        let Some(first) = segment.first().copied() else {
+            previous = false;
+            continue;
+        };
+        if previous {
+            builder.line_to(first.0, first.1);
+        } else {
+            builder.move_to(first.0, first.1);
+        }
+        for (px, py) in segment.iter().skip(1) {
+            builder.line_to(*px, *py);
+        }
+        previous = true;
+    }
+    builder.finish()
+}
+
 fn corner_offset(edge: f32, radius: f32) -> f32 {
     if radius <= 0.0 || edge >= radius {
         return 0.0;
     }
     let q = (radius - edge) / radius;
     radius * (1.0 - (1.0 - q.powf(2.65)).powf(1.0 / 2.65))
+}
+
+/// A rectangle with superellipse corners of a fixed radius. Unlike
+/// [`squircle_rect`] this keeps straight edges, so wide menu rows and bars do
+/// not turn into ovals.
+pub fn squircle_surface(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    let steps = 18usize;
+    let mut builder = tiny_skia::PathBuilder::new();
+    builder.move_to(x + r, y);
+    builder.line_to(x + w - r, y);
+    for step in 1..=steps {
+        let edge = r * step as f32 / steps as f32;
+        builder.line_to(x + w - corner_offset(edge, r), y + edge);
+    }
+    builder.line_to(x + w, y + h - r);
+    for step in 1..=steps {
+        let edge = r * (1.0 - step as f32 / steps as f32);
+        builder.line_to(x + w - corner_offset(edge, r), y + h - edge);
+    }
+    builder.line_to(x + r, y + h);
+    for step in 1..=steps {
+        let edge = r * step as f32 / steps as f32;
+        builder.line_to(x + corner_offset(edge, r), y + h - edge);
+    }
+    builder.line_to(x, y + r);
+    for step in 1..=steps {
+        let edge = r * (1.0 - step as f32 / steps as f32);
+        builder.line_to(x + corner_offset(edge, r), y + edge);
+    }
+    builder.close();
+    builder.finish()
 }
 
 pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
