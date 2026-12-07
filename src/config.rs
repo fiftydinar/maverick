@@ -185,7 +185,7 @@ pub struct Decorations {
     /// Extra logical pixels on each side, for a shadow or a grip.
     pub side: u16,
     pub bottom: u16,
-    /// Corner radius in logical pixels, applied to the frame's alpha channel.
+    /// Corner radius in logical pixels, applied to the frame silhouette.
     pub corner_radius: u16,
     /// Show the title text.
     pub show_title: bool,
@@ -201,7 +201,7 @@ impl Default for Decorations {
             // and starts a resize. One pixel was unusably precise.
             side: 7,
             bottom: 7,
-            corner_radius: 9,
+            corner_radius: 12,
             show_title: true,
             buttons: vec![
                 Button::Close,

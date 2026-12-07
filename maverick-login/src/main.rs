@@ -724,7 +724,7 @@ impl App {
         } else {
             self.theme.hover_background.with_alpha(0x18)
         };
-        fill_rounded(canvas, x, y, width, height, height / 2.0, colour);
+        fill_squircle(canvas, x, y, width, height, colour);
 
         let scale = self.scale as f32;
         let label_colour = self.theme.menu_foreground.with_alpha(0x90);
@@ -764,7 +764,7 @@ impl App {
         } else {
             self.theme.hover_background.with_alpha(0x18)
         };
-        fill_rounded(canvas, x, y, width, height, height / 2.0, colour);
+        fill_squircle(canvas, x, y, width, height, colour);
         let scale = self.scale as f32;
         let text_colour = if selected {
             self.theme.bar_foreground
@@ -795,12 +795,16 @@ fn draw_arrow(
     let centre_y = y + height / 2.0;
     let arm = width.min(height) * 0.18;
     let thickness = (2.4 * scale as f32).max(1.0);
+    let left = centre_x - arm * 1.5;
+    let right = centre_x + arm * 1.5;
+    let head_x = right - arm * 0.6;
+    let head_y = arm * 0.65;
     let mut builder = resvg::tiny_skia::PathBuilder::new();
-    builder.move_to(centre_x - arm * 1.6, centre_y);
-    builder.line_to(centre_x + arm, centre_y);
-    builder.move_to(centre_x - arm, centre_y - arm);
-    builder.line_to(centre_x + arm, centre_y);
-    builder.line_to(centre_x - arm, centre_y + arm);
+    builder.move_to(left, centre_y);
+    builder.line_to(right, centre_y);
+    builder.move_to(head_x, centre_y - head_y);
+    builder.line_to(right, centre_y);
+    builder.line_to(head_x, centre_y + head_y);
     let Some(path) = builder.finish() else {
         return;
     };

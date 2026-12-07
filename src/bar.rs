@@ -918,6 +918,7 @@ impl Bar {
             anchor,
             entries,
             self.scale,
+            true,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1005,6 +1006,7 @@ impl Bar {
             anchor,
             entries,
             self.scale,
+            true,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1040,12 +1042,12 @@ impl Bar {
             }
         } else if action == "dock.close" {
             if let Some(window) = context.windows.first() {
-                let _ = wm.x11.ask_close(*window);
+                wm.request_close(*window);
             }
             return DockAction::Close;
         } else if action == "dock.close-all" {
             for window in &context.windows {
-                let _ = wm.x11.ask_close(*window);
+                wm.request_close(*window);
             }
             return DockAction::Close;
         } else if action == "dock.close-pick" {
@@ -1141,6 +1143,7 @@ impl Bar {
             anchor,
             entries,
             self.scale,
+            false,
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1392,6 +1395,7 @@ impl Bar {
                     anchor,
                     entries,
                     self.scale,
+                    true,
                 ) {
                     Ok(popup) => {
                         self.popup = Some(popup);
@@ -1505,7 +1509,7 @@ impl Bar {
             self.close_thumbnails(&wm.x11);
             if let Some(target) = target {
                 if close {
-                    let _ = wm.x11.ask_close(target);
+                    wm.request_close(target);
                 } else {
                     wm.activate_dock_window(target);
                 }
@@ -3828,6 +3832,16 @@ impl Calendar {
 
         x11.set_string(window, x11.atoms.net_wm_name, "maverick calendar")?;
         x11.conn.map_window(window)?;
+        let radius = maverick_ui::shape::attached_radius(width, height, scale);
+        if let Err(err) = maverick_ui::shape::squircle_window(
+            &x11.conn,
+            window,
+            width,
+            height,
+            maverick_ui::shape::Corners::top_square_bottom(radius),
+        ) {
+            tracing::warn!(%err, "cannot shape the calendar");
+        }
         x11.flush();
 
         let now = local_now().unwrap_or_else(|| unsafe { std::mem::zeroed() });
@@ -3976,13 +3990,12 @@ impl Calendar {
             {
                 blit(&mut canvas, &image, left, top, 1.0);
             } else {
-                fill_rounded_rect(
+                fill_squircle(
                     &mut canvas,
                     left,
                     top,
                     button_size,
                     button_size,
-                    f32::from(button_size) / 2.0,
                     theme.hover_background,
                 );
             }
@@ -4076,12 +4089,12 @@ impl Calendar {
             });
 
             if is_today {
-                fill_rect(
+                fill_squircle(
                     &mut canvas,
                     x + 3,
                     y + 2,
-                    cell_w - 6,
-                    row_h - 4,
+                    (cell_w - 6).max(1) as u16,
+                    (row_h - 4).max(1) as u16,
                     theme.accent.with_alpha(0x60),
                 );
             }
@@ -4136,6 +4149,18 @@ impl Calendar {
                 draw_click_flash(&mut canvas, (x, y), self.scale, progress, theme.accent);
             }
         }
+
+        let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
+        crate::theme::paint_surface_outline(
+            &mut canvas,
+            0.0,
+            0.0,
+            f32::from(width),
+            f32::from(height),
+            [0.0, 0.0, radius, radius],
+            self.scale as f32,
+            crate::theme::outline_colour(theme),
+        );
 
         let _ = height;
         canvas
@@ -4285,6 +4310,18 @@ impl ThumbPopup {
                 ),
         )?;
         x11.set_string(window, x11.atoms.net_wm_name, "maverick thumbnails")?;
+        let radius = maverick_ui::shape::attached_radius(width, height, scale);
+        let corners = match placement {
+            ThumbPlacement::Below => maverick_ui::shape::Corners::top_square_bottom(radius),
+            ThumbPlacement::Above => maverick_ui::shape::Corners::bottom_square_top(radius),
+            ThumbPlacement::Right => maverick_ui::shape::Corners::left_square_right(radius),
+            ThumbPlacement::Left => maverick_ui::shape::Corners::right_square_left(radius),
+        };
+        if let Err(err) =
+            maverick_ui::shape::squircle_window(&x11.conn, window, width, height, corners)
+        {
+            tracing::warn!(%err, "cannot shape the thumbnails");
+        }
 
         let mut canvas = match theme.image("menu", width, height) {
             Some(background) => background,
@@ -4319,6 +4356,17 @@ impl ThumbPopup {
             );
             slots.push((cell_x, cell_y, cell_w as u16, cell_h as u16, *target));
         }
+
+        crate::theme::paint_surface_outline(
+            &mut canvas,
+            0.0,
+            0.0,
+            f32::from(width),
+            f32::from(height),
+            corners.radii(),
+            scale as f32,
+            crate::theme::outline_colour(theme),
+        );
 
         x11.put_rgba(window, x11.frame_depth(), width, height, &canvas.data)?;
         x11.conn.map_window(window)?;
@@ -4488,6 +4536,16 @@ impl Menu {
         x11.set_cardinals(window, x11.atoms.maverick_launcher, &[1])?;
         x11.set_string(window, x11.atoms.net_wm_name, "maverick launcher")?;
         x11.conn.map_window(window)?;
+        let radius = maverick_ui::shape::attached_radius(width, height, scale);
+        if let Err(err) = maverick_ui::shape::squircle_window(
+            &x11.conn,
+            window,
+            width,
+            height,
+            maverick_ui::shape::Corners::top_square_bottom(radius),
+        ) {
+            tracing::warn!(%err, "cannot shape the launcher");
+        }
         x11.flush();
 
         // Built here: opening the menu is the request for this index.
@@ -5137,8 +5195,54 @@ impl Menu {
             }
         }
 
+        let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
+        crate::theme::paint_surface_outline(
+            &mut canvas,
+            0.0,
+            0.0,
+            f32::from(width),
+            f32::from(height),
+            [0.0, 0.0, radius, radius],
+            self.scale as f32,
+            crate::theme::outline_colour(theme),
+        );
+
         canvas
     }
+}
+
+/// Fill the Meego superellipse surface in a canvas.
+fn fill_squircle(
+    canvas: &mut Raster,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    colour: crate::theme::Rgba,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let Some(path) =
+        crate::theme::squircle_rect(x as f32, y as f32, f32::from(width), f32::from(height))
+    else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 /// Fill a rounded rectangle in a canvas.

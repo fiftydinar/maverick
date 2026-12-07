@@ -683,15 +683,7 @@ impl Dock {
             {
                 blit(&mut canvas, &image, hx, hy, 1.0);
             } else {
-                fill_rounded_rect(
-                    &mut canvas,
-                    hx,
-                    hy,
-                    hw,
-                    hh,
-                    hh.min(hw) as f32 / 2.0,
-                    wm.theme.hover_background,
-                );
+                fill_squircle(&mut canvas, hx, hy, hw, hh, wm.theme.hover_background);
             }
         }
 

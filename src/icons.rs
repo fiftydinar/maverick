@@ -602,7 +602,7 @@ pub fn placeholder(size: u16, accent: Rgba, text: &TextEngine, initial: &str) ->
         paint.anti_alias = true;
 
         let side = f32::from(size);
-        if let Some(path) = crate::theme::rounded_rect(0.0, 0.0, side, side, side / 2.0) {
+        if let Some(path) = crate::theme::squircle_rect(0.0, 0.0, side, side) {
             pixmap.fill_path(
                 &path,
                 &paint,

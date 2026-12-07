@@ -170,6 +170,22 @@ impl Rgba {
         Self { a, ..self }
     }
 
+    /// Composite this colour over an opaque surface. Frames are 24-bit, so
+    /// the side/bottom rim needs a pre-blended opaque colour rather than an
+    /// alpha value the server would ignore.
+    pub fn over(self, background: Self) -> Self {
+        let alpha = u32::from(self.a);
+        let blend = |front: u8, back: u8| -> u8 {
+            ((u32::from(front) * alpha + u32::from(back) * (255 - alpha)) / 255) as u8
+        };
+        Self {
+            r: blend(self.r, background.r),
+            g: blend(self.g, background.g),
+            b: blend(self.b, background.b),
+            a: 0xff,
+        }
+    }
+
     /// `#rrggbb`, for substituting a palette colour into an SVG asset.
     fn hex6(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
@@ -569,9 +585,9 @@ impl Theme {
 /// arcs are emitted as quadratics, which is visually identical at these radii.
 /// A superellipse squircle stretched to `w` x `h`.
 ///
-/// `|x|^4 + |y|^4 = 1` keeps the corners continuously curved; unlike a rounded
-/// rectangle it does not read as a square with clipped corners. Used by the
-/// launcher placeholder and every hover/indicator surface.
+/// `|x|^2.65 + |y|^2.65 = 1` is the curve fitted from the Meego/N9 Inkscape
+/// launcher icon. It is rounder than the old exponent-4 shape, which had
+/// visibly square shoulders, but is not a plain ellipse.
 pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -580,7 +596,7 @@ pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> 
     let cy = y + h / 2.0;
     let rx = w / 2.0;
     let ry = h / 2.0;
-    let exponent = 2.0 / 4.0;
+    let exponent = 2.0 / 2.65;
     let steps = 96usize;
 
     let mut builder = tiny_skia::PathBuilder::new();
@@ -598,6 +614,103 @@ pub fn squircle_rect(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> 
     }
     builder.close();
     builder.finish()
+}
+
+/// The colour of the thin inner rim on menus, popups and frames. The Meego
+/// icon uses a white-to-black gradient at 25%; the gradient is intentionally
+/// left out here, but the rim itself is part of the visual language.
+pub fn outline_colour(theme: &Theme) -> Rgba {
+    theme.bar_foreground.with_alpha(0x40)
+}
+
+/// Outline a window surface with the same per-corner squircle contour as its
+/// X Shape mask. The stroke is centred on the contour and clipped by the
+/// window shape, leaving a one-pixel rim on the inside.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_surface_outline(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radii: [f32; 4],
+    thickness: f32,
+    colour: Rgba,
+) {
+    if width <= 0.0 || height <= 0.0 || thickness <= 0.0 {
+        return;
+    }
+    let Some(path) = squircle_path(x, y, width, height, radii) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width: 2.0 * thickness,
+        line_join: tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// Build the per-corner squircle contour used for outlines and filled
+/// surfaces. `radii` is top-left, top-right, bottom-right, bottom-left.
+pub fn squircle_path(x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let clamp = |r: f32| r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let [tl, tr, br, bl] = [
+        clamp(radii[0]),
+        clamp(radii[1]),
+        clamp(radii[2]),
+        clamp(radii[3]),
+    ];
+    let steps = 18usize;
+    let mut builder = tiny_skia::PathBuilder::new();
+    builder.move_to(x + tl, y);
+    builder.line_to(x + w - tr, y);
+    for step in 1..=steps {
+        let edge = tr * step as f32 / steps as f32;
+        builder.line_to(x + w - corner_offset(edge, tr), y + edge);
+    }
+    builder.line_to(x + w, y + h - br);
+    for step in 1..=steps {
+        let edge = br * (1.0 - step as f32 / steps as f32);
+        builder.line_to(x + w - corner_offset(edge, br), y + h - edge);
+    }
+    builder.line_to(x + bl, y + h);
+    for step in 1..=steps {
+        let edge = bl * step as f32 / steps as f32;
+        builder.line_to(x + corner_offset(edge, bl), y + h - edge);
+    }
+    builder.line_to(x, y + tl);
+    for step in 1..=steps {
+        let edge = tl * (1.0 - step as f32 / steps as f32);
+        builder.line_to(x + corner_offset(edge, tl), y + edge);
+    }
+    builder.close();
+    builder.finish()
+}
+
+fn corner_offset(edge: f32, radius: f32) -> f32 {
+    if radius <= 0.0 || edge >= radius {
+        return 0.0;
+    }
+    let q = (radius - edge) / radius;
+    radius * (1.0 - (1.0 - q.powf(2.65)).powf(1.0 / 2.65))
 }
 
 pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {

@@ -19,6 +19,7 @@ use crate::appmenu::{MenuEntry, MenuTarget};
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
 use crate::x11::X11;
+use maverick_ui::shape::{Corners, attached_radius, squircle_window};
 
 /// Row height, in logical pixels.
 const ROW: f64 = 27.0;
@@ -74,6 +75,7 @@ pub enum Outcome {
 struct Level {
     window: Window,
     geometry: (i16, i16, u16, u16),
+    corners: Corners,
     entries: Vec<MenuEntry>,
 }
 
@@ -98,6 +100,7 @@ impl Popup {
         anchor: (i16, i16),
         entries: Vec<MenuEntry>,
         scale: f64,
+        attached_to_bar: bool,
     ) -> Result<Self> {
         // A context menu can be anchored anywhere, including the bottom of the
         // screen. Keep its first level inside the output instead of running off
@@ -110,8 +113,14 @@ impl Popup {
             .min(i32::from(x11.height) - i32::from(height))
             .max(0);
         let anchor = (x as i16, y as i16);
+        let radius = attached_radius(width, height, scale);
+        let corners = if attached_to_bar {
+            Corners::top_square_bottom(radius)
+        } else {
+            Corners::all(radius)
+        };
 
-        let level = level_at(x11, theme, text, entries, anchor, scale)?;
+        let level = level_at(x11, theme, text, entries, anchor, scale, corners)?;
         let selected = first_selectable(&level.entries);
 
         Ok(Self {
@@ -202,7 +211,22 @@ impl Popup {
 
             let (width, height) = measure(&submenu, self.scale, text);
             let anchor = self.anchor_for(level_index, row_y, width, height, x11);
-            let level = level_at(x11, theme, text, submenu.clone(), anchor, self.scale)?;
+            let corners = submenu_corners(
+                self.levels[level_index].geometry,
+                anchor,
+                width,
+                height,
+                self.scale,
+            );
+            let level = level_at(
+                x11,
+                theme,
+                text,
+                submenu.clone(),
+                anchor,
+                self.scale,
+                corners,
+            )?;
             self.levels.push(level);
             self.active_level = level_index + 1;
             self.selected = first_selectable(&submenu);
@@ -293,7 +317,22 @@ impl Popup {
             let (width, height) = measure(&submenu, self.scale, text);
             let row_y = self.row_top(level_index, row);
             let anchor = self.anchor_for(level_index, row_y, width, height, x11);
-            let level = level_at(x11, theme, text, submenu.clone(), anchor, self.scale)?;
+            let corners = submenu_corners(
+                self.levels[level_index].geometry,
+                anchor,
+                width,
+                height,
+                self.scale,
+            );
+            let level = level_at(
+                x11,
+                theme,
+                text,
+                submenu.clone(),
+                anchor,
+                self.scale,
+                corners,
+            )?;
             self.levels.push(level);
             self.active_level = level_index + 1;
             self.selected = first_selectable(&submenu);
@@ -499,8 +538,7 @@ fn draw_selection(theme: &mut Theme, canvas: &mut Raster, x: f32, y: f32, width:
         return;
     }
 
-    let Some(path) = crate::theme::rounded_rect(x, y, width, height, height.min(width) / 2.0)
-    else {
+    let Some(path) = crate::theme::squircle_rect(x, y, width, height) else {
         return;
     };
     let Some(mut pixmap) = canvas.pixmap() else {
@@ -554,6 +592,26 @@ fn measure(entries: &[MenuEntry], scale: f64, text: &TextEngine) -> (u16, u16) {
     (width.max(1) as u16, height.max(1) as u16)
 }
 
+fn submenu_corners(
+    parent: (i16, i16, u16, u16),
+    anchor: (i16, i16),
+    width: u16,
+    height: u16,
+    scale: f64,
+) -> Corners {
+    let radius = attached_radius(width, height, scale);
+    let parent_left = i32::from(parent.0);
+    let parent_right = parent_left + i32::from(parent.2);
+    let left = i32::from(anchor.0);
+    if left >= parent_right {
+        Corners::left_square_right(radius)
+    } else if left + i32::from(width) <= parent_left {
+        Corners::right_square_left(radius)
+    } else {
+        Corners::all(radius)
+    }
+}
+
 /// Create one level's window, paint it, and map it once it has content.
 fn level_at(
     x11: &X11,
@@ -562,6 +620,7 @@ fn level_at(
     entries: Vec<MenuEntry>,
     anchor: (i16, i16),
     scale: f64,
+    corners: Corners,
 ) -> Result<Level> {
     let (width, height) = measure(&entries, scale, text);
 
@@ -581,10 +640,14 @@ fn level_at(
     )?;
 
     x11.set_cardinals(window, x11.atoms.maverick_appmenu, &[1])?;
+    if let Err(err) = squircle_window(&x11.conn, window, width, height, corners) {
+        tracing::warn!(%err, "cannot shape the submenu");
+    }
 
     let level = Level {
         window,
         geometry: (anchor.0, anchor.1, width, height),
+        corners,
         entries,
     };
 
@@ -677,6 +740,17 @@ fn paint(
 
         top += entry_height;
     }
+
+    crate::theme::paint_surface_outline(
+        &mut canvas,
+        0.0,
+        0.0,
+        f32::from(width),
+        f32::from(height),
+        level.corners.radii(),
+        scale as f32,
+        crate::theme::outline_colour(theme),
+    );
 
     (level.window, width, height, canvas)
 }

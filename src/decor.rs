@@ -122,6 +122,12 @@ pub fn button_at(
 /// on a slow connection.
 /// Everything a frame needs besides the connection and the theme. Grouped so
 /// the call site reads as a decision rather than a positional list.
+#[derive(Clone, Copy)]
+pub struct Pulse {
+    pub progress: f32,
+    pub maximize: bool,
+}
+
 pub struct FrameSpec<'a> {
     pub metrics: DecorMetrics,
     pub client: &'a Client,
@@ -135,6 +141,8 @@ pub struct FrameSpec<'a> {
     pub scale: f64,
     pub flash: Option<(i32, i32, f32)>,
     pub hover: Option<Button>,
+    /// Open/close fade, or the moving inward/outward ring on maximise.
+    pub pulse: Option<Pulse>,
 }
 
 pub fn draw_frame(
@@ -156,6 +164,7 @@ pub fn draw_frame(
         scale,
         flash,
         hover,
+        pulse,
     } = spec;
 
     if width == 0 || height == 0 {
@@ -174,6 +183,15 @@ pub fn draw_frame(
         &ChangeWindowAttributesAux::new().background_pixel(pixel),
     );
     let strip_height = metrics.title_height.min(height);
+    let radius = if metrics.radius == 0 {
+        (9.0 * scale).round().max(4.0) as u16
+    } else {
+        metrics.radius
+    };
+    if let Err(err) = maverick_ui::shape::squircle_corners(&x11.conn, frame, width, height, radius)
+    {
+        tracing::warn!(%err, "cannot shape the window frame");
+    }
     // Everything below the strip is behind the client. Clearing the whole 4K
     // frame there was another full-screen write per redraw; the server already
     // fills newly exposed border pixels from `background_pixel`.
@@ -306,6 +324,50 @@ pub fn draw_frame(
         draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
     }
 
+    crate::theme::paint_surface_outline(
+        &mut canvas,
+        0.0,
+        0.0,
+        f32::from(width),
+        f32::from(height),
+        [radius as f32; 4],
+        scale as f32,
+        crate::theme::outline_colour(theme),
+    );
+    if let Some(pulse) = pulse {
+        let progress = pulse.progress.clamp(0.0, 1.0);
+        if pulse.maximize {
+            let thickness = (2.0 * scale as f32).max(1.0);
+            let max_inset = (f32::from(metrics.side) - thickness - 1.0).max(1.0);
+            let inset = (max_inset * (1.0 - progress)).round().max(0.0);
+            if inset > 0.0 {
+                let corner = (radius as f32 - inset).max(0.0);
+                crate::theme::paint_surface_outline(
+                    &mut canvas,
+                    inset,
+                    inset,
+                    (f32::from(width) - 2.0 * inset).max(1.0),
+                    (f32::from(height) - 2.0 * inset).max(1.0),
+                    [corner; 4],
+                    thickness,
+                    theme.accent.with_alpha(220),
+                );
+            }
+        } else {
+            let fade = (1.0 - progress).powf(1.2);
+            crate::theme::paint_surface_outline(
+                &mut canvas,
+                0.0,
+                0.0,
+                f32::from(width),
+                f32::from(height),
+                [radius as f32; 4],
+                ((1.0 + 2.0 * fade) * scale as f32).max(1.0),
+                theme.accent.with_alpha((220.0 * fade) as u8),
+            );
+        }
+    }
+
     let depth = x11.frame_depth();
     x11.put_rgba_region(
         frame,
@@ -315,7 +377,168 @@ pub fn draw_frame(
         strip_height.max(1),
         &canvas.data,
     )?;
+    paint_frame_edges(
+        x11,
+        frame,
+        width,
+        height,
+        strip_height.max(1),
+        metrics.side,
+        metrics.bottom,
+        crate::theme::outline_colour(theme).over(theme.bar_background),
+        pulse,
+        theme.accent,
+        theme.bar_background,
+        scale,
+    )?;
 
+    Ok(())
+}
+
+/// The title canvas only contains the strip. Extend the rim down the side
+/// bands and across the bottom so the frame reads as one outlined surface.
+#[allow(clippy::too_many_arguments)]
+fn paint_frame_edges(
+    x11: &X11,
+    frame: Window,
+    width: u16,
+    height: u16,
+    strip: u16,
+    side_width: u16,
+    bottom: u16,
+    colour: crate::theme::Rgba,
+    pulse: Option<Pulse>,
+    accent: crate::theme::Rgba,
+    background: crate::theme::Rgba,
+    scale: f64,
+) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let depth = x11.frame_depth();
+    let side_height = height.saturating_sub(strip);
+    let side_band = side_width.min(width / 2);
+    let bottom_band = bottom.min(height / 2);
+    let background_pixel = [background.r, background.g, background.b, 0xff];
+
+    // Repaint the whole border band, not just the old one-pixel outline. This
+    // clears the previous frame of a moving maximise ring as well as a fading
+    // open/close pulse.
+    if side_height > 0 && side_band > 0 {
+        let mut pixels = vec![0u8; usize::from(side_band) * usize::from(side_height) * 4];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&background_pixel);
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (0, strip as i16),
+            side_band,
+            side_height,
+            &pixels,
+        )?;
+        x11.put_rgba_region(
+            frame,
+            depth,
+            ((width - side_band) as i16, strip as i16),
+            side_band,
+            side_height,
+            &pixels,
+        )?;
+    }
+    if bottom_band > 0 {
+        let mut pixels = vec![0u8; usize::from(width) * usize::from(bottom_band) * 4];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&background_pixel);
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (0, (height - bottom_band) as i16),
+            width,
+            bottom_band,
+            &pixels,
+        )?;
+    }
+
+    let paint_column = |offset: u16, length: u16, pixel: [u8; 4]| -> Result<()> {
+        if length == 0 || offset * 2 >= width {
+            return Ok(());
+        }
+        let mut column = Vec::with_capacity(usize::from(length) * 4);
+        for _ in 0..length {
+            column.extend_from_slice(&pixel);
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (offset as i16, strip as i16),
+            1,
+            length,
+            &column,
+        )?;
+        x11.put_rgba_region(
+            frame,
+            depth,
+            ((width - 1 - offset) as i16, strip as i16),
+            1,
+            length,
+            &column,
+        )?;
+        Ok(())
+    };
+    let paint_row = |offset: u16, pixel: [u8; 4]| -> Result<()> {
+        if offset * 2 >= width {
+            return Ok(());
+        }
+        let row_width = width.saturating_sub(offset * 2);
+        let mut row = Vec::with_capacity(usize::from(row_width) * 4);
+        for _ in 0..row_width {
+            row.extend_from_slice(&pixel);
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (offset as i16, (height - 1 - offset) as i16),
+            row_width,
+            1,
+            &row,
+        )?;
+        Ok(())
+    };
+
+    let outline_pixel = [colour.r, colour.g, colour.b, 0xff];
+    paint_column(0, side_height, outline_pixel)?;
+    paint_row(0, outline_pixel)?;
+
+    if let Some(pulse) = pulse {
+        let progress = pulse.progress.clamp(0.0, 1.0);
+        if pulse.maximize {
+            let thickness = (2.0 * scale as f32).round().max(1.0) as u16;
+            let max_inset = side_band.saturating_sub(thickness + 1);
+            let inset = (f32::from(max_inset) * (1.0 - progress)).round() as u16;
+            let pulse_colour = accent.with_alpha(230).over(background);
+            let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
+            for offset in inset..inset.saturating_add(thickness) {
+                if offset >= side_band || offset * 2 >= width {
+                    break;
+                }
+                let length = height.saturating_sub(strip).saturating_sub(offset + 1);
+                paint_column(offset, length, pixel)?;
+                paint_row(offset, pixel)?;
+            }
+        } else {
+            let fade = (1.0 - progress).powf(1.2);
+            let band = ((1.0 + 1.0 * fade) * scale as f32).round().max(1.0) as u16;
+            let pulse_colour = accent.with_alpha((220.0 * fade) as u8).over(background);
+            let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
+            let band = band.min(side_band).min(bottom_band).max(1);
+            for offset in 1..band {
+                paint_column(offset, side_height, pixel)?;
+                paint_row(offset, pixel)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -338,12 +561,11 @@ fn paint_button_hover(
         return;
     }
 
-    let Some(path) = crate::theme::rounded_rect(
+    let Some(path) = crate::theme::squircle_rect(
         x as f32 + scale as f32,
         y as f32 + scale as f32,
         (size as f32 - 2.0 * scale as f32).max(1.0),
         (size as f32 - 2.0 * scale as f32).max(1.0),
-        (size as f32 - 2.0 * scale as f32).max(1.0) / 2.0,
     ) else {
         return;
     };

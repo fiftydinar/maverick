@@ -6,6 +6,7 @@
 
 pub mod cursor;
 pub mod display;
+pub mod shape;
 pub mod text;
 pub mod theme;
 pub mod wallpaper;

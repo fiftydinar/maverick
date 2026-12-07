@@ -40,6 +40,27 @@ pub struct Workspace {
     pub mode: LayoutMode,
 }
 
+const WINDOW_PULSE: Duration = Duration::from_millis(180);
+
+#[derive(Clone, Copy)]
+struct WindowPulse {
+    window: Window,
+    started: Instant,
+    duration: Duration,
+    maximize: bool,
+}
+
+struct Ghost {
+    window: Window,
+    started: Instant,
+    duration: Duration,
+    base_thickness: u16,
+    max_inset: u16,
+    width: u16,
+    height: u16,
+    radius: u16,
+}
+
 pub struct Wm {
     pub x11: X11,
     pub config: Config,
@@ -72,6 +93,15 @@ pub struct Wm {
     launcher_grabbed: bool,
     /// Click pulse on a decoration button.
     decor_flash: Option<(Window, (i32, i32), Instant)>,
+    /// Short accent pulse around a frame when it opens, maximises, or is about
+    /// to close. Drawn into the frame border, so a compositor is not needed.
+    window_pulses: Vec<WindowPulse>,
+    /// Windows whose close was requested by the WM; their frame is replaced
+    /// by a click-through accent ghost after the real frame disappears.
+    closing: std::collections::HashSet<Window>,
+    ghosts: Vec<Ghost>,
+    /// Pulses that must start only after the next arrange has settled.
+    deferred_pulses: Vec<(Window, bool)>,
     /// Title-bar button under the pointer.
     decor_hover: Option<(Window, Button)>,
     /// Root background, per output and workspace.
@@ -300,6 +330,10 @@ impl Wm {
             last_drag_redraw: None,
             launcher_grabbed: false,
             decor_flash: None,
+            window_pulses: Vec::new(),
+            closing: std::collections::HashSet::new(),
+            ghosts: Vec::new(),
+            deferred_pulses: Vec::new(),
             decor_hover: None,
             wallpaper: crate::wallpaper::WallpaperState::default(),
             caffeine: crate::caffeine::Caffeine::default(),
@@ -468,6 +502,12 @@ impl Wm {
                 self.arrange_pending = false;
                 self.arrange_current();
             }
+            let deferred = std::mem::take(&mut self.deferred_pulses);
+            for (window, maximize) in deferred {
+                if self.clients.iter().any(|client| client.window == window) {
+                    self.start_window_pulse(window, maximize);
+                }
+            }
 
             if let Some((window, _, started)) = self.decor_flash {
                 if started.elapsed() < Duration::from_millis(360) {
@@ -477,6 +517,37 @@ impl Wm {
                     self.redraw_decoration(window);
                 }
             }
+
+            let active_pulses: Vec<Window> = self
+                .window_pulses
+                .iter()
+                .filter(|pulse| {
+                    pulse.started.elapsed() < pulse.duration
+                        && self
+                            .clients
+                            .iter()
+                            .any(|client| client.window == pulse.window)
+                })
+                .map(|pulse| pulse.window)
+                .collect();
+            for window in active_pulses {
+                self.redraw_decoration(window);
+            }
+            let expired_pulses: Vec<Window> = self
+                .window_pulses
+                .iter()
+                .filter(|pulse| pulse.started.elapsed() >= pulse.duration)
+                .map(|pulse| pulse.window)
+                .collect();
+            self.window_pulses
+                .retain(|pulse| pulse.started.elapsed() < pulse.duration);
+            for window in expired_pulses {
+                if self.clients.iter().any(|client| client.window == window) {
+                    self.redraw_decoration(window);
+                }
+            }
+
+            self.update_ghosts();
 
             let mut bars = std::mem::take(&mut self.bars);
             for bar in &mut bars {
@@ -521,6 +592,8 @@ impl Wm {
                 || self.docks.iter().any(Dock::animation_active)
                 || waiting_sync
                 || decor_animating
+                || !self.window_pulses.is_empty()
+                || !self.ghosts.is_empty()
             {
                 16
             } else {
@@ -890,6 +963,7 @@ impl Wm {
         self.arrange_current();
         if !existing {
             self.focus_window(window_id);
+            self.start_window_pulse(window_id, false);
         }
 
         // Unconditional: a taskbar reads _NET_CLIENT_LIST, and a new window used
@@ -1045,6 +1119,147 @@ impl Wm {
         )
     }
 
+    fn start_window_pulse(&mut self, window: Window, maximize: bool) {
+        self.window_pulses.retain(|pulse| pulse.window != window);
+        self.window_pulses.push(WindowPulse {
+            window,
+            started: Instant::now(),
+            duration: if maximize {
+                Duration::from_millis(260)
+            } else {
+                WINDOW_PULSE
+            },
+            maximize,
+        });
+        self.redraw_decoration(window);
+        self.x11.flush();
+    }
+
+    /// Ask a client to close, but let the frame pulse finish first. Clients
+    /// that disappear on their own still vanish immediately; this only shapes
+    /// the WM-initiated close path.
+    pub fn request_close(&mut self, window: Window) {
+        if !self.clients.iter().any(|client| client.window == window) {
+            let _ = self.x11.ask_close(window);
+            return;
+        }
+        if !self.closing.insert(window) {
+            return;
+        }
+        let _ = self.x11.ask_close(window);
+        self.x11.flush();
+    }
+
+    fn spawn_close_ghost(&mut self, client: &Client) {
+        let Some(frame) = client.frame else {
+            return;
+        };
+        let scale = client.decoration_scale;
+        let metrics = self.metrics().scaled(scale);
+        let (width, height) = metrics.frame_size(client.width, client.height);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let radius = if metrics.radius == 0 {
+            (9.0 * scale).round().max(4.0) as u16
+        } else {
+            metrics.radius
+        };
+        let accent = self.theme.accent;
+        let pixel = (u32::from(accent.r) << 16) | (u32::from(accent.g) << 8) | u32::from(accent.b);
+        let window = match self.x11.create_window(
+            self.x11.root,
+            self.x11.frame_depth(),
+            self.x11.frame_visual(),
+            client.x,
+            client.y,
+            width,
+            height,
+            &CreateWindowAux::new()
+                .background_pixel(pixel)
+                .override_redirect(1),
+        ) {
+            Ok(window) => window,
+            Err(err) => {
+                tracing::warn!(%err, "cannot create close ghost");
+                return;
+            }
+        };
+        let base_thickness = (2.0 * scale).round().max(1.0) as u16;
+        let max_inset = (6.0 * scale).round().max(1.0) as u16;
+        if let Err(err) = maverick_ui::shape::squircle_ring(
+            &self.x11.conn,
+            window,
+            width,
+            height,
+            radius,
+            0,
+            base_thickness,
+        ) {
+            tracing::warn!(%err, "cannot shape close ghost");
+            let _ = self.x11.conn.destroy_window(window);
+            return;
+        }
+        let _ = maverick_ui::shape::ignore_input(&self.x11.conn, window);
+        let _ = self
+            .x11
+            .set_string(window, self.x11.atoms.net_wm_name, "maverick close ghost");
+        let _ = self.x11.conn.map_window(window);
+        self.ghosts.push(Ghost {
+            window,
+            started: Instant::now(),
+            duration: Duration::from_millis(190),
+            base_thickness,
+            max_inset,
+            width,
+            height,
+            radius,
+        });
+        let _ = frame;
+        let _ = self.x11.conn.flush();
+    }
+
+    fn update_ghosts(&mut self) {
+        if self.ghosts.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut keep = Vec::with_capacity(self.ghosts.len());
+        for ghost in std::mem::take(&mut self.ghosts) {
+            let progress = (now.duration_since(ghost.started).as_secs_f32()
+                / ghost.duration.as_secs_f32())
+            .clamp(0.0, 1.0);
+            if progress >= 1.0 {
+                let _ = self.x11.conn.destroy_window(ghost.window);
+                continue;
+            }
+            let inset = (f32::from(ghost.max_inset) * progress).round() as u16;
+            let thickness = (f32::from(ghost.base_thickness) * (1.0 - progress))
+                .round()
+                .max(1.0) as u16;
+            if let Err(err) = maverick_ui::shape::squircle_ring(
+                &self.x11.conn,
+                ghost.window,
+                ghost.width,
+                ghost.height,
+                ghost.radius,
+                inset,
+                thickness,
+            ) {
+                tracing::warn!(%err, "cannot update close ghost");
+                let _ = self.x11.conn.destroy_window(ghost.window);
+                continue;
+            }
+            let _ = self
+                .x11
+                .conn
+                .clear_area(false, ghost.window, 0, 0, ghost.width, ghost.height);
+            keep.push(ghost);
+        }
+        self.ghosts = keep;
+        let _ = self.x11.conn.flush();
+    }
+
     fn unmanage(&mut self, window: Window) {
         let Some(index) = self
             .clients
@@ -1055,6 +1270,12 @@ impl Wm {
         };
 
         let client = self.clients.remove(index);
+        self.window_pulses.retain(|pulse| pulse.window != window);
+        let closing = self.closing.remove(&window);
+
+        if closing {
+            self.spawn_close_ghost(&client);
+        }
 
         if let Some(mut state) = self.sync.remove(&window) {
             state.destroy(&self.x11);
@@ -1878,6 +2099,9 @@ impl Wm {
         self.clients[index].maximized_horz = horz;
         self.clients[index].maximized_vert = vert;
         self.write_net_wm_state(index);
+        let window = self.clients[index].window;
+        self.deferred_pulses.retain(|(target, _)| *target != window);
+        self.deferred_pulses.push((window, is_maximized));
 
         self.arrange_pending = true;
         self.x11.flush();
@@ -1996,6 +2220,15 @@ impl Wm {
             .decor_hover
             .filter(|(target, _)| *target == window)
             .map(|(_, button)| button);
+        let pulse = self
+            .window_pulses
+            .iter()
+            .find(|pulse| pulse.window == window)
+            .map(|pulse| decor::Pulse {
+                progress: (pulse.started.elapsed().as_secs_f32() / pulse.duration.as_secs_f32())
+                    .clamp(0.0, 1.0),
+                maximize: pulse.maximize,
+            });
 
         let client = client.clone();
 
@@ -2012,6 +2245,7 @@ impl Wm {
             scale,
             flash,
             hover,
+            pulse,
         };
 
         if let Err(err) = decor::draw_frame(&self.x11, &mut self.theme, &self.text, spec) {
@@ -2916,7 +3150,7 @@ impl Wm {
             }
             Action::Close => {
                 if let Some(window) = self.focus {
-                    let _ = self.x11.ask_close(window);
+                    self.request_close(window);
                 }
             }
             Action::Launcher => self.toggle_launcher(),
@@ -3359,7 +3593,7 @@ impl Wm {
                 self.focus_window(window);
                 match button {
                     Button::Close => {
-                        let _ = self.x11.ask_close(window);
+                        self.request_close(window);
                     }
                     Button::Minimize => self.minimize_window(window),
                     Button::Maximize => self.toggle_maximize(window),
@@ -3818,7 +4052,7 @@ impl Wm {
         } else if event.type_ == atoms.net_active_window {
             self.focus_window(event.window);
         } else if event.type_ == atoms.net_close_window {
-            let _ = self.x11.ask_close(event.window);
+            self.request_close(event.window);
         } else if event.type_ == atoms.net_wm_moveresize {
             // EWMH move/resize initiated by the client. CSD applications have
             // no WM frame to grab, so a drag on their own title bar arrives
