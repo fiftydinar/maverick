@@ -499,7 +499,7 @@ impl App {
         };
 
         if let Some((x, y, width, height)) = self.button_rect() {
-            self.draw_button(&mut canvas, "→", x, y, width, height, value_px);
+            self.draw_button(&mut canvas, x, y, width, height);
         }
 
         if !self.login.message.is_empty() {
@@ -521,8 +521,10 @@ impl App {
                 "Up/Down select  ·  Enter continue  ·  Esc to quit"
             }
             Screen::Users => "Enter to continue  ·  Esc to quit",
-            Screen::Password if self.login.users.len() > 1 => "Enter or click →  ·  Esc to go back",
-            Screen::Password => "Enter or click →  ·  Esc to quit",
+            Screen::Password if self.login.users.len() > 1 => {
+                "Enter or click the arrow  ·  Esc to go back"
+            }
+            Screen::Password => "Enter or click the arrow  ·  Esc to quit",
         };
         let px = 11.0 * scale;
         let (hint_width, _) = self.text.measure(hint, px);
@@ -687,17 +689,7 @@ impl App {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_button(
-        &self,
-        canvas: &mut Raster,
-        label: &str,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        px: f32,
-    ) {
+    fn draw_button(&self, canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32) {
         let fill = if self.hover_button {
             self.theme.hover_background
         } else {
@@ -710,16 +702,7 @@ impl App {
         } else {
             self.theme.menu_foreground.with_alpha(0xb0)
         };
-        let (text_width, _) = self.text.measure(label, px);
-        let baseline = y + height / 2.0 + px * 0.36;
-        self.text.draw(
-            canvas,
-            label,
-            x + (width - text_width) / 2.0,
-            baseline,
-            px,
-            colour,
-        );
+        draw_arrow(canvas, x, y, width, height, self.scale, colour);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -797,6 +780,49 @@ impl App {
             text_colour,
         );
     }
+}
+
+fn draw_arrow(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scale: f64,
+    colour: Rgba,
+) {
+    let centre_x = x + width / 2.0;
+    let centre_y = y + height / 2.0;
+    let arm = width.min(height) * 0.18;
+    let thickness = (2.4 * scale as f32).max(1.0);
+    let mut builder = resvg::tiny_skia::PathBuilder::new();
+    builder.move_to(centre_x - arm, centre_y - arm);
+    builder.line_to(centre_x + arm, centre_y);
+    builder.line_to(centre_x - arm, centre_y + arm);
+    let Some(path) = builder.finish() else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    let stroke = resvg::tiny_skia::Stroke {
+        width: thickness,
+        line_cap: resvg::tiny_skia::LineCap::Round,
+        line_join: resvg::tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn fill_squircle(canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32, colour: Rgba) {

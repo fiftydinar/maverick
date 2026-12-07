@@ -216,7 +216,7 @@ impl App {
         self.draw_caret(&mut canvas, &password, value_px);
 
         if let Some((x, y, width, height)) = self.button_rect() {
-            self.draw_button(&mut canvas, "→", x, y, width, height, value_px);
+            self.draw_button(&mut canvas, x, y, width, height);
         }
 
         if !self.message.is_empty() {
@@ -238,7 +238,7 @@ impl App {
         let hint = if self.preview {
             "Preview only  ·  Esc to quit"
         } else {
-            "Enter or click →"
+            "Enter or click the arrow"
         };
         let px = 11.0 * scale;
         let (hint_width, _) = self.text.measure(hint, px);
@@ -400,17 +400,7 @@ impl App {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_button(
-        &self,
-        canvas: &mut Raster,
-        label: &str,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        px: f32,
-    ) {
+    fn draw_button(&self, canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32) {
         let fill = if self.hover_button {
             self.theme.hover_background
         } else {
@@ -423,16 +413,7 @@ impl App {
         } else {
             self.theme.menu_foreground.with_alpha(0xb0)
         };
-        let (text_width, _) = self.text.measure(label, px);
-        let baseline = y + height / 2.0 + px * 0.36;
-        self.text.draw(
-            canvas,
-            label,
-            x + (width - text_width) / 2.0,
-            baseline,
-            px,
-            colour,
-        );
+        draw_arrow(canvas, x, y, width, height, self.scale, colour);
     }
 
     fn authenticate(&mut self) -> bool {
@@ -498,6 +479,49 @@ enum Key {
     Escape,
     Character(char),
     Other,
+}
+
+fn draw_arrow(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scale: f64,
+    colour: Rgba,
+) {
+    let centre_x = x + width / 2.0;
+    let centre_y = y + height / 2.0;
+    let arm = width.min(height) * 0.18;
+    let thickness = (2.4 * scale as f32).max(1.0);
+    let mut builder = resvg::tiny_skia::PathBuilder::new();
+    builder.move_to(centre_x - arm, centre_y - arm);
+    builder.line_to(centre_x + arm, centre_y);
+    builder.line_to(centre_x - arm, centre_y + arm);
+    let Some(path) = builder.finish() else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let mut paint = resvg::tiny_skia::Paint::default();
+    paint.set_color(resvg::tiny_skia::Color::from_rgba8(
+        colour.r, colour.g, colour.b, colour.a,
+    ));
+    paint.anti_alias = true;
+    let stroke = resvg::tiny_skia::Stroke {
+        width: thickness,
+        line_cap: resvg::tiny_skia::LineCap::Round,
+        line_join: resvg::tiny_skia::LineJoin::Round,
+        ..Default::default()
+    };
+    pixmap.stroke_path(
+        &path,
+        &paint,
+        &stroke,
+        resvg::tiny_skia::Transform::identity(),
+        None,
+    );
 }
 
 fn fill_squircle(canvas: &mut Raster, x: f32, y: f32, width: f32, height: f32, colour: Rgba) {
@@ -957,35 +981,67 @@ fn run() -> Result<()> {
     let mut keyboard_grabbed = false;
     let mut pointer_grabbed = false;
     if !args.preview {
-        let keyboard = conn
-            .grab_keyboard(
-                false,
-                window,
-                x11rb::CURRENT_TIME,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-            )?
-            .reply()?;
-        if keyboard.status != GrabStatus::SUCCESS {
-            bail!("cannot grab the keyboard: {:?}", keyboard.status);
+        let mut last_status = None;
+        let mut keyboard_ok = false;
+        for _ in 0..20 {
+            let reply = conn
+                .grab_keyboard(
+                    false,
+                    window,
+                    x11rb::CURRENT_TIME,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .reply()?;
+            if reply.status == GrabStatus::SUCCESS {
+                keyboard_ok = true;
+                break;
+            }
+            last_status = Some(reply.status);
+            if !matches!(
+                reply.status,
+                GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !keyboard_ok {
+            bail!("cannot grab the keyboard: {:?}", last_status);
         }
         keyboard_grabbed = true;
 
-        let pointer = conn
-            .grab_pointer(
-                false,
-                window,
-                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                window,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
-            )?
-            .reply()?;
-        if pointer.status != GrabStatus::SUCCESS {
+        let mut last_status = None;
+        let mut pointer_ok = false;
+        for _ in 0..20 {
+            let reply = conn
+                .grab_pointer(
+                    false,
+                    window,
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    window,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )?
+                .reply()?;
+            if reply.status == GrabStatus::SUCCESS {
+                pointer_ok = true;
+                break;
+            }
+            last_status = Some(reply.status);
+            if !matches!(
+                reply.status,
+                GrabStatus::ALREADY_GRABBED | GrabStatus::FROZEN
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !pointer_ok {
             let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
-            bail!("cannot grab the pointer: {:?}", pointer.status);
+            bail!("cannot grab the pointer: {:?}", last_status);
         }
         pointer_grabbed = true;
     }
@@ -1088,6 +1144,21 @@ fn run() -> Result<()> {
     }
     if keyboard_grabbed {
         let _ = conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+    }
+    if let Ok(cookie) = conn.intern_atom(false, b"_MAVERICK_LOCK_ENDED")
+        && let Ok(reply) = cookie.reply()
+    {
+        let event = x11rb::protocol::xproto::ClientMessageEvent {
+            response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: root,
+            type_: reply.atom,
+            data: x11rb::protocol::xproto::ClientMessageData::from([0u32; 5]),
+        };
+        if let Err(err) = conn.send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY, event) {
+            tracing::warn!(%err, "cannot notify the WM that the lock ended");
+        }
     }
     let _ = conn.destroy_window(window);
     conn.flush()?;

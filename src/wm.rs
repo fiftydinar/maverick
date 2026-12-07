@@ -3797,6 +3797,19 @@ impl Wm {
     fn handle_client_message(&mut self, event: x11rb::protocol::xproto::ClientMessageEvent) {
         let atoms = self.x11.atoms;
 
+        let lock_ended = self
+            .x11
+            .conn
+            .intern_atom(false, b"_MAVERICK_LOCK_ENDED")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom);
+        if lock_ended == Some(event.type_) {
+            let _ = self.grab_keys();
+            let _ = self.grab_buttons();
+            return;
+        }
+
         if event.type_ == atoms.net_current_desktop {
             if let Some(index) = event.data.as_data32().first() {
                 self.switch_workspace(*index as usize);
