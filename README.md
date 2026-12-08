@@ -21,10 +21,12 @@ composites takes all three away. This one draws only its own windows.
 bar and decorations are rasterised at that scale. Same property the patched GTK
 and Qt builds read, so the desktop chrome and the applications agree.
 
-**The visual direction is a compact MeeGo/Metro hybrid.** Flat surfaces,
-generous item spacing, rounded hover pills, a dense edge bar and an
-icon-forward launcher are deliberate. Launcher icons are optional so the same
-layout can stay purely typographic.
+**The visual direction is a compact Maemo/MeeGo hybrid, with Metro's
+discipline.** Flat surfaces, generous item spacing, rounded hover pills, a dense
+edge bar and an icon-forward launcher are deliberate. The squircle geometry,
+inner rim light and bar-attached popups take cues from Nokia N9/Maemo and MeeGo
+Harmattan launcher artwork. Launcher icons are optional so the same layout can
+stay purely typographic.
 
 **The desktop chrome is resolution-independent.** Theme SVGs and text are
 rasterised at the output's target scale. Application icons may be SVG, PNG or
