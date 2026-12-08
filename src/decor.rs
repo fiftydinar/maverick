@@ -207,6 +207,17 @@ pub fn draw_frame(
         && let Some(background) = theme.image("title", width, strip_height)
     {
         blit(&mut canvas, &background, 0, 0, theme.background_opacity);
+        if focused {
+            crate::theme::paint_vertical_gradient(
+                &mut canvas,
+                0.0,
+                0.0,
+                f32::from(width),
+                f32::from(strip_height),
+                theme.accent.with_alpha(0x18),
+                theme.accent.with_alpha(0x04),
+            );
+        }
     }
 
     // Pin on the far left; the other buttons stay right-to-left on the right.
@@ -324,6 +335,11 @@ pub fn draw_frame(
         draw_click_flash(&mut canvas, (x, y), scale, progress, theme.accent);
     }
 
+    let (outline_top, outline_bottom) = if focused {
+        (theme.outline_top_focused(), theme.outline_bottom_focused())
+    } else {
+        (theme.outline_top(), theme.outline_bottom())
+    };
     crate::theme::paint_surface_outline_gradient(
         &mut canvas,
         0.0,
@@ -332,8 +348,8 @@ pub fn draw_frame(
         f32::from(height),
         [radius as f32; 4],
         scale as f32,
-        theme.outline_top(),
-        theme.outline_bottom(),
+        outline_top,
+        outline_bottom,
         crate::theme::OmitEdge::None,
     );
     if let Some(pulse) = pulse {
@@ -388,8 +404,8 @@ pub fn draw_frame(
         metrics.side,
         metrics.bottom,
         radius,
-        theme.outline_top().over(theme.bar_background),
-        theme.outline_bottom().over(theme.bar_background),
+        outline_top.over(theme.bar_background),
+        outline_bottom.over(theme.bar_background),
         pulse,
         theme.accent,
         theme.bar_background,

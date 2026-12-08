@@ -1270,6 +1270,21 @@ impl Wm {
         self.x11.flush();
     }
 
+    fn start_focus_pulse(&mut self, window: Window) {
+        if !self.clients.iter().any(|client| client.window == window) {
+            return;
+        }
+        self.window_pulses.retain(|pulse| pulse.window != window);
+        self.window_pulses.push(WindowPulse {
+            window,
+            started: Instant::now(),
+            duration: Duration::from_millis(140),
+            maximize: false,
+        });
+        self.redraw_decoration(window);
+        self.x11.flush();
+    }
+
     /// Ask a client to close, but let the frame pulse finish first. Clients
     /// that disappear on their own still vanish immediately; this only shapes
     /// the WM-initiated close path.
@@ -1471,7 +1486,11 @@ impl Wm {
         if let Some(previous) = previous {
             self.redraw_decoration(previous);
         }
-        self.redraw_decoration(window);
+        if previous != Some(window) {
+            self.start_focus_pulse(window);
+        } else {
+            self.redraw_decoration(window);
+        }
 
         let _ = self
             .x11
@@ -3141,7 +3160,7 @@ impl Wm {
 
         for bar in &mut bars {
             if bar.output_index() == output_index {
-                bar.toggle_launcher(&self.x11);
+                bar.toggle_launcher(&self.x11, &self.config);
                 if let Err(err) = bar.paint(self) {
                     failure = Some(err);
                 }

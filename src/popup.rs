@@ -19,7 +19,7 @@ use crate::appmenu::{MenuEntry, MenuTarget};
 use crate::text::TextEngine;
 use crate::theme::{Raster, Theme};
 use crate::x11::X11;
-use maverick_ui::shape::{Corners, attached_radius, squircle_window};
+use maverick_ui::shape::{Corners, squircle_window};
 
 /// Row height, in logical pixels.
 const ROW: f64 = 27.0;
@@ -83,6 +83,7 @@ struct Level {
 pub struct Popup {
     levels: Vec<Level>,
     scale: f64,
+    radius: u16,
     flash: Option<(Window, (i32, i32), std::time::Instant)>,
     close_at: Option<std::time::Instant>,
     /// Level the keyboard is navigating.
@@ -103,6 +104,7 @@ impl Popup {
         scale: f64,
         attached_to_bar: bool,
         centered: bool,
+        radius: u16,
     ) -> Result<Self> {
         // A context menu can be anchored anywhere, including the bottom of the
         // screen. Keep its first level inside the output instead of running off
@@ -118,7 +120,6 @@ impl Popup {
             .min(i32::from(x11.height) - i32::from(height))
             .max(0);
         let anchor = (x as i16, y as i16);
-        let radius = attached_radius(width, height, scale);
         let corners = if attached_to_bar {
             Corners::top_square_bottom(radius)
         } else {
@@ -131,6 +132,7 @@ impl Popup {
         Ok(Self {
             levels: vec![level],
             scale,
+            radius,
             flash: None,
             close_at: None,
             active_level: 0,
@@ -220,8 +222,7 @@ impl Popup {
                 self.levels[level_index].geometry,
                 anchor,
                 width,
-                height,
-                self.scale,
+                self.radius,
             );
             let level = level_at(
                 x11,
@@ -326,8 +327,7 @@ impl Popup {
                 self.levels[level_index].geometry,
                 anchor,
                 width,
-                height,
-                self.scale,
+                self.radius,
             );
             let level = level_at(
                 x11,
@@ -602,10 +602,8 @@ fn submenu_corners(
     parent: (i16, i16, u16, u16),
     anchor: (i16, i16),
     width: u16,
-    height: u16,
-    scale: f64,
+    radius: u16,
 ) -> Corners {
-    let radius = attached_radius(width, height, scale);
     let parent_left = i32::from(parent.0);
     let parent_right = parent_left + i32::from(parent.2);
     let left = i32::from(anchor.0);

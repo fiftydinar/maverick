@@ -563,7 +563,7 @@ impl Bar {
 
     /// Open or close the launcher. The desktop index is built here, on request,
     /// never in the background.
-    pub fn toggle_launcher(&mut self, x11: &X11) {
+    pub fn toggle_launcher(&mut self, x11: &X11, config: &crate::config::Config) {
         // The launcher, the application menu and the calendar are popups over
         // the same bar; only one may be open.
         self.close_appmenu(x11);
@@ -593,7 +593,13 @@ impl Bar {
         let x = i32::from(x).clamp(0, max_x) as i16;
         let y = i32::from(y).clamp(0, max_y) as i16;
 
-        match Menu::open(x11, (x, y, width, height), self.scale, self.launcher_icons) {
+        match Menu::open(
+            x11,
+            (x, y, width, height),
+            self.scale,
+            popup_radius(config, self.scale),
+            self.launcher_icons,
+        ) {
             Ok(menu) => self.menu = Some(menu),
             Err(err) => tracing::warn!(%err, "cannot open the launcher"),
         }
@@ -606,7 +612,12 @@ impl Bar {
         }
         self.close_launcher(&wm.x11);
 
-        match Calendar::open(&wm.x11, anchor, self.scale) {
+        match Calendar::open(
+            &wm.x11,
+            anchor,
+            self.scale,
+            popup_radius(&wm.config, self.scale),
+        ) {
             Ok(calendar) => {
                 self.calendar = Some(calendar);
                 self.paint_calendar(wm)?;
@@ -920,6 +931,7 @@ impl Bar {
             self.scale,
             true,
             false,
+            popup_radius(&wm.config, self.scale),
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1009,6 +1021,7 @@ impl Bar {
             self.scale,
             true,
             true,
+            popup_radius(&wm.config, self.scale),
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1097,6 +1110,7 @@ impl Bar {
             anchor,
             placement,
             self.scale,
+            popup_radius(&wm.config, self.scale),
         ) {
             Ok(Some(thumbnails)) => {
                 self.thumbnails = Some(thumbnails);
@@ -1147,6 +1161,7 @@ impl Bar {
             self.scale,
             false,
             false,
+            popup_radius(&wm.config, self.scale),
         ) {
             Ok(popup) => {
                 self.popup = Some(popup);
@@ -1400,6 +1415,7 @@ impl Bar {
                     self.scale,
                     true,
                     false,
+                    popup_radius(&wm.config, self.scale),
                 ) {
                     Ok(popup) => {
                         self.popup = Some(popup);
@@ -1701,7 +1717,7 @@ impl Bar {
 
         match action {
             Some(ClickAction::ToggleLauncher) => {
-                self.toggle_launcher(&wm.x11);
+                self.toggle_launcher(&wm.x11, &wm.config);
             }
             Some(ClickAction::FocusWorkspace(index)) => {
                 wm.focus_workspace(index);
@@ -2251,6 +2267,18 @@ fn output_scale(wm: &Wm, output_index: usize) -> f64 {
 
 fn scaled_height(logical: u16, scale: f64) -> u16 {
     ((f64::from(logical) * scale).round() as u16).max(8)
+}
+
+/// Popups use the same corner radius as window decorations, so the calendar,
+/// launcher and submenus feel like part of the same surface language.
+fn popup_radius(config: &crate::config::Config, scale: f64) -> u16 {
+    let logical = config.decorations.corner_radius;
+    let radius = if logical == 0 {
+        9.0 * scale
+    } else {
+        f64::from(logical) * scale
+    };
+    radius.round().max(1.0) as u16
 }
 
 /// Geometry of a bar on one edge of an output.
@@ -3822,6 +3850,7 @@ struct Calendar {
     year: i32,
     month: u32,
     scale: f64,
+    radius: u16,
     hover_button: Option<usize>,
     flash: Option<(i32, i32, Instant)>,
     canvas: Option<Raster>,
@@ -3829,7 +3858,7 @@ struct Calendar {
 }
 
 impl Calendar {
-    fn open(x11: &X11, anchor: (i16, i16), scale: f64) -> Result<Self> {
+    fn open(x11: &X11, anchor: (i16, i16), scale: f64, radius: u16) -> Result<Self> {
         let width = ((7.0 * 36.0 + 20.0) * scale).round().max(1.0) as u16;
         let height = ((34.0 + 24.0 + 6.0 * 28.0 + 14.0) * scale).round().max(1.0) as u16;
 
@@ -3862,7 +3891,6 @@ impl Calendar {
 
         x11.set_string(window, x11.atoms.net_wm_name, "maverick calendar")?;
         x11.conn.map_window(window)?;
-        let radius = maverick_ui::shape::attached_radius(width, height, scale);
         if let Err(err) = maverick_ui::shape::squircle_window(
             &x11.conn,
             window,
@@ -3881,6 +3909,7 @@ impl Calendar {
             year: now.tm_year + 1900,
             month: (now.tm_mon + 1).max(1) as u32,
             scale,
+            radius,
             hover_button: None,
             flash: None,
             canvas: None,
@@ -4180,7 +4209,7 @@ impl Calendar {
             }
         }
 
-        let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
+        let radius = f32::from(self.radius);
         crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
@@ -4249,6 +4278,7 @@ impl ThumbPopup {
         anchor: (i16, i16),
         placement: ThumbPlacement,
         scale: f64,
+        radius: u16,
     ) -> Result<Option<Self>> {
         let thumb_w = (150.0 * scale).round().max(24.0) as u32;
         let thumb_h = (90.0 * scale).round().max(18.0) as u32;
@@ -4342,7 +4372,6 @@ impl ThumbPopup {
                 ),
         )?;
         x11.set_string(window, x11.atoms.net_wm_name, "maverick thumbnails")?;
-        let radius = maverick_ui::shape::attached_radius(width, height, scale);
         let corners = match placement {
             ThumbPlacement::Below => maverick_ui::shape::Corners::top_square_bottom(radius),
             ThumbPlacement::Above => maverick_ui::shape::Corners::bottom_square_top(radius),
@@ -4525,6 +4554,7 @@ struct Menu {
     selected: Option<usize>,
     query: String,
     scale: f64,
+    radius: u16,
     show_icons: bool,
     /// Icons are loaded lazily for visible rows and cached for this menu.
     icons: crate::icons::IconCache,
@@ -4549,6 +4579,7 @@ impl Menu {
         x11: &X11,
         geometry: (i16, i16, u16, u16),
         scale: f64,
+        radius: u16,
         show_icons: bool,
     ) -> Result<Self> {
         let (x, y, width, height) = geometry;
@@ -4576,7 +4607,6 @@ impl Menu {
         x11.set_cardinals(window, x11.atoms.maverick_launcher, &[1])?;
         x11.set_string(window, x11.atoms.net_wm_name, "maverick launcher")?;
         x11.conn.map_window(window)?;
-        let radius = maverick_ui::shape::attached_radius(width, height, scale);
         if let Err(err) = maverick_ui::shape::squircle_window(
             &x11.conn,
             window,
@@ -4604,6 +4634,7 @@ impl Menu {
             selected: None,
             query: String::new(),
             scale,
+            radius,
             show_icons,
             icons: crate::icons::IconCache::new(),
             geometry,
@@ -4755,9 +4786,7 @@ impl Menu {
     fn alphabet_track(&self) -> (i32, i32) {
         let height = i32::from(self.geometry.3);
         let track_y = self.list_top() + (4.0 * self.scale) as i32;
-        let corner =
-            maverick_ui::shape::attached_radius(self.geometry.2, self.geometry.3, self.scale)
-                as i32;
+        let corner = i32::from(self.radius);
         let bottom = corner.max((4.0 * self.scale) as i32);
         let track_height = height - track_y - bottom;
         (track_y, track_height)
@@ -5239,7 +5268,7 @@ impl Menu {
             }
         }
 
-        let radius = maverick_ui::shape::attached_radius(width, height, self.scale) as f32;
+        let radius = f32::from(self.radius);
         crate::theme::paint_surface_outline_gradient(
             &mut canvas,
             0.0,
@@ -5371,6 +5400,7 @@ mod tests {
             year: 2026,
             month: 1,
             scale: 1.0,
+            radius: 12,
             hover_button: None,
             flash: None,
             canvas: None,
@@ -5393,6 +5423,7 @@ mod tests {
             year: 2026,
             month: 1,
             scale: 1.0,
+            radius: 12,
             hover_button: None,
             flash: None,
             canvas: None,

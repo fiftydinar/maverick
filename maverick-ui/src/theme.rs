@@ -383,6 +383,14 @@ impl Theme {
         self.bar_foreground.with_alpha(0x28)
     }
 
+    pub fn outline_top_focused(&self) -> Rgba {
+        self.accent.with_alpha(0x70)
+    }
+
+    pub fn outline_bottom_focused(&self) -> Rgba {
+        self.accent.with_alpha(0x38)
+    }
+
     /// Whether the selected theme ships this SVG asset. Callers that have a
     /// built-in vector fallback can use this to tell "no asset" from the
     /// fallback shape `image` would otherwise return.
@@ -717,6 +725,46 @@ pub enum OmitEdge {
     Right,
     Bottom,
     Left,
+}
+
+/// Fill a rectangle with a vertical colour gradient. Used for the subtle
+/// accent tint on a focused title bar.
+pub fn paint_vertical_gradient(
+    canvas: &mut Raster,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    top: Rgba,
+    bottom: Rgba,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some(shader) = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(x, y),
+        tiny_skia::Point::from_xy(x, y + height),
+        vec![
+            tiny_skia::GradientStop::new(0.0, top.to_tiny()),
+            tiny_skia::GradientStop::new(1.0, bottom.to_tiny()),
+        ],
+        tiny_skia::SpreadMode::Pad,
+        tiny_skia::Transform::identity(),
+    ) else {
+        return;
+    };
+    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, width, height) else {
+        return;
+    };
+    let Some(mut pixmap) = canvas.pixmap() else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader,
+        anti_alias: true,
+        ..Default::default()
+    };
+    pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
 }
 
 /// Outline a window surface with the same per-corner squircle contour as its
