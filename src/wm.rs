@@ -925,6 +925,11 @@ impl Wm {
             ),
         )?;
 
+        // Position the still-unmapped frame before it becomes visible, so a
+        // new window never flashes at the client's (0,0) origin before smart
+        // placement moves it.
+        self.place_new(&mut client);
+
         // Reparent first, while the client is still unmapped: reparenting a
         // mapped window emits an UnmapNotify for it, which reads exactly like
         // the client withdrawing and would make the WM undo its own work.
@@ -954,8 +959,6 @@ impl Wm {
             Ok(()) => tracing::debug!(window = client.window, "WM_STATE written"),
             Err(err) => tracing::warn!(window = client.window, %err, "cannot write WM_STATE"),
         }
-
-        self.place_new(&mut client);
 
         let window_id = client.window;
         self.clients.push(client);
@@ -1025,16 +1028,148 @@ impl Wm {
             return;
         }
 
-        let work_area = self.work_area_for(client.x, client.y);
+        // Toolkit defaults (and Wine/Electron launchers) frequently set an
+        // initial position even when the user did not choose one. Respect only
+        // an explicit USPosition, and still ignore its 0,0 default.
+        let positioned = client.hints.user_position && (client.x != 0 || client.y != 0);
+        if !positioned && self.workspaces[self.current_workspace].mode == LayoutMode::Stacking {
+            let frame_rect = |existing: &Client| {
+                let existing_metrics = self.metrics().scaled(existing.decoration_scale);
+                let (width, height) = existing_metrics.frame_size(existing.width, existing.height);
+                Rect {
+                    x: existing.x,
+                    y: existing.y,
+                    width,
+                    height,
+                }
+            };
 
-        // Cascade windows that do not ask for a position, so new windows do not
-        // land exactly on top of each other.
-        if client.x == 0 && client.y == 0 {
-            let step = self.config.layouts.stacking.cascade_step.max(1);
-            let offset = ((client.stack % 12) as i16) * step;
+            let parent_window = client.transient_for.or_else(|| {
+                (client.kind == Kind::Dialog)
+                    .then_some(self.focus)
+                    .flatten()
+            });
+            let parent = parent_window
+                .and_then(|window| self.clients.iter().find(|c| c.window == window))
+                .filter(|parent| {
+                    !parent.hidden
+                        && parent.workspace == self.current_workspace
+                        && parent.kind != Kind::Dock
+                        && parent.kind != Kind::Desktop
+                })
+                .map(|parent| {
+                    let rect = frame_rect(parent);
+                    (rect, self.work_area_for(parent.x, parent.y))
+                });
 
-            client.x = work_area.x + self.config.general.outer_gap as i16 + offset;
-            client.y = work_area.y + self.config.general.outer_gap as i16 + offset;
+            let (work_area, center_x, center_y, avoid) = if let Some((parent, work_area)) = parent {
+                // Dialogs and other transients belong to their parent, not to
+                // an arbitrary free slot in the work area.
+                let x =
+                    i32::from(parent.x) + (i32::from(parent.width) - i32::from(frame_width)) / 2;
+                let y =
+                    i32::from(parent.y) + (i32::from(parent.height) - i32::from(frame_height)) / 2;
+                (work_area, x, y, Vec::new())
+            } else {
+                let output_index = self.focused_output_index();
+                let output = self.outputs.get(output_index);
+                let (probe_x, probe_y) = output
+                    .map(|output| {
+                        (
+                            output.x + (output.width / 2) as i16,
+                            output.y + (output.height / 2) as i16,
+                        )
+                    })
+                    .unwrap_or((0, 0));
+                let work_area = self.work_area_for(probe_x, probe_y);
+                let center_x = i32::from(work_area.x)
+                    + (i32::from(work_area.width) - i32::from(frame_width)) / 2;
+                let center_y = i32::from(work_area.y)
+                    + ((i32::from(work_area.height) - i32::from(frame_height)) as f32 * 0.46)
+                        as i32;
+                let avoid = self
+                    .clients
+                    .iter()
+                    .filter(|existing| {
+                        existing.workspace == self.current_workspace
+                            && !existing.hidden
+                            && existing.kind != Kind::Dock
+                            && existing.kind != Kind::Desktop
+                    })
+                    .map(|existing| (frame_rect(existing), self.focus == Some(existing.window)))
+                    .collect();
+                (work_area, center_x, center_y, avoid)
+            };
+
+            let gap = i32::from(self.config.general.outer_gap);
+            let step = i32::from(self.config.layouts.stacking.cascade_step.max(1));
+            let mut xs = vec![
+                center_x,
+                center_x + step,
+                center_x - step,
+                i32::from(work_area.x) + gap,
+                work_area.right() - i32::from(frame_width) - gap,
+            ];
+            let mut ys = vec![
+                center_y,
+                center_y + step,
+                center_y - step,
+                i32::from(work_area.y) + gap,
+                work_area.bottom() - i32::from(frame_height) - gap,
+            ];
+            for (existing, _) in &avoid {
+                xs.push(i32::from(existing.x));
+                xs.push(existing.right() + gap);
+                xs.push(i32::from(existing.x) - i32::from(frame_width) - gap);
+                ys.push(i32::from(existing.y));
+                ys.push(existing.bottom() + gap);
+                ys.push(i32::from(existing.y) - i32::from(frame_height) - gap);
+            }
+
+            let mut best_zero: Option<(Rect, i64)> = None;
+            let mut best_fallback: Option<(Rect, i64, i64)> = None;
+            for &x in &xs {
+                for &y in &ys {
+                    let candidate = clamp_placement(
+                        Rect {
+                            x: x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            y: y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            width: frame_width,
+                            height: frame_height,
+                        },
+                        work_area,
+                        gap,
+                    );
+                    let dx = i64::from(candidate.x) - i64::from(center_x);
+                    let dy = i64::from(candidate.y) - i64::from(center_y);
+                    let distance = dx * dx + dy * dy;
+                    let mut score = 0i64;
+                    for (existing, focused) in &avoid {
+                        let overlap = overlap_area(candidate, *existing, gap);
+                        if overlap > 0 {
+                            score += overlap * if *focused { 3 } else { 1 };
+                        }
+                    }
+                    if score == 0
+                        && best_zero.is_none_or(|(_, best_distance)| distance < best_distance)
+                    {
+                        best_zero = Some((candidate, distance));
+                    } else if score > 0
+                        && best_fallback.is_none_or(|(_, best_score, best_distance)| {
+                            score < best_score || (score == best_score && distance < best_distance)
+                        })
+                    {
+                        best_fallback = Some((candidate, score, distance));
+                    }
+                }
+            }
+
+            if let Some((rect, _)) = best_zero
+                .or_else(|| best_fallback.map(|(rect, score, distance)| (rect, score + distance)))
+            {
+                client.x = rect.x;
+                client.y = rect.y;
+            }
         }
 
         let outer = client.outer();
@@ -4451,6 +4586,30 @@ fn keysym_from_name(name: &str) -> Option<u32> {
     };
 
     Some(keysym)
+}
+
+fn overlap_area(a: Rect, b: Rect, gap: i32) -> i64 {
+    let ax0 = i32::from(a.x) - gap;
+    let ay0 = i32::from(a.y) - gap;
+    let ax1 = i32::from(a.x) + i32::from(a.width) + gap;
+    let ay1 = i32::from(a.y) + i32::from(a.height) + gap;
+    let bx0 = i32::from(b.x);
+    let by0 = i32::from(b.y);
+    let bx1 = i32::from(b.x) + i32::from(b.width);
+    let by1 = i32::from(b.y) + i32::from(b.height);
+    let width = (ax1.min(bx1) - ax0.max(bx0)).max(0);
+    let height = (ay1.min(by1) - ay0.max(by0)).max(0);
+    i64::from(width) * i64::from(height)
+}
+
+fn clamp_placement(mut rect: Rect, work: Rect, gap: i32) -> Rect {
+    let min_x = i32::from(work.x) + gap;
+    let min_y = i32::from(work.y) + gap;
+    let max_x = work.right() - i32::from(rect.width) - gap;
+    let max_y = work.bottom() - i32::from(rect.height) - gap;
+    rect.x = i32::from(rect.x).clamp(min_x, max_x.max(min_x)) as i16;
+    rect.y = i32::from(rect.y).clamp(min_y, max_y.max(min_y)) as i16;
+    rect
 }
 
 #[cfg(test)]

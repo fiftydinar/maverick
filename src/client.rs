@@ -50,6 +50,9 @@ pub struct SizeHints {
     pub height_inc: u32,
     pub base_width: u32,
     pub base_height: u32,
+    /// `USPosition` from `WM_NORMAL_HINTS`: the user (usually a session
+    /// restore) chose this position, rather than the toolkit defaulting it.
+    pub user_position: bool,
 }
 
 impl Default for SizeHints {
@@ -63,6 +66,7 @@ impl Default for SizeHints {
             height_inc: 0,
             base_width: 0,
             base_height: 0,
+            user_position: false,
         }
     }
 }
@@ -276,7 +280,10 @@ fn read_size_hints(x11: &X11, window: Window) -> SizeHints {
     const PBASE_SIZE: u32 = 1 << 8;
 
     let flags = values[0];
-    let mut hints = SizeHints::default();
+    let mut hints = SizeHints {
+        user_position: flags & 1 != 0,
+        ..SizeHints::default()
+    };
 
     if flags & PMIN_SIZE != 0 {
         hints.min_width = values[5].max(1);
