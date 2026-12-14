@@ -362,7 +362,7 @@ impl DockEntry {
 pub struct KeyBinding {
     /// For example `super+Return` or `super+shift+q`.
     pub keys: String,
-    /// For example `spawn:foot`, `close`, `layout:tiling`, `workspace:2`.
+    /// For example `spawn:reliabilitty`, `close`, `layout:tiling`, `workspace:2`.
     pub action: String,
 }
 
@@ -604,7 +604,7 @@ pub fn default_keys(mod_key: ModKey) -> Vec<KeyBinding> {
     };
 
     // Launching and the session.
-    push("Return", "spawn:foot");
+    push("Return", "spawn:reliabilitty");
     push("d", "launcher");
     push("q", "close");
     push(&format!("{secondary}+l"), "spawn:maverick-lockscreen");

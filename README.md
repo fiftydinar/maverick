@@ -168,7 +168,7 @@ The tiling keys follow the i3 configuration they were modelled on.
 
 | keys | action |
 |---|---|
-| `super+Return` | spawn `foot` |
+| `super+Return` | spawn `reliabilitty` |
 | `super+d` | launcher |
 | `super+q` | close focused window |
 | `super+alt+l` | lock the screen |

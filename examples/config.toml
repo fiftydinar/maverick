@@ -220,7 +220,7 @@ disabled = []
 # the same bindings with `general.mod_key` as the modifier.
 [[keys]]
 keys = "super+Return"
-action = "spawn:foot"
+action = "spawn:reliabilitty"
 
 [[keys]]
 keys = "super+d"
