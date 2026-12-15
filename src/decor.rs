@@ -365,6 +365,44 @@ pub fn draw_frame(
             );
         }
     }
+    // Close the inner rim under the title strip. It is painted into the title
+    // canvas rather than uploaded separately, so the damage diff keeps it when
+    // hover or click-flash animations update the strip later.
+    let outline_thickness = (theme.metrics.frame.outline_width * scale).round().max(1.0) as u16;
+    let side_band = metrics.side.min(width / 2);
+    let side_inner = outline_thickness.min(side_band);
+    let top_inner = outline_thickness.min(strip);
+    let inner_left = if side_band > 0 {
+        side_band.saturating_sub(side_inner)
+    } else {
+        0
+    };
+    let inner_right = if side_band > 0 {
+        width
+            .saturating_sub(side_band)
+            .saturating_add(side_inner)
+    } else {
+        width
+    };
+    if inner_right > inner_left && top_inner > 0 {
+        let top_colour = outline_top.over(theme.bar_background);
+        let bottom_colour = outline_bottom.over(theme.bar_background);
+        for offset in 0..top_inner {
+            let y = strip - top_inner + offset;
+            let fraction = if height > 1 {
+                f32::from(y) / f32::from(height - 1)
+            } else {
+                0.0
+            };
+            let colour = top_colour.mix(bottom_colour, fraction);
+            let pixel = [colour.r, colour.g, colour.b, 0xff];
+            for x in inner_left..inner_right {
+                let at = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
+                canvas.data[at..at + 4].copy_from_slice(&pixel);
+            }
+        }
+    }
+
     let depth = x11.frame_depth();
     let previous = cache.strip.take();
     upload_raster_diff(x11, frame, depth, previous.as_ref(), &canvas)?;
@@ -847,20 +885,99 @@ fn paint_frame_edges(
             }
         } else {
             let fade = (1.0 - progress).powf(frame_metrics.pulse_fade_exponent as f32);
-            let width = frame_metrics.edge_pulse_width_from
+            let width = (frame_metrics.edge_pulse_width_from
                 + (frame_metrics.edge_pulse_width_to - frame_metrics.edge_pulse_width_from)
-                    * f64::from(fade);
-            let band = (width * scale).round().max(1.0) as u16;
-            let pulse_colour = ring
-                .with_alpha((f32::from(ring.a) * fade) as u8)
-                .over(background);
-            let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
-            let band = band.min(side_band).min(bottom_band).max(1);
-            for offset in 1..band {
+                    * f64::from(fade))
+                * scale;
+            // Fade the edge ring over its whole lifetime instead of dropping
+            // it abruptly when the rounded band width steps down to one. The
+            // inner pixel keeps the fading alpha, and the extra pixels beyond
+            // it fade in and out with fractional coverage as the width grows.
+            let max_offset = side_band.min(bottom_band).saturating_sub(1);
+            for offset in 1..=max_offset {
+                let coverage = (width as f32 - f32::from(offset - 1)).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    break;
+                }
+                let alpha = (f32::from(ring.a) * fade * coverage)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let pulse_colour = ring.with_alpha(alpha).over(background);
+                let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
                 paint_column(offset, side_height, pixel)?;
                 paint_row(offset, pixel)?;
             }
         }
+    }
+
+    // An inner rim along the client edge keeps the frame readable when the
+    // client's background is close to the frame's own colour: the outer rim
+    // separates the frame from the desktop, this line separates it from the
+    // application. It uses the same accent/neutral outline as the outer rim.
+    let side_inner = outline_thickness.min(side_band);
+    let bottom_inner = outline_thickness.min(bottom_band);
+    if side_band > 0 && side_inner > 0 {
+        let length = side_height.saturating_sub(bottom_band);
+        if length > 0 {
+            let t = usize::from(side_inner);
+            let mut column = vec![0u8; t * usize::from(length) * 4];
+            for row in 0..usize::from(length) {
+                let y = usize::from(strip) + row;
+                let fraction = if height > 1 {
+                    y as f32 / f32::from(height - 1)
+                } else {
+                    0.0
+                };
+                let colour = outline_top.mix(outline_bottom, fraction);
+                let pixel = [colour.r, colour.g, colour.b, 0xff];
+                for offset in 0..t {
+                    let at = (row * t + offset) * 4;
+                    column[at..at + 4].copy_from_slice(&pixel);
+                }
+            }
+            x11.put_rgba_region(
+                frame,
+                depth,
+                ((side_band - side_inner) as i16, strip as i16),
+                side_inner,
+                length,
+                &column,
+            )?;
+            x11.put_rgba_region(
+                frame,
+                depth,
+                ((width - side_band) as i16, strip as i16),
+                side_inner,
+                length,
+                &column,
+            )?;
+        }
+    }
+    let inner_left = if side_band > 0 {
+        side_band.saturating_sub(side_inner)
+    } else {
+        0
+    };
+    let inner_right = if side_band > 0 {
+        width.saturating_sub(side_band).saturating_add(side_inner)
+    } else {
+        width
+    };
+    let inner_row_width = inner_right.saturating_sub(inner_left);
+    if inner_row_width > 0 && bottom_band > 0 && bottom_inner > 0 {
+        let mut rows =
+            Vec::with_capacity(usize::from(inner_row_width) * usize::from(bottom_inner) * 4);
+        for _ in 0..usize::from(inner_row_width) * usize::from(bottom_inner) {
+            rows.extend_from_slice(&outline_bottom_pixel);
+        }
+        x11.put_rgba_region(
+            frame,
+            depth,
+            (inner_left as i16, (height - bottom_band) as i16),
+            inner_row_width,
+            bottom_inner,
+            &rows,
+        )?;
     }
     Ok(())
 }

@@ -3811,23 +3811,29 @@ impl Wm {
                     }
                 }
 
-                if let Some(client) = self
+                if let Some(index) = self
                     .clients
                     .iter()
-                    .find(|client| client.frame == Some(event.window))
+                    .position(|client| client.frame == Some(event.window))
                 {
+                    let window = self.clients[index].window;
+                    // Expose means the server has dropped the frame's pixels:
+                    // the cached title baseline and static edge key must not
+                    // make the next paint a no-op, or the rims stay missing.
+                    self.clients[index].decor.strip = None;
+                    self.clients[index].decor.edge_key = None;
+
                     // While the user is resizing, the decoration is redrawn
                     // once on release; repainting it on every Expose is what
                     // made the drag lag behind the pointer.
                     if self
                         .drag
                         .as_ref()
-                        .is_some_and(|drag| drag.window == client.window)
+                        .is_some_and(|drag| drag.window == window)
                     {
                         return Ok(());
                     }
 
-                    let window = client.window;
                     self.redraw_decoration(window);
                 }
             }
@@ -5168,6 +5174,10 @@ impl Wm {
         if tiled {
             self.arrange_current();
         }
+        // A move drag can expose parts of the frame without a later geometry
+        // change. Repaint it now; the paint path is cached, so this is a no-op
+        // when nothing was exposed.
+        self.redraw_decoration(window);
     }
 
     /// Take the pointer grab and begin a move or resize.
