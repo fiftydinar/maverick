@@ -885,27 +885,67 @@ fn paint_frame_edges(
             }
         } else {
             let fade = (1.0 - progress).powf(frame_metrics.pulse_fade_exponent as f32);
-            let width = (frame_metrics.edge_pulse_width_from
+            let stroke = (frame_metrics.edge_pulse_width_from
                 + (frame_metrics.edge_pulse_width_to - frame_metrics.edge_pulse_width_from)
                     * f64::from(fade))
                 * scale;
             // Fade the edge ring over its whole lifetime instead of dropping
             // it abruptly when the rounded band width steps down to one. The
-            // inner pixel keeps the fading alpha, and the extra pixels beyond
-            // it fade in and out with fractional coverage as the width grows.
-            let max_offset = side_band.min(bottom_band).saturating_sub(1);
-            for offset in 1..=max_offset {
-                let coverage = (width as f32 - f32::from(offset - 1)).clamp(0.0, 1.0);
+            // layers start at the outer edge, matching the title strip's
+            // outline stroke, and fade with fractional coverage as the width
+            // shrinks so the two sides animate at the same thickness.
+            let max_offset = side_band.min(bottom_band);
+            for offset in 0..max_offset {
+                let coverage = (stroke as f32 - f32::from(offset)).clamp(0.0, 1.0);
                 if coverage <= 0.0 {
                     break;
                 }
                 let alpha = (f32::from(ring.a) * fade * coverage)
                     .round()
                     .clamp(0.0, 255.0) as u8;
-                let pulse_colour = ring.with_alpha(alpha).over(background);
-                let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
-                paint_column(offset, side_height, pixel)?;
-                paint_row(offset, pixel)?;
+                if offset < outline_thickness {
+                    let mut column = vec![0u8; usize::from(side_height) * 4];
+                    for row in 0..usize::from(side_height) {
+                        let y = usize::from(strip) + row;
+                        let fraction = if height > 1 {
+                            y as f32 / f32::from(height - 1)
+                        } else {
+                            0.0
+                        };
+                        let base = outline_top.mix(outline_bottom, fraction);
+                        let colour = ring.with_alpha(alpha).over(base);
+                        let at = row * 4;
+                        column[at] = colour.r;
+                        column[at + 1] = colour.g;
+                        column[at + 2] = colour.b;
+                        column[at + 3] = 0xff;
+                    }
+                    if side_height > 0 && !(offset * 2 >= width) {
+                        x11.put_rgba_region(
+                            frame,
+                            depth,
+                            (offset as i16, strip as i16),
+                            1,
+                            side_height,
+                            &column,
+                        )?;
+                        x11.put_rgba_region(
+                            frame,
+                            depth,
+                            ((width - 1 - offset) as i16, strip as i16),
+                            1,
+                            side_height,
+                            &column,
+                        )?;
+                    }
+                    let colour = ring.with_alpha(alpha).over(outline_bottom);
+                    paint_row(offset, [colour.r, colour.g, colour.b, 0xff])?;
+                } else {
+                    let pulse_colour = ring.with_alpha(alpha).over(background);
+                    let pixel = [pulse_colour.r, pulse_colour.g, pulse_colour.b, 0xff];
+                    paint_column(offset, side_height, pixel)?;
+                    paint_row(offset, pixel)?;
+                }
             }
         }
     }

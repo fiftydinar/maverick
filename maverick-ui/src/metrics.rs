@@ -423,7 +423,7 @@ metrics_group! {
         /// bottom bands.
         edge_pulse_width_from: f64 = 1.0,
         /// Width at the end of the edge ring.
-        edge_pulse_width_to: f64 = 2.0,
+        edge_pulse_width_to: f64 = 3.0,
         /// Opacity of the title-bar button glyphs when the window is not
         /// focused.
         unfocused_button_opacity: f64 = 0.55,
