@@ -101,7 +101,8 @@ This is the only test that runs the real binary as a window manager. It proves,
 in order:
 
 - Xvfb starts and `maverick` takes `_NET_SUPPORTING_WM_CHECK`.
-- `_NET_SUPPORTED` advertises the atoms a panel or taskbar needs.
+- `_NET_SUPPORTED` advertises the atoms a panel or taskbar needs, including
+  `_NET_WM_DESKTOP`, and `_NET_DESKTOP_VIEWPORT` is populated.
 - The bar and dock windows exist.
 - **The bar has painted pixels.** A mapped but entirely black bar is a failure;
   this catches a stale damage baseline after the dock covers the bar at
@@ -110,7 +111,8 @@ in order:
 - The work area meets the dock edge when a separate dock is used.
 - `xclock` is reparented into a frame, has `WM_STATE Normal`, and publishes
   `_NET_FRAME_EXTENTS` in the correct order.
-- `_NET_CLIENT_LIST` contains the client.
+- `_NET_CLIENT_LIST` contains the client and its `_NET_WM_DESKTOP` is 0, which
+  is what an external tasklist and pager read to place it on a workspace.
 - There is one bar and one dock per connected output.
 - The WM survives client management.
 - With `MAVERICK_NO_SHM=1`, the same bar pixel check passes through the

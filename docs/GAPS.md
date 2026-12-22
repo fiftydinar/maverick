@@ -282,3 +282,11 @@ background without changing the WM's `[wallpaper]`.
 * A module measures in device pixels and holds no reference back into the WM.
   Everything it reads arrives through one context struct, which is what keeps
   enabling or reordering modules from being a code change.
+* Global key shortcuts are passive grabs (`XGrabKey`) on the root, so only one
+  client can own a combination. XFCE's settings daemon also grabs its
+  `xfce4-keyboard-shortcuts` commands; when a maverick binding (or a daemon's
+  shortcut) collides with an existing grab, the second client gets `BadAccess`.
+  maverick now logs the failed binding instead of silently keeping one that can
+  never fire. The defaults still follow the i3 reference (`super+r` cycles the
+  layout), so an XFCE `Super+r` application shortcut is a user-visible conflict;
+  remove or rebind one of the two.

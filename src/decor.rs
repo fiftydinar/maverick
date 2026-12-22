@@ -378,9 +378,7 @@ pub fn draw_frame(
         0
     };
     let inner_right = if side_band > 0 {
-        width
-            .saturating_sub(side_band)
-            .saturating_add(side_inner)
+        width.saturating_sub(side_band).saturating_add(side_inner)
     } else {
         width
     };
@@ -920,7 +918,7 @@ fn paint_frame_edges(
                         column[at + 2] = colour.b;
                         column[at + 3] = 0xff;
                     }
-                    if side_height > 0 && !(offset * 2 >= width) {
+                    if side_height > 0 && offset * 2 < width {
                         x11.put_rgba_region(
                             frame,
                             depth,

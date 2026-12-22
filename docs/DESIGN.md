@@ -288,9 +288,44 @@ wrong index is not a compile error: it quietly reserves space on another edge.
 It is therefore built by one function taking plain numbers, and that function is
 unit-tested.
 
-The work area subtracts the bar's own reservation plus every client strut plus
-the dock's reservation on whichever edge it occupies. Missing the dock's right
-edge would leave maximized windows running underneath it.
+The work area subtracts the bar's own reservation, the dock's reservation on
+whichever edge it occupies, and any client strut. Missing the dock's right edge
+would leave maximized windows running underneath it.
+
+Client struts come from `_NET_WM_STRUT_PARTIAL` (or the legacy
+`_NET_WM_STRUT`), with the panel's own rectangle deciding which output each one
+reserves and the strut value deciding the thickness. A panel on the top of a
+lower monitor publishes a top strut measured from the root edge (`720 + 30`),
+which must not wipe out the upper output, and a top panel spanning one display
+must not shrink its neighbour. The reservation is read when the window maps as
+well as on property changes, because XFCE's panel sets its strut before mapping,
+and it is given back when the window goes away.
+
+### External panels
+
+A panel such as `xfce4-panel` is an ordinary managed client with
+`_NET_WM_WINDOW_TYPE_DOCK`. It has its own rules:
+
+* maverick owns the ICCCM `WM_S<screen>` selection in addition to
+  `SUBSTRUCTURE_REDIRECT`, which is what XFCE's panel and settings daemon wait
+  for before starting.
+* A dock is not framed, not focused on map, not placed or clamped by either
+  layout, and not given an edge resize grip. Its child windows — external panel
+  plugins, launchers and tray icons — are not redirected with
+  `SUBSTRUCTURE_REDIRECT`, because those children belong to the panel.
+* Docks sit above ordinary and floating windows and below fullscreen,
+  always-on-top and menus. Raising a normal window puts the dock layer back on
+  top afterwards.
+* The EWMH workspace properties a tasklist and pager depend on are kept up to
+  date: `_NET_WM_DESKTOP` on every client, `_NET_DESKTOP_VIEWPORT`, desktop
+  names starting at workspace one, `_NET_WM_DESKTOP` client messages,
+  `_NET_ACTIVE_WINDOW` switching workspaces and restoring minimized windows,
+  ICCCM `WM_CHANGE_STATE` minimize requests, and `_NET_SHOWING_DESKTOP`.
+  `_NET_WM_STATE` atoms the WM does not model (such as `_NET_WM_STATE_MODAL` or `_NET_WM_STATE_SHADED`)
+  are preserved when the property is rewritten. Workspace hiding, minimization,
+  scratchpad parking and Show Desktop are tracked separately, so switching
+  workspaces or activating a minimized window does not reveal every other
+  minimized window on that workspace.
 
 Each dock item groups windows by desktop entry or window class. Its running
 indicators form a left-to-right row below the icon even when the dock itself is

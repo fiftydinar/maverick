@@ -111,7 +111,7 @@ echo "   WM check window: $check_window ($name)"
 
 # --- the root advertises what a panel needs ---------------------------------
 supported=$(xprop -root _NET_SUPPORTED 2>/dev/null)
-for atom in _NET_CLIENT_LIST _NET_ACTIVE_WINDOW _NET_WM_STATE _NET_WORKAREA _NET_WM_STRUT_PARTIAL; do
+for atom in _NET_CLIENT_LIST _NET_ACTIVE_WINDOW _NET_WM_DESKTOP _NET_WM_STATE _NET_WORKAREA _NET_WM_STRUT_PARTIAL _NET_DESKTOP_VIEWPORT _NET_SHOWING_DESKTOP; do
     echo "$supported" | grep -q "$atom" || fail "_NET_SUPPORTED is missing $atom"
 done
 echo "   _NET_SUPPORTED advertises the expected atoms"
@@ -144,6 +144,18 @@ work_height=$(echo "$workarea" | awk '{print $4}')
 [ "$work_height" -lt "$screen_height" ] \
     || fail "_NET_WORKAREA height $work_height equals the screen height $screen_height; the bar and dock reserve nothing"
 echo "   work area height $work_height < screen height $screen_height"
+
+viewport=$(xprop -root _NET_DESKTOP_VIEWPORT 2>/dev/null || true)
+echo "$viewport" | grep -q '=' || fail "_NET_DESKTOP_VIEWPORT is not set: $viewport"
+echo "   _NET_DESKTOP_VIEWPORT: ${viewport#*= }"
+
+desktop_names=$(xprop -root _NET_DESKTOP_NAMES 2>/dev/null || true)
+echo "$desktop_names" | grep -q '"one"' \
+    || fail "_NET_DESKTOP_NAMES does not start with 'one': $desktop_names"
+showing_desktop=$(xprop -root _NET_SHOWING_DESKTOP 2>/dev/null || true)
+echo "$showing_desktop" | grep -q '= 0' \
+    || fail "_NET_SHOWING_DESKTOP is not 0: $showing_desktop"
+echo "   desktop names start at 'one'; showing desktop is 0"
 
 # --- the work area ends exactly at the dock edge ----------------------------
 # A bottom dock must meet the work area's bottom, a left dock its left edge.
@@ -228,6 +240,14 @@ client_dec=$(printf '%d' "$client" 2>/dev/null || echo "")
 echo "$client_list" | grep -q "$client_dec" \
     || fail "_NET_CLIENT_LIST does not contain $client ($client_dec): $client_list"
 echo "   _NET_CLIENT_LIST: ${client_list#*= }"
+
+# A tasklist and pager place windows by _NET_WM_DESKTOP. Without it libwnck
+# treats every window as pinned to all workspaces and drops it from the current
+# workspace's tasklist.
+desktop_prop=$(xprop -id "$client" _NET_WM_DESKTOP 2>/dev/null || true)
+echo "$desktop_prop" | grep -q '= 0' \
+    || fail "_NET_WM_DESKTOP is not 0 on the new client: $desktop_prop"
+echo "   _NET_WM_DESKTOP: ${desktop_prop#*= }"
 
 # --- a second output gets its own surfaces --------------------------------
 # Xvfb has no RandR outputs to attach a DPI property to, so this asserts the

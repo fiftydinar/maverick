@@ -330,7 +330,8 @@ file in Xephyr. Without a wallpaper source both keep the theme/menu background.
 | system tray | optional StatusNotifierItem and XEmbed; the SNI host joins an existing shell watcher in nested sessions, reads private icon theme paths, and draws DBusMenu context menus |
 | global menu bar | the focused application's own menus, over `org.gtk.Menus`, optional |
 | resize sync | `_NET_WM_SYNC_REQUEST`, so resizing does not tear |
-| EWMH | client lists, active window, desktops, workarea, struts, fullscreen |
+| EWMH | client lists, active window, desktops and `_NET_WM_DESKTOP`, work area, per-output struts, fullscreen, `_NET_SHOWING_DESKTOP` |
+| external panels | dock windows (XFCE panel): `WM_S0`, struts read on map/change, panel plugins unredirected, panel tasklist/pager/minimize/Show Desktop hooks |
 
 The session test in CI starts Xvfb, runs the WM against it, and asserts that it
 owns the display, maps its surfaces, reserves stride in `_NET_WORKAREA`, and

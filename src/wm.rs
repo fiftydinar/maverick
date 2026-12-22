@@ -29,13 +29,215 @@ use crate::theme::Theme;
 use crate::tiling::{self, Axis, Direction, LayoutKind, Tiling};
 use crate::x11::{Cursors, Output, X11};
 
-/// Reserved space at the edges of an output, from `_NET_WM_STRUT_PARTIAL`.
+/// Reserved space at the edges of the root, from `_NET_WM_STRUT_PARTIAL`.
+///
+/// The partial form carries the span along each edge as well as the thickness.
+/// A panel on one output must not shrink the work area of another output that
+/// its span never touches, so the ranges are kept and applied per output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Struts {
+pub struct Strut {
     pub left: u32,
     pub right: u32,
     pub top: u32,
     pub bottom: u32,
+    pub left_start_y: u32,
+    pub left_end_y: u32,
+    pub right_start_y: u32,
+    pub right_end_y: u32,
+    pub top_start_x: u32,
+    pub top_end_x: u32,
+    pub bottom_start_x: u32,
+    pub bottom_end_x: u32,
+}
+
+impl Strut {
+    fn from_partial(values: &[u32]) -> Option<Self> {
+        if values.len() < 12 {
+            return None;
+        }
+        Some(Self {
+            left: values[0],
+            right: values[1],
+            top: values[2],
+            bottom: values[3],
+            left_start_y: values[4],
+            left_end_y: values[5],
+            right_start_y: values[6],
+            right_end_y: values[7],
+            top_start_x: values[8],
+            top_end_x: values[9],
+            bottom_start_x: values[10],
+            bottom_end_x: values[11],
+        })
+    }
+
+    fn from_legacy(values: &[u32]) -> Option<Self> {
+        if values.len() < 4 {
+            return None;
+        }
+        // The legacy property has no spans: each edge covers the whole
+        // screen dimension.
+        Some(Self {
+            left: values[0],
+            right: values[1],
+            top: values[2],
+            bottom: values[3],
+            left_start_y: 0,
+            left_end_y: u32::MAX,
+            right_start_y: 0,
+            right_end_y: u32::MAX,
+            top_start_x: 0,
+            top_end_x: u32::MAX,
+            bottom_start_x: 0,
+            bottom_end_x: u32::MAX,
+        })
+    }
+
+    /// Has thickness on at least one edge.
+    fn is_active(&self) -> bool {
+        self.left > 0 || self.right > 0 || self.top > 0 || self.bottom > 0
+    }
+
+    /// Reserved `(left, right, top, bottom)` on one output.
+    ///
+    /// Each edge's panel rectangle is intersected with the output rectangle, so
+    /// a top panel spanning the left monitor reserves nothing on the right one.
+    /// The legacy four-value property has no spans and extends over the whole
+    /// screen height/width.
+    fn reserved_for(
+        &self,
+        output: &Output,
+        screen_width: u32,
+        screen_height: u32,
+        panel: Option<Rect>,
+    ) -> (u32, u32, u32, u32) {
+        let ox0 = i64::from(output.x);
+        let oy0 = i64::from(output.y);
+        let ox1 = ox0 + i64::from(output.width);
+        let oy1 = oy0 + i64::from(output.height);
+        let sw = i64::from(screen_width);
+        let sh = i64::from(screen_height);
+
+        let overlap =
+            |a0: i64, a1: i64, b0: i64, b1: i64| -> i64 { (a1.min(b1) - a0.max(b0)).max(0) };
+        let span = |start: u32, end: u32, limit: i64| -> (i64, i64) {
+            let s = i64::from(start).clamp(0, limit);
+            let e = (i64::from(end) + 1).clamp(0, limit).max(s);
+            (s, e)
+        };
+
+        if let Some(panel) = panel {
+            // Use the panel's real rectangle. A strut is measured from the
+            // root edge, so on a vertically stacked monitor a top panel on the
+            // lower output publishes `top = 720 + 30`; taking that thickness
+            // literally would wipe out the upper output. The window's own
+            // rectangle belongs to exactly one output.
+            let px0 = i64::from(panel.x);
+            let py0 = i64::from(panel.y);
+            let px1 = px0 + i64::from(panel.width);
+            let py1 = py0 + i64::from(panel.height);
+            let (ix0, ix1) = (px0.max(ox0), px1.min(ox1));
+            let (iy0, iy1) = (py0.max(oy0), py1.min(oy1));
+            if ix0 >= ix1 || iy0 >= iy1 {
+                return (0, 0, 0, 0);
+            }
+            // The panel rectangle decides which output the reservation
+            // belongs to. Its thickness comes from the strut value, converted
+            // from root-edge coordinates to this output's edge, with the
+            // panel rectangle as a fallback for panels that publish
+            // output-relative values.
+            let edge = |from_strut: i64, from_panel: i64, limit: i64| -> u32 {
+                let thickness = if from_strut > 0 {
+                    from_strut
+                } else {
+                    from_panel.max(0)
+                };
+                thickness.clamp(0, limit) as u32
+            };
+            let left = if self.left > 0 {
+                edge(
+                    i64::from(self.left) - ox0,
+                    ix1 - ox0,
+                    i64::from(output.width),
+                )
+            } else {
+                0
+            };
+            let right = if self.right > 0 {
+                edge(
+                    ox1 - (sw - i64::from(self.right)),
+                    ox1 - ix0,
+                    i64::from(output.width),
+                )
+            } else {
+                0
+            };
+            let top = if self.top > 0 {
+                edge(
+                    i64::from(self.top) - oy0,
+                    iy1 - oy0,
+                    i64::from(output.height),
+                )
+            } else {
+                0
+            };
+            let bottom = if self.bottom > 0 {
+                edge(
+                    oy1 - (sh - i64::from(self.bottom)),
+                    oy1 - iy0,
+                    i64::from(output.height),
+                )
+            } else {
+                0
+            };
+            return (left, right, top, bottom);
+        }
+
+        let (mut left, mut right, mut top, mut bottom) = (0u32, 0u32, 0u32, 0u32);
+
+        if self.left > 0 {
+            let (y0, y1) = span(self.left_start_y, self.left_end_y, sh);
+            let x0 = 0i64;
+            let x1 = i64::from(self.left).min(sw);
+            let w = overlap(x0, x1, ox0, ox1);
+            let h = overlap(y0, y1, oy0, oy1);
+            if w > 0 && h > 0 {
+                left = w as u32;
+            }
+        }
+        if self.right > 0 {
+            let (y0, y1) = span(self.right_start_y, self.right_end_y, sh);
+            let x0 = (sw - i64::from(self.right)).max(0);
+            let x1 = sw;
+            let w = overlap(x0, x1, ox0, ox1);
+            let h = overlap(y0, y1, oy0, oy1);
+            if w > 0 && h > 0 {
+                right = w as u32;
+            }
+        }
+        if self.top > 0 {
+            let (x0, x1) = span(self.top_start_x, self.top_end_x, sw);
+            let y0 = 0i64;
+            let y1 = i64::from(self.top).min(sh);
+            let w = overlap(x0, x1, ox0, ox1);
+            let h = overlap(y0, y1, oy0, oy1);
+            if w > 0 && h > 0 {
+                top = h as u32;
+            }
+        }
+        if self.bottom > 0 {
+            let (x0, x1) = span(self.bottom_start_x, self.bottom_end_x, sw);
+            let y0 = (sh - i64::from(self.bottom)).max(0);
+            let y1 = sh;
+            let w = overlap(x0, x1, ox0, ox1);
+            let h = overlap(y0, y1, oy0, oy1);
+            if w > 0 && h > 0 {
+                bottom = h as u32;
+            }
+        }
+
+        (left, right, top, bottom)
+    }
 }
 
 /// Collapse consecutive notifications for the same window. X queues every
@@ -130,7 +332,13 @@ pub struct Wm {
     bindings: Vec<(Keycode, u16, Vec<Action>)>,
     wm_check: Window,
     stack_counter: u64,
-    struts: Struts,
+    /// Every managed window that publishes a strut, with its parsed span and
+    /// the window rectangle it applies to.
+    struts: Vec<(Window, Strut, Rect)>,
+    /// `_NET_SHOWING_DESKTOP`: whether ordinary windows are temporarily hidden.
+    showing_desktop: bool,
+    /// Windows hidden by `_NET_SHOWING_DESKTOP`, restored when it ends.
+    desktop_hidden: Vec<Window>,
     /// Set while we are moving or resizing a window with the pointer.
     drag: Option<Drag>,
     /// Last time a resize drag repainted its decoration, so the title bar
@@ -454,7 +662,9 @@ impl Wm {
             bindings: Vec::new(),
             wm_check,
             stack_counter: 0,
-            struts: Struts::default(),
+            struts: Vec::new(),
+            showing_desktop: false,
+            desktop_hidden: Vec::new(),
             drag: None,
             last_drag_redraw: None,
             launcher_grabbed: false,
@@ -872,6 +1082,7 @@ impl Wm {
             atoms.net_desktop_viewport,
             atoms.net_showing_desktop,
             atoms.net_workarea,
+            atoms.net_wm_desktop,
             atoms.net_wm_state,
             atoms.net_wm_state_fullscreen,
             atoms.net_wm_state_maximized_vert,
@@ -918,7 +1129,7 @@ impl Wm {
             .set_cardinals(self.x11.root, atoms.net_number_of_desktops, &[count])
             .ok();
 
-        let names: Vec<&str> = (1..=count).map(workspace_name).collect();
+        let names: Vec<&str> = (0..count).map(workspace_name).collect();
         let joined = names.join("\0") + "\0";
         self.x11
             .conn
@@ -939,8 +1150,17 @@ impl Wm {
             )
             .ok();
 
+        let viewports = vec![0u32; count as usize * 2];
+        self.x11
+            .set_cardinals(self.x11.root, atoms.net_desktop_viewport, &viewports)
+            .ok();
+
         self.x11
             .set_cardinals(self.x11.root, atoms.net_current_desktop, &[0])
+            .ok();
+
+        self.x11
+            .set_cardinals(self.x11.root, atoms.net_showing_desktop, &[0])
             .ok();
     }
 
@@ -985,9 +1205,37 @@ impl Wm {
                 continue;
             }
 
-            // Grab with and without the lock modifiers, so a binding keeps
-            // working with Caps Lock or Num Lock on.
-            for extra in [0u16, u16::from(ModMask::LOCK), u16::from(ModMask::M2)] {
+            // Grab the base combination first and check it: a passive grab
+            // fails with BadAccess when another client (for example XFCE's
+            // keyboard-shortcut daemon) already owns the same key. Reporting
+            // it beats silently keeping a binding that can never fire.
+            let base = self.x11.conn.grab_key(
+                false,
+                self.x11.root,
+                ModMask::from(mods),
+                keycode,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+                x11rb::protocol::xproto::GrabMode::ASYNC,
+            );
+            match base.map(|cookie| cookie.check()) {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        keys,
+                        %err,
+                        "key binding is already grabbed by another client; ignoring it"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(keys, %err, "cannot grab key binding");
+                    continue;
+                }
+            }
+
+            // Also grab with the lock modifiers, so a binding keeps working
+            // with Caps Lock or Num Lock on.
+            for extra in [u16::from(ModMask::LOCK), u16::from(ModMask::M2)] {
                 let _ = self.x11.conn.grab_key(
                     false,
                     self.x11.root,
@@ -1149,19 +1397,29 @@ impl Wm {
 
         let frame = client.frame.unwrap_or(client.window);
 
-        self.x11.conn.change_window_attributes(
-            frame,
-            &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::SUBSTRUCTURE_REDIRECT
-                    | EventMask::SUBSTRUCTURE_NOTIFY
-                    | EventMask::EXPOSURE
-                    | EventMask::BUTTON_PRESS
-                    | EventMask::BUTTON_RELEASE
-                    | EventMask::POINTER_MOTION
-                    | EventMask::ENTER_WINDOW
-                    | EventMask::LEAVE_WINDOW,
-            ),
-        )?;
+        // Select the frame events only on a frame we created. An unframed
+        // client (a CSD application, a dock or a popup) is its own outer
+        // window: replacing its mask with the frame mask used to drop
+        // PROPERTY_CHANGE and STRUCTURE_NOTIFY, and selecting
+        // SUBSTRUCTURE_REDIRECT on it made the WM intercept its child windows.
+        // XFCE's panel maps every external plugin and tray icon as a child of
+        // the dock, so redirecting them breaks the very applets the panel is
+        // for.
+        if frame != client.window {
+            self.x11.conn.change_window_attributes(
+                frame,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::SUBSTRUCTURE_REDIRECT
+                        | EventMask::SUBSTRUCTURE_NOTIFY
+                        | EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::ENTER_WINDOW
+                        | EventMask::LEAVE_WINDOW,
+                ),
+            )?;
+        }
 
         // Position the still-unmapped frame before it becomes visible, so a
         // new window never flashes at the client's (0,0) origin before smart
@@ -1200,10 +1458,15 @@ impl Wm {
 
         let window_id = client.window;
         let workspace = client.workspace;
+        let kind = client.kind;
         // The tree is kept up to date even on a stacking workspace, so
         // switching that workspace to tiling later has every window in it.
         let tileable = client.can_tile() && !client.floating;
         self.clients.push(client);
+        let index = self.clients.len() - 1;
+
+        self.write_net_wm_desktop(index);
+        self.write_net_wm_state(index);
 
         if tileable {
             // New windows open next to the focused one, as in i3: the anchor
@@ -1216,10 +1479,15 @@ impl Wm {
             self.workspaces[workspace].tiling.insert(window_id, anchor);
         }
 
+        // A dock often sets its strut before it maps; read it here as well as
+        // on PropertyNotify, or the work area never shrinks for the panel.
+        self.refresh_struts();
         self.arrange_current();
-        if !existing {
+        if !existing && kind.takes_focus() {
             self.focus_window(window_id);
-            self.start_window_pulse(window_id, false);
+            if kind != Kind::Menu {
+                self.start_window_pulse(window_id, false);
+            }
         }
 
         // Unconditional: a taskbar reads _NET_CLIENT_LIST, and a new window used
@@ -1259,27 +1527,16 @@ impl Wm {
     fn place_new(&mut self, client: &mut Client) {
         let kind = client.kind;
 
-        if kind.is_above() {
+        // Panels, desktops, menus, notifications, tooltips and splashes own
+        // their geometry; smart placement and the work-area clamp are for
+        // application windows.
+        if kind.positions_itself() {
             return;
         }
 
         let scale = client.decoration_scale;
         let metrics = self.metrics().scaled(scale);
         let (frame_width, frame_height) = metrics.frame_size(client.width, client.height);
-
-        // Docks and desktops position themselves.
-        if kind == Kind::Dock || kind == Kind::Desktop {
-            let outer = client.outer();
-            let _ = self.x11.conn.configure_window(
-                outer,
-                &ConfigureWindowAux::new()
-                    .x(i32::from(client.x))
-                    .y(i32::from(client.y))
-                    .width(u32::from(frame_width))
-                    .height(u32::from(frame_height)),
-            );
-            return;
-        }
 
         // Toolkit defaults (and Wine/Electron launchers) frequently set an
         // initial position even when the user did not choose one. Respect only
@@ -1805,6 +2062,7 @@ impl Wm {
         let client = self.clients.remove(index);
         self.window_pulses.retain(|pulse| pulse.window != window);
         self.scratchpad.retain(|entry| *entry != window);
+        self.desktop_hidden.retain(|entry| *entry != window);
         self.workspaces[client.workspace].tiling.remove(window);
         if self.tab_bars.iter().any(|bar| bar.window == window) {
             self.tab_bars.retain(|bar| bar.window != window);
@@ -1836,6 +2094,9 @@ impl Wm {
         if was_focused {
             self.focus = None;
         }
+
+        // A departing panel gives its reserved space back.
+        self.refresh_struts();
 
         // Arrange first so a tabbed container whose active child closed maps
         // its next child before focus looks for somewhere to go.
@@ -1884,7 +2145,12 @@ impl Wm {
         if let Some(previous) = previous {
             self.redraw_decoration(previous);
         }
-        if previous != Some(window) {
+        let pulsing = self
+            .clients
+            .iter()
+            .find(|client| client.window == window)
+            .is_some_and(|client| client.kind.is_framed());
+        if previous != Some(window) && pulsing {
             self.start_focus_pulse(window);
         } else {
             self.redraw_decoration(window);
@@ -1906,14 +2172,62 @@ impl Wm {
         self.x11.flush();
     }
 
+    /// Activate a window on behalf of a taskbar, pager or application:
+    /// switch to its workspace, restore it if it is minimized, then focus it.
+    ///
+    /// `_NET_ACTIVE_WINDOW` from a panel must be able to reach a window that is
+    /// not on the current workspace or is iconified; `focus_window` alone
+    /// silently ignored those.
+    pub fn activate_window(&mut self, window: Window) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            tracing::debug!(window, "activate requested for unmanaged window");
+            return;
+        };
+        tracing::debug!(
+            window,
+            hidden = self.clients[index].hidden,
+            workspace = self.clients[index].workspace,
+            "activate"
+        );
+        let is_dock = self.clients[index].kind.is_dock();
+        let workspace = self.clients[index].workspace;
+
+        if self.showing_desktop {
+            self.set_showing_desktop(false);
+        }
+        if !is_dock && workspace != self.current_workspace {
+            self.switch_workspace(workspace);
+        }
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+        // Restore an iconified or parked window without touching any other
+        // minimized window on the destination workspace.
+        self.clients[index].minimized = false;
+        self.clients[index].parked = false;
+        self.apply_visibility(index);
+        self.arrange_current();
+        self.focus_window(window);
+    }
+
     fn focus_next(&mut self) {
         let candidate = self
             .clients
             .iter()
             .filter(|client| {
-                client.workspace == self.current_workspace && !client.hidden && !client.tab_hidden
+                (client.workspace == self.current_workspace || client.sticky)
+                    && !client.hidden
+                    && !client.tab_hidden
             })
-            .filter(|client| client.kind != Kind::Dock)
+            .filter(|client| client.kind.takes_focus() && client.kind != Kind::Menu)
             .max_by_key(|client| client.stack)
             .map(|client| client.window);
 
@@ -1949,6 +2263,9 @@ impl Wm {
                             .filter(|client| {
                                 client.workspace == self.current_workspace
                                     && !client.hidden
+                                    && client.kind.takes_focus()
+                                    && !client.kind.positions_itself()
+                                    && !client.kind.is_above()
                                     && is_floating(client)
                             })
                             .map(|client| (client.stack, client.window))
@@ -1998,7 +2315,7 @@ impl Wm {
             .iter()
             .filter(|client| client.window != current.2)
             .filter(|client| client.workspace == self.current_workspace && !client.hidden)
-            .filter(|client| client.kind != Kind::Dock)
+            .filter(|client| client.kind.takes_focus() && client.kind != Kind::Menu)
             .filter_map(|client| {
                 let (x, y) = (i32::from(client.x), i32::from(client.y));
                 let (dx, dy) = (x - cx, y - cy);
@@ -2061,9 +2378,12 @@ impl Wm {
                 .iter()
                 .enumerate()
                 .filter(|(_, client)| {
-                    client.workspace == current
+                    (client.workspace == current || client.sticky)
                         && !client.hidden
                         && !client.fullscreen
+                        && !client.kind.positions_itself()
+                        && !client.below
+                        && !client.above
                         && is_floating(client)
                 })
                 .map(|(index, client)| (client.stack, index))
@@ -2081,8 +2401,63 @@ impl Wm {
             }
         }
 
+        self.restack_docks();
         self.restack_above();
+        self.restack_below();
         self.update_client_list();
+    }
+
+    /// Keep windows carrying `_NET_WM_STATE_BELOW` under ordinary windows.
+    fn restack_below(&mut self) {
+        let mut windows: Vec<(u64, usize)> = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| {
+                client.below && !client.above && !client.fullscreen && !client.hidden
+            })
+            .map(|(index, client)| (client.stack, index))
+            .collect();
+        // StackMode::BELOW puts the window under every sibling. Lowering the
+        // highest stack number first leaves the lowest one at the bottom, so
+        // the relative order inside the layer is preserved.
+        windows.sort_by_key(|(stack, _)| std::cmp::Reverse(*stack));
+        for (_, index) in windows {
+            let outer = self.clients[index].outer();
+            let _ = self.x11.conn.configure_window(
+                outer,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::BELOW),
+            );
+        }
+        self.normalize_stack_order();
+    }
+
+    /// Keep the numeric stack keys in the same bottom-to-top order as the X
+    /// stacking: desktops, below windows, ordinary windows, docks and popups,
+    /// then fullscreen and always-on-top windows.
+    fn normalize_stack_order(&mut self) {
+        let layer = |client: &Client| -> u8 {
+            if client.fullscreen || client.above {
+                4
+            } else if client.kind.is_above() {
+                3
+            } else if client.kind == Kind::Desktop {
+                0
+            } else if client.below {
+                1
+            } else {
+                2
+            }
+        };
+        let mut order: Vec<usize> = (0..self.clients.len()).collect();
+        order.sort_by_key(|&index| {
+            let client = &self.clients[index];
+            (layer(client), client.stack)
+        });
+        for (rank, index) in order.into_iter().enumerate() {
+            self.clients[index].stack = rank as u64 + 1;
+        }
+        self.stack_counter = self.stack_counter.max(self.clients.len() as u64);
     }
 
     /// Put the tab strips above the tiled frames.
@@ -2095,20 +2470,53 @@ impl Wm {
         }
     }
 
-    /// Pinned clients stay above ordinary focus raises.
-    fn restack_above(&mut self) {
-        let mut windows: Vec<(u64, Window)> = self
+    /// Keep panels and docks above ordinary and floating windows.
+    ///
+    /// A dock is a managed client, unlike maverick's own override-redirect
+    /// bar. Raising a normal window (click-to-focus, a new window mapping, a
+    /// drag release) used to put it over the panel; every raise now puts the
+    /// docks back on their layer first and lets fullscreen/above/menus follow
+    /// in [`Self::restack_above`].
+    fn restack_docks(&mut self) {
+        let mut windows: Vec<(u64, usize)> = self
             .clients
             .iter()
-            .filter(|client| (client.above || client.fullscreen) && !client.hidden)
-            .filter(|client| client.kind != Kind::Dock)
-            .map(|client| (client.stack, client.outer()))
+            .enumerate()
+            .filter(|(_, client)| client.kind == Kind::Dock && !client.hidden)
+            .map(|(index, client)| (client.stack, index))
             .collect();
         windows.sort_by_key(|(stack, _)| *stack);
 
-        for (_, window) in windows {
+        for (_, index) in windows {
+            let stack = self.next_stack();
+            self.clients[index].stack = stack;
+            let outer = self.clients[index].outer();
             let _ = self.x11.conn.configure_window(
-                window,
+                outer,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            );
+        }
+    }
+
+    /// Pinned, fullscreen and popup clients stay above ordinary raises and
+    /// above docks.
+    fn restack_above(&mut self) {
+        let mut windows: Vec<(u64, usize)> = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, client)| (client.above || client.fullscreen) && !client.hidden)
+            .filter(|(_, client)| client.kind != Kind::Dock)
+            .map(|(index, client)| (client.stack, index))
+            .collect();
+        windows.sort_by_key(|(stack, _)| *stack);
+
+        for (_, index) in windows {
+            let stack = self.next_stack();
+            self.clients[index].stack = stack;
+            let outer = self.clients[index].outer();
+            let _ = self.x11.conn.configure_window(
+                outer,
                 &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
             );
         }
@@ -2131,7 +2539,7 @@ impl Wm {
             .iter()
             .enumerate()
             .filter(|(_, client)| !client.hidden)
-            .filter(|(_, client)| client.kind != Kind::Dock && client.kind != Kind::Desktop)
+            .filter(|(_, client)| !client.kind.positions_itself())
             .filter_map(|(index, client)| {
                 let metrics = self.metrics().scaled(client.decoration_scale);
                 let (width, height) = metrics.frame_size(client.width, client.height);
@@ -2183,16 +2591,26 @@ impl Wm {
                 )
             });
 
-        let top = self.struts.top + u32::from(bar_top);
-        let bottom = self.struts.bottom
-            + u32::from(self.dock_reserved_bottom(output_index))
-            + u32::from(bar_bottom);
-        let left = self.struts.left
-            + u32::from(self.dock_reserved_left(output_index))
-            + u32::from(bar_left);
-        let right = self.struts.right
-            + u32::from(self.dock_reserved_right(output_index))
-            + u32::from(bar_right);
+        let mut top = u32::from(bar_top);
+        let mut bottom = u32::from(bar_bottom) + u32::from(self.dock_reserved_bottom(output_index));
+        let mut left = u32::from(bar_left) + u32::from(self.dock_reserved_left(output_index));
+        let mut right = u32::from(bar_right) + u32::from(self.dock_reserved_right(output_index));
+
+        // External panels publish their reservation; take the larger of that
+        // and our own surface on each edge, since both sit at the same edge
+        // rather than stacking one after the other.
+        for (_, strut, panel) in &self.struts {
+            let (l, r, t, b) = strut.reserved_for(
+                output,
+                u32::from(self.x11.width),
+                u32::from(self.x11.height),
+                Some(*panel),
+            );
+            left = left.max(l);
+            right = right.max(r);
+            top = top.max(t);
+            bottom = bottom.max(b);
+        }
 
         Rect {
             x: output.x + left as i16,
@@ -2387,8 +2805,13 @@ impl Wm {
         let visible: Vec<&Client> = self
             .clients
             .iter()
-            .filter(|client| client.workspace == self.current_workspace && !client.hidden)
-            .filter(|client| client.kind != Kind::Dock && client.kind != Kind::Desktop)
+            .filter(|client| {
+                (client.workspace == self.current_workspace || client.sticky) && !client.hidden
+            })
+            // Panels, desktops, menus, notifications, tooltips and splashes
+            // place themselves; they are not slots in either layout and must
+            // not be clamped to the work area.
+            .filter(|client| !client.kind.positions_itself())
             .collect();
 
         let (placements, arrangement) = match mode {
@@ -2424,6 +2847,12 @@ impl Wm {
             self.apply_tab_visibility(&arrangement);
             self.update_tab_bars(&arrangement);
             self.restack_layers();
+        } else {
+            // Stacking has no tree to restack, but docks still have to stay
+            // above ordinary and floating windows.
+            self.restack_docks();
+            self.restack_above();
+            self.restack_below();
         }
 
         self.update_work_area().ok();
@@ -2624,8 +3053,18 @@ impl Wm {
         let mut floating: Vec<(u64, Window)> = self
             .clients
             .iter()
-            .filter(|client| client.workspace == current && !client.hidden && !client.tab_hidden)
-            .filter(|client| is_floating(client) && !client.fullscreen)
+            .filter(|client| {
+                (client.workspace == current || client.sticky)
+                    && !client.hidden
+                    && !client.tab_hidden
+            })
+            .filter(|client| {
+                is_floating(client)
+                    && !client.fullscreen
+                    && !client.kind.positions_itself()
+                    && !client.below
+                    && !client.above
+            })
             .map(|client| (client.stack, client.outer()))
             .collect();
         floating.sort_by_key(|(stack, _)| *stack);
@@ -2635,7 +3074,10 @@ impl Wm {
                 &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
             );
         }
+        self.restack_docks();
         self.restack_above();
+        self.restack_below();
+        self.update_client_list();
     }
 
     fn apply_placement(&mut self, placement: Placement) {
@@ -2905,14 +3347,14 @@ impl Wm {
         else {
             return;
         };
+        tracing::debug!(window, "minimize");
 
-        // IconicState is the ICCCM way to iconify; the same path a taskbar
-        // uses, and the one that is not gated on focus.
-        let _ =
-            self.x11
-                .send_client_message(window, self.x11.atoms.wm_change_state, [3, 0, 0, 0, 0]);
-
-        self.set_visibility(index, true);
+        // IconicState is the ICCCM way to iconify; a taskbar asks for it by
+        // sending WM_CHANGE_STATE to the root, which is handled in
+        // `handle_client_message`. The WM itself only records the state and
+        // unmaps; echoing the message back to the root would loop.
+        self.clients[index].minimized = true;
+        self.apply_visibility(index);
 
         if self.focus == Some(window) {
             self.focus = None;
@@ -2934,39 +3376,75 @@ impl Wm {
             return;
         };
 
-        self.set_visibility(index, false);
+        self.clients[index].minimized = false;
+        self.apply_visibility(index);
         self.arrange_current();
         self.focus_window(window);
         self.refresh_dock();
         self.x11.flush();
     }
 
-    /// Apply visibility to one client and keep `WM_STATE` and
-    /// `_NET_WM_STATE_HIDDEN` in step with it.
-    fn set_visibility(&mut self, index: usize, hidden: bool) {
-        self.clients[index].hidden = hidden;
-        let outer = self.clients[index].outer();
-        let mapped = !hidden && !self.clients[index].tab_hidden;
+    /// Recompute a client's effective visibility from its workspace, sticky
+    /// bit, minimized and parked flags and Show Desktop, then keep the map
+    /// state, `WM_STATE` and `_NET_WM_STATE_HIDDEN` in step.
+    ///
+    /// Workspace-hidden windows stay `NormalState` with no `_NET_WM_STATE_HIDDEN`
+    /// atom; only iconified, parked or Show-Desktop-hidden windows are iconic.
+    fn apply_visibility(&mut self, index: usize) {
+        let window = self.clients[index].window;
+        let desktop_hidden = self.desktop_hidden.contains(&window);
+        let client = &self.clients[index];
+        let on_workspace = client.kind == Kind::Dock
+            || client.sticky
+            || client.workspace == self.current_workspace;
+        let iconified = client.minimized || client.parked || desktop_hidden;
+        let hidden = !on_workspace || iconified;
+        let outer = client.outer();
+        let mapped = !hidden && !client.tab_hidden;
 
+        self.clients[index].hidden = hidden;
         if mapped {
             let _ = self.x11.conn.map_window(outer);
         } else {
             let _ = self.x11.conn.unmap_window(outer);
         }
 
-        let state = if hidden { 3 } else { 1 };
+        let state = if iconified { 3 } else { 1 };
         let _ = self.set_wm_state(&self.clients[index], state);
         self.write_net_wm_state(index);
     }
 
     /// Publish the EWMH state atoms a client currently has.
+    ///
+    /// Atoms the WM does not model (MODAL, SHADED, and anything a newer spec
+    /// adds) are kept from the client's existing property instead of being
+    /// wiped out by every state update.
     fn write_net_wm_state(&self, index: usize) {
         let Some(client) = self.clients.get(index) else {
             return;
         };
 
         let atoms = self.x11.atoms;
-        let mut states = Vec::new();
+        let owned = [
+            atoms.net_wm_state_fullscreen,
+            atoms.net_wm_state_maximized_horz,
+            atoms.net_wm_state_maximized_vert,
+            atoms.net_wm_state_hidden,
+            atoms.net_wm_state_above,
+            atoms.net_wm_state_below,
+            atoms.net_wm_state_sticky,
+            atoms.net_wm_state_skip_taskbar,
+            atoms.net_wm_state_skip_pager,
+            atoms.net_wm_state_demands_attention,
+        ];
+        let mut states: Vec<u32> = self
+            .x11
+            .get_cardinals(client.window, atoms.net_wm_state)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|atom| !owned.contains(atom))
+            .collect();
+
         if client.fullscreen {
             states.push(atoms.net_wm_state_fullscreen);
         }
@@ -2979,7 +3457,22 @@ impl Wm {
         if client.above {
             states.push(atoms.net_wm_state_above);
         }
-        if client.hidden {
+        if client.below {
+            states.push(atoms.net_wm_state_below);
+        }
+        if client.sticky {
+            states.push(atoms.net_wm_state_sticky);
+        }
+        if client.skip_taskbar {
+            states.push(atoms.net_wm_state_skip_taskbar);
+        }
+        if client.skip_pager {
+            states.push(atoms.net_wm_state_skip_pager);
+        }
+        if client.demands_attention {
+            states.push(atoms.net_wm_state_demands_attention);
+        }
+        if client.minimized || client.parked || self.desktop_hidden.contains(&client.window) {
             states.push(atoms.net_wm_state_hidden);
         }
 
@@ -2989,6 +3482,25 @@ impl Wm {
             AtomEnum::ATOM.into(),
             &states,
         );
+    }
+
+    /// Publish the desktop a window belongs to. Desktops, docks and sticky
+    /// windows are on all desktops (`0xFFFFFFFF`). Libwnck and therefore
+    /// XFCE's tasklist and pager read this to decide which workspace a window
+    /// is on; without it every window looks like it is on all workspaces and is
+    /// left out of the current workspace's tasklist.
+    fn write_net_wm_desktop(&self, index: usize) {
+        let Some(client) = self.clients.get(index) else {
+            return;
+        };
+        let desktop = if client.sticky || matches!(client.kind, Kind::Dock | Kind::Desktop) {
+            u32::MAX
+        } else {
+            client.workspace as u32
+        };
+        let _ = self
+            .x11
+            .set_cardinals(client.window, self.x11.atoms.net_wm_desktop, &[desktop]);
     }
 
     /// Toggle the far-left pin: keep this window above ordinary windows.
@@ -3007,6 +3519,11 @@ impl Wm {
 
         if above {
             self.raise(window);
+        } else {
+            self.restack_docks();
+            self.restack_above();
+            self.restack_below();
+            self.update_client_list();
         }
         self.redraw_decoration(window);
         self.x11.flush();
@@ -3300,41 +3817,49 @@ impl Wm {
 
     // ------------------------------------------------------------------ struts
 
-    /// Read `_NET_WM_STRUT_PARTIAL` from every dock and reserve it, so tiled
-    /// windows and maximized windows do not go under the bar or a panel.
-    fn update_struts(&mut self) {
-        let mut struts = Struts::default();
-
+    /// Read `_NET_WM_STRUT_PARTIAL` (or the legacy `_NET_WM_STRUT`) from every
+    /// managed window and store its span. Returns whether the reservation
+    /// changed. Reading this on map matters: XFCE's panel sets the strut before
+    /// its window is mapped, so a property-change watch alone never sees it.
+    fn refresh_struts(&mut self) -> bool {
+        let mut struts = Vec::new();
         for client in &self.clients {
-            let Some(values) = self
+            let parsed = self
                 .x11
                 .get_cardinals(client.window, self.x11.atoms.net_wm_strut_partial)
-            else {
-                if let Some(values) = self
-                    .x11
-                    .get_cardinals(client.window, self.x11.atoms.net_wm_strut)
-                {
-                    if values.len() >= 4 {
-                        struts.left = struts.left.max(values[0]);
-                        struts.right = struts.right.max(values[1]);
-                        struts.top = struts.top.max(values[2]);
-                        struts.bottom = struts.bottom.max(values[3]);
-                    }
-                }
-                continue;
-            };
-
-            if values.len() >= 12 {
-                struts.left = struts.left.max(values[0]);
-                struts.right = struts.right.max(values[1]);
-                struts.top = struts.top.max(values[2]);
-                struts.bottom = struts.bottom.max(values[3]);
+                .and_then(|values| Strut::from_partial(&values))
+                .or_else(|| {
+                    self.x11
+                        .get_cardinals(client.window, self.x11.atoms.net_wm_strut)
+                        .and_then(|values| Strut::from_legacy(&values))
+                });
+            if let Some(strut) = parsed
+                && strut.is_active()
+            {
+                let panel = Rect {
+                    x: client.x,
+                    y: client.y,
+                    width: client.width,
+                    height: client.height,
+                };
+                struts.push((client.window, strut, panel));
             }
         }
 
-        if self.struts != struts {
-            self.struts = struts;
+        if self.struts == struts {
+            return false;
+        }
+        self.struts = struts;
+        true
+    }
+
+    /// Recompute struts and, if anything moved, redo the work area and layout.
+    fn update_struts(&mut self) {
+        if self.refresh_struts() {
             self.arrange_current();
+            if let Err(err) = self.update_work_area() {
+                tracing::warn!(%err, "cannot update the work area after a strut change");
+            }
         }
     }
 
@@ -3366,6 +3891,7 @@ impl Wm {
                 let client = self.clients.iter().find(|c| c.window == event.window);
 
                 let mut aux = ConfigureWindowAux::new();
+                let mut remember: Option<(i16, i16, u16, u16)> = None;
 
                 match client {
                     Some(client)
@@ -3407,21 +3933,109 @@ impl Wm {
                             aux = aux.height(u32::from(event.height.min(max_height)));
                         }
                     }
-                    _ => {
-                        let area = client
-                            .map(|client| self.work_area_for(client.x, client.y))
-                            .unwrap_or_else(|| self.work_area());
+                    Some(client) if client.kind.positions_itself() => {
+                        // Docks, menus and notifications position themselves
+                        // against the screen edge or their parent. Clamping a
+                        // top panel to the work area it just reserved pushed it
+                        // below its own strut, and clamping a popup moved it
+                        // away from the button that opened it. Honour the
+                        // request verbatim and keep the stored geometry in step
+                        // so the next layout pass does not snap it back.
+                        let x = if wants_x {
+                            let x = i32::from(event.x);
+                            aux = aux.x(x);
+                            x
+                        } else {
+                            i32::from(client.x)
+                        };
+                        let y = if wants_y {
+                            let y = i32::from(event.y);
+                            aux = aux.y(y);
+                            y
+                        } else {
+                            i32::from(client.y)
+                        };
+                        let width = if wants_width {
+                            aux = aux.width(u32::from(event.width));
+                            event.width
+                        } else {
+                            client.width
+                        };
+                        let height = if wants_height {
+                            aux = aux.height(u32::from(event.height));
+                            event.height
+                        } else {
+                            client.height
+                        };
+                        remember = Some((
+                            x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            width,
+                            height,
+                        ));
+                    }
+                    Some(client) => {
+                        // A CSD/toolbar client without a frame. Keep the
+                        // existing work-area clamp and remember the geometry
+                        // that was actually applied.
+                        let area = self.work_area_for(client.x, client.y);
                         let width = if wants_width {
                             event.width.min(area.width.max(1))
                         } else {
-                            client.map_or(area.width, |client| client.width)
+                            client.width
                         };
                         let height = if wants_height {
                             event.height.min(area.height.max(1))
                         } else {
-                            client.map_or(area.height, |client| client.height)
+                            client.height
                         };
-
+                        let x = if wants_x {
+                            let max_x = area.right() - i32::from(width);
+                            let x = i32::from(event.x)
+                                .clamp(i32::from(area.x), max_x.max(i32::from(area.x)));
+                            aux = aux.x(x);
+                            x
+                        } else {
+                            i32::from(client.x)
+                        };
+                        let y = if wants_y {
+                            let max_y = area.bottom() - i32::from(height);
+                            let y = i32::from(event.y)
+                                .clamp(i32::from(area.y), max_y.max(i32::from(area.y)));
+                            aux = aux.y(y);
+                            y
+                        } else {
+                            i32::from(client.y)
+                        };
+                        if wants_width {
+                            aux = aux.width(u32::from(width));
+                        }
+                        if wants_height {
+                            aux = aux.height(u32::from(height));
+                        }
+                        remember = Some((
+                            x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+                            width,
+                            height,
+                        ));
+                    }
+                    None => {
+                        // The window does not belong to us (yet): an Xt client
+                        // often configures its toplevel just before mapping it.
+                        // Honour the request as before so it can proceed to its
+                        // MapRequest.
+                        let area = self.work_area();
+                        let width = if wants_width {
+                            event.width.min(area.width.max(1))
+                        } else {
+                            area.width
+                        };
+                        let height = if wants_height {
+                            event.height.min(area.height.max(1))
+                        } else {
+                            area.height
+                        };
                         if wants_x {
                             let max_x = area.right() - i32::from(width);
                             let x = i32::from(event.x)
@@ -3444,6 +4058,26 @@ impl Wm {
                 }
 
                 let _ = self.x11.conn.configure_window(event.window, &aux);
+                if let Some((x, y, width, height)) = remember
+                    && let Some(index) = self
+                        .clients
+                        .iter()
+                        .position(|client| client.window == event.window)
+                {
+                    self.clients[index].x = x;
+                    self.clients[index].y = y;
+                    self.clients[index].width = width;
+                    self.clients[index].height = height;
+                    // A dock moving between outputs changes which monitor its
+                    // strut reserves even when the numeric strut is unchanged.
+                    if self
+                        .struts
+                        .iter()
+                        .any(|(window, _, _)| *window == event.window)
+                    {
+                        self.update_struts();
+                    }
+                }
             }
             Event::UnmapNotify(event) => {
                 // Reparenting a mapped window emits UnmapNotify to the old
@@ -3464,6 +4098,11 @@ impl Wm {
                 });
 
                 if !synthetic && (from_client || from_frame) {
+                    tracing::debug!(
+                        window = event.window,
+                        event_window = event.event,
+                        "unmap notify, unmanaging"
+                    );
                     self.unmanage(event.window, false);
                 }
             }
@@ -3759,7 +4398,9 @@ impl Wm {
                 // over the window being moved.
                 if self.config.general.focus_follows_mouse && self.drag.is_none() {
                     if let Some(client) = self.clients.iter().find(|client| {
-                        client.outer() == event.event || client.window == event.event
+                        (client.outer() == event.event || client.window == event.event)
+                            && client.kind.takes_focus()
+                            && client.kind != Kind::Menu
                     }) {
                         let window = client.window;
                         self.focus_window(window);
@@ -3826,11 +4467,7 @@ impl Wm {
                     // While the user is resizing, the decoration is redrawn
                     // once on release; repainting it on every Expose is what
                     // made the drag lag behind the pointer.
-                    if self
-                        .drag
-                        .as_ref()
-                        .is_some_and(|drag| drag.window == window)
-                    {
+                    if self.drag.as_ref().is_some_and(|drag| drag.window == window) {
                         return Ok(());
                     }
 
@@ -4288,24 +4925,80 @@ impl Wm {
         self.switch_workspace(index);
     }
 
+    /// Toggle `_NET_SHOWING_DESKTOP` ("Show Desktop" in a panel). Ordinary
+    /// windows on the current workspace are temporarily iconified and restored
+    /// in the same order when the desktop is shown again.
+    fn set_showing_desktop(&mut self, show: bool) {
+        if self.showing_desktop == show {
+            return;
+        }
+        self.showing_desktop = show;
+
+        if show {
+            self.desktop_hidden.clear();
+            let to_hide: Vec<usize> = self
+                .clients
+                .iter()
+                .enumerate()
+                .filter(|(_, client)| {
+                    !client.hidden
+                        && !client.tab_hidden
+                        && client.workspace == self.current_workspace
+                        && !matches!(
+                            client.kind,
+                            Kind::Dock
+                                | Kind::Desktop
+                                | Kind::Menu
+                                | Kind::Notification
+                                | Kind::Tooltip
+                        )
+                })
+                .map(|(index, _)| index)
+                .collect();
+            for index in to_hide {
+                let window = self.clients[index].window;
+                self.desktop_hidden.push(window);
+                self.apply_visibility(index);
+            }
+            self.focus = None;
+            self.arrange_current();
+            self.focus_next();
+        } else {
+            let restore = std::mem::take(&mut self.desktop_hidden);
+            for window in restore {
+                let Some(index) = self
+                    .clients
+                    .iter()
+                    .position(|client| client.window == window)
+                else {
+                    continue;
+                };
+                self.apply_visibility(index);
+            }
+            self.arrange_current();
+            self.focus_next();
+        }
+
+        let _ = self.x11.set_cardinals(
+            self.x11.root,
+            self.x11.atoms.net_showing_desktop,
+            &[u32::from(show)],
+        );
+        self.update_client_list();
+        self.x11.flush();
+    }
+
     fn switch_workspace(&mut self, index: usize) {
         if index == self.current_workspace {
             return;
         }
+        if self.showing_desktop {
+            self.set_showing_desktop(false);
+        }
         self.current_workspace = index;
 
-        for client in &mut self.clients {
-            let visible = client.workspace == index || client.kind == Kind::Dock;
-            client.hidden = !visible;
-
-            let outer = client.outer();
-            let mapped = visible && !client.tab_hidden;
-            let request = if mapped {
-                self.x11.conn.map_window(outer)
-            } else {
-                self.x11.conn.unmap_window(outer)
-            };
-            let _ = request;
+        for index in 0..self.clients.len() {
+            self.apply_visibility(index);
         }
 
         let _ = self.x11.set_cardinals(
@@ -4705,8 +5398,8 @@ impl Wm {
                 client.workspace == self.current_workspace
                     && !client.hidden
                     && !client.tab_hidden
-                    && client.kind != Kind::Dock
-                    && client.kind != Kind::Desktop
+                    && client.kind.takes_focus()
+                    && !client.kind.positions_itself()
             })
             .filter(|client| is_floating(client) != floating)
             .max_by_key(|client| client.stack)
@@ -4722,42 +5415,91 @@ impl Wm {
         if index >= self.workspaces.len() || index == self.current_workspace {
             return;
         }
-        let Some(client_index) = self.clients.iter().position(|c| c.window == window) else {
-            return;
-        };
-        if self.clients[client_index].kind == Kind::Dock {
-            return;
+        self.move_window_to_workspace(window, index);
+    }
+
+    /// Move any window to another workspace. Used by the focused key binding
+    /// and by `_NET_WM_DESKTOP` from a panel pager. Returns whether anything
+    /// changed.
+    fn move_window_to_workspace(&mut self, window: Window, target: usize) -> bool {
+        if target >= self.workspaces.len() {
+            return false;
         }
-        let source = self.current_workspace;
-        let tileable =
-            self.clients[client_index].can_tile() && !self.clients[client_index].floating;
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return false;
+        };
+        if matches!(self.clients[index].kind, Kind::Dock | Kind::Desktop) {
+            return false;
+        }
+        let source = self.clients[index].workspace;
+        if source == target {
+            // Still refresh the property in case a client or pager asked for
+            // the desktop the window already has.
+            self.write_net_wm_desktop(index);
+            return false;
+        }
+
+        let was_focused = self.focus == Some(window);
+        let tileable = self.clients[index].can_tile() && !self.clients[index].floating;
         if tileable {
             self.workspaces[source].tiling.remove(window);
         }
-        self.clients[client_index].workspace = index;
-        // It leaves the workspace it was on: unmap the window rather than wait
-        // for a workspace switch to do it.
-        self.clients[client_index].hidden = true;
-        self.clients[client_index].tab_hidden = false;
-        let outer = self.clients[client_index].outer();
-        let _ = self.x11.conn.unmap_window(outer);
-        let client = &self.clients[client_index];
-        let _ = self.set_wm_state(client, 3);
+        self.clients[index].workspace = target;
+        self.clients[index].sticky = false;
+        self.clients[index].tab_hidden = false;
+        let visible = target == self.current_workspace;
+        // Keep mapping, WM_STATE and _NET_WM_STATE_HIDDEN in step without
+        // forgetting whether the window was iconified.
+        self.apply_visibility(index);
         if tileable {
             // i3 moves a container to the target workspace's focused (active)
             // window: `con_descend_focused(workspace)` then attach beside it.
             // Using that anchor is what makes a window moved onto a tabbed or
             // stacked workspace join that container as another tab, instead of
             // being appended beside the wrapper at the workspace root.
-            let anchor = self.tiled_anchor(index, Some(window));
-            self.workspaces[index].tiling.insert(window, anchor);
+            let anchor = self.tiled_anchor(target, Some(window));
+            self.workspaces[target].tiling.insert(window, anchor);
         }
-        self.write_net_wm_state(client_index);
-        self.focus = None;
+        self.write_net_wm_desktop(index);
+        if was_focused && !visible {
+            self.focus = None;
+        }
         self.arrange_current();
-        self.focus_next();
+        if was_focused && !visible {
+            self.focus_next();
+        }
         self.update_client_list();
         self.refresh_dock();
+        self.x11.flush();
+        true
+    }
+
+    /// Toggle whether a window is shown on every workspace (`_NET_WM_STATE_STICKY`).
+    fn set_sticky(&mut self, window: Window, sticky: bool) {
+        let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.window == window)
+        else {
+            return;
+        };
+        if self.clients[index].sticky == sticky {
+            return;
+        }
+        self.clients[index].sticky = sticky;
+        let was_focused = self.focus == Some(window);
+        self.apply_visibility(index);
+        self.write_net_wm_desktop(index);
+        self.arrange_current();
+        if was_focused && self.clients[index].hidden {
+            self.focus = None;
+            self.focus_next();
+        }
+        self.update_client_list();
         self.x11.flush();
     }
 
@@ -4776,7 +5518,8 @@ impl Wm {
         if !self.scratchpad.contains(&window) {
             self.scratchpad.push(window);
         }
-        self.set_visibility(index, true);
+        self.clients[index].parked = true;
+        self.apply_visibility(index);
         if self.focus == Some(window) {
             self.focus = None;
             self.focus_next();
@@ -4797,7 +5540,8 @@ impl Wm {
         });
         if let Some(window) = showing {
             if let Some(index) = self.clients.iter().position(|c| c.window == window) {
-                self.set_visibility(index, true);
+                self.clients[index].parked = true;
+                self.apply_visibility(index);
             }
             if self.focus == Some(window) {
                 self.focus = None;
@@ -4821,9 +5565,9 @@ impl Wm {
         self.clients[index].workspace = self.current_workspace;
         self.clients[index].floating = true;
         self.clients[index].tab_hidden = false;
-        let outer = self.clients[index].outer();
-        self.set_visibility(index, false);
-        let _ = self.x11.conn.map_window(outer);
+        self.clients[index].parked = false;
+        self.write_net_wm_desktop(index);
+        self.apply_visibility(index);
         self.center_client(index);
         self.placement_dirty.insert(window);
         self.focus_window(window);
@@ -5056,6 +5800,23 @@ impl Wm {
         else {
             return;
         };
+
+        // A dock positions itself, owns its child windows and handles clicks
+        // inside its own toolkit. Focus and edge-resize handling belong to
+        // application windows; touching a panel here would grab the pointer
+        // away on an edge click and make its buttons look dead.
+        let kind = self.clients[index].kind;
+        if kind == Kind::Menu {
+            self.focus_window(window);
+            self.x11.flush();
+            return;
+        }
+        if kind.positions_itself() {
+            // Panels, desktops, notifications, tooltips and splashes own
+            // their input; focus and edge-resize handling belong to
+            // application windows.
+            return;
+        }
 
         let scale = self.clients[index].decoration_scale;
         let framed = self.clients[index].frame.is_some();
@@ -5631,10 +6392,31 @@ impl Wm {
             if let Some(index) = event.data.as_data32().first() {
                 self.switch_workspace(*index as usize);
             }
+        } else if event.type_ == atoms.wm_change_state {
+            // ICCCM iconification: a taskbar (XFCE's Window Buttons) sends
+            // WM_CHANGE_STATE with IconicState (3) to the root. Without this
+            // branch the button did nothing.
+            if event.data.as_data32().first().copied() == Some(3) {
+                self.minimize_window(event.window);
+            }
         } else if event.type_ == atoms.net_active_window {
-            self.focus_window(event.window);
+            self.activate_window(event.window);
         } else if event.type_ == atoms.net_close_window {
             self.request_close(event.window);
+        } else if event.type_ == atoms.net_showing_desktop {
+            let show = event.data.as_data32().first().copied().unwrap_or(0) != 0;
+            self.set_showing_desktop(show);
+        } else if event.type_ == atoms.net_wm_desktop {
+            // A pager (XFCE's workspace switcher, or a tasklist's "Move to
+            // Workspace" menu) asks the WM to move a window by desktop number.
+            let data = event.data.as_data32();
+            match data.first().copied().unwrap_or(u32::MAX) {
+                u32::MAX => self.set_sticky(event.window, true),
+                desktop if (desktop as usize) < self.workspaces.len() => {
+                    self.move_window_to_workspace(event.window, desktop as usize);
+                }
+                _ => {}
+            }
         } else if event.type_ == atoms.net_wm_moveresize {
             // EWMH move/resize initiated by the client. CSD applications have
             // no WM frame to grab, so a drag on their own title bar arrives
@@ -5683,7 +6465,7 @@ impl Wm {
                 };
 
                 if want != currently {
-                    self.focus_window(event.window);
+                    self.activate_window(event.window);
                     self.toggle_fullscreen();
                 }
             } else if touches_horz || touches_vert {
@@ -5722,6 +6504,91 @@ impl Wm {
 
                 if new_horz != horz || new_vert != vert {
                     self.set_maximized(index, new_horz, new_vert);
+                }
+            } else {
+                let Some(index) = self
+                    .clients
+                    .iter()
+                    .position(|client| client.window == event.window)
+                else {
+                    self.x11.flush();
+                    return;
+                };
+
+                let mut changed = false;
+                let mut sticky_changed = false;
+                for atom in [first, second] {
+                    if atom == 0 {
+                        continue;
+                    }
+                    let want = |current: bool| match action {
+                        0 => false,
+                        1 => true,
+                        2 => !current,
+                        _ => current,
+                    };
+                    match atom {
+                        a if a == atoms.net_wm_state_above => {
+                            let current = self.clients[index].above;
+                            let next = want(current);
+                            if next != current {
+                                self.clients[index].above = next;
+                                changed = true;
+                            }
+                        }
+                        a if a == atoms.net_wm_state_below => {
+                            let current = self.clients[index].below;
+                            let next = want(current);
+                            if next != current {
+                                self.clients[index].below = next;
+                                changed = true;
+                            }
+                        }
+                        a if a == atoms.net_wm_state_sticky => {
+                            let current = self.clients[index].sticky;
+                            let next = want(current);
+                            if next != current {
+                                self.set_sticky(event.window, next);
+                                sticky_changed = true;
+                            }
+                        }
+                        a if a == atoms.net_wm_state_skip_taskbar => {
+                            let current = self.clients[index].skip_taskbar;
+                            let next = want(current);
+                            if next != current {
+                                self.clients[index].skip_taskbar = next;
+                                changed = true;
+                            }
+                        }
+                        a if a == atoms.net_wm_state_skip_pager => {
+                            let current = self.clients[index].skip_pager;
+                            let next = want(current);
+                            if next != current {
+                                self.clients[index].skip_pager = next;
+                                changed = true;
+                            }
+                        }
+                        a if a == atoms.net_wm_state_demands_attention => {
+                            let current = self.clients[index].demands_attention;
+                            let next = want(current);
+                            if next != current {
+                                self.clients[index].demands_attention = next;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    self.write_net_wm_state(index);
+                }
+                if changed || sticky_changed {
+                    // Above/below/sticky changes do not move geometry, but
+                    // they do change the layer order.
+                    self.restack_docks();
+                    self.restack_above();
+                    self.restack_below();
+                    self.update_client_list();
                 }
             }
         }
@@ -6255,5 +7122,91 @@ mod keysym_tests {
         assert_eq!(keysym_from_name("f12"), Some(0xffc9));
         assert_eq!(keysym_from_name("Page_Up"), Some(0xff55));
         assert_eq!(keysym_from_name("page_up"), Some(0xff55));
+    }
+}
+
+#[cfg(test)]
+mod strut_tests {
+    use super::{Rect, Strut};
+    use crate::x11::Output;
+
+    fn output(x: i16, y: i16, width: u16, height: u16) -> Output {
+        Output {
+            name: String::new(),
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+            refresh_hz: 60.0,
+            primary: x == 0 && y == 0,
+        }
+    }
+
+    fn rect(x: i16, y: i16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_partial_strut_only_reserves_the_output_its_panel_touches() {
+        // XFCE's top panel on a 1280x27 strip over the left monitor of two.
+        let strut = Strut::from_partial(&[0, 0, 27, 0, 0, 0, 0, 0, 0, 1279, 0, 0]).unwrap();
+        let left = output(0, 0, 1280, 720);
+        let right = output(1280, 0, 1280, 720);
+        let panel = rect(0, 0, 1280, 27);
+        assert_eq!(
+            strut.reserved_for(&left, 2560, 720, Some(panel)),
+            (0, 0, 27, 0)
+        );
+        assert_eq!(
+            strut.reserved_for(&right, 2560, 720, Some(panel)),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_legacy_strut_spans_the_screen_and_the_bottom_is_reserved() {
+        let strut = Strut::from_legacy(&[0, 0, 0, 40]).unwrap();
+        let first = output(0, 0, 1280, 720);
+        let second = output(1280, 0, 1280, 720);
+        // Without a client rectangle the legacy span is the whole screen.
+        assert_eq!(strut.reserved_for(&first, 2560, 720, None), (0, 0, 0, 40));
+        assert_eq!(strut.reserved_for(&second, 2560, 720, None), (0, 0, 0, 40));
+    }
+
+    #[test]
+    fn a_top_panel_on_a_lower_monitor_does_not_reserve_the_upper_one() {
+        // The top strut is relative to the root edge, so its value is 750
+        // here; the panel window itself is only on the lower output.
+        let strut = Strut::from_partial(&[0, 0, 750, 0, 0, 0, 0, 0, 0, 1279, 0, 0]).unwrap();
+        let top = output(0, 0, 1280, 720);
+        let bottom = output(0, 720, 1280, 720);
+        let panel = rect(0, 720, 1280, 30);
+        assert_eq!(
+            strut.reserved_for(&top, 1280, 1440, Some(panel)),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            strut.reserved_for(&bottom, 1280, 1440, Some(panel)),
+            (0, 0, 30, 0)
+        );
+    }
+
+    #[test]
+    fn a_panel_strut_thickness_wins_over_its_visible_rectangle() {
+        // A panel that reserves 40 px (shadow, hidden handle) while its
+        // visible window is only 28 px tall.
+        let strut = Strut::from_partial(&[0, 0, 40, 0, 0, 0, 0, 0, 0, 1279, 0, 0]).unwrap();
+        let out = output(0, 0, 1280, 720);
+        let panel = rect(0, 0, 1280, 28);
+        assert_eq!(
+            strut.reserved_for(&out, 1280, 720, Some(panel)),
+            (0, 0, 40, 0)
+        );
     }
 }

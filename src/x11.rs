@@ -367,7 +367,28 @@ impl X11 {
                 anyhow!(
                     "cannot become the window manager: {err}. Another window manager is running."
                 )
-            })
+            })?;
+
+        // ICCCM: a window manager also owns the WM_S<screen> selection. XFCE's
+        // panel and settings daemon wait on its owner before they start, and
+        // tools that query the running WM look at it as well.
+        let selection = self
+            .conn
+            .intern_atom(false, format!("WM_S{}", self.screen_num).as_bytes())?
+            .reply()?
+            .atom;
+        self.conn
+            .set_selection_owner(self.root, selection, x11rb::CURRENT_TIME)?
+            .check()?;
+        let owner = self.conn.get_selection_owner(selection)?.reply()?.owner;
+        if owner != self.root {
+            anyhow::bail!(
+                "cannot become the window manager: another client owns WM_S{}",
+                self.screen_num
+            );
+        }
+
+        Ok(())
     }
 
     /// Re-read the monitor table and the scale each monitor asks for.

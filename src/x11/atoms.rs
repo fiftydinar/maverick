@@ -71,6 +71,7 @@ atoms! {
     net_desktop_viewport => "_NET_DESKTOP_VIEWPORT",
     net_showing_desktop => "_NET_SHOWING_DESKTOP",
     net_workarea => "_NET_WORKAREA",
+    net_wm_desktop => "_NET_WM_DESKTOP",
 
     // --- window state -----------------------------------------------------
     net_wm_state => "_NET_WM_STATE",

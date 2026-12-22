@@ -35,11 +35,48 @@ impl Kind {
 
     /// Windows above ordinary ones regardless of focus.
     pub fn is_above(self) -> bool {
-        matches!(self, Kind::Dock | Kind::Notification | Kind::Tooltip)
+        matches!(
+            self,
+            Kind::Dock | Kind::Menu | Kind::Notification | Kind::Tooltip
+        )
     }
 
     pub fn is_below(self) -> bool {
         matches!(self, Kind::Desktop)
+    }
+
+    /// Panels and other dock windows are positioned and drawn by their own
+    /// client. The WM must not frame them, focus them on map, resize them from
+    /// an edge click, or redirect their child windows (panel plugins and trays
+    /// are children of the dock).
+    pub fn is_dock(self) -> bool {
+        matches!(self, Kind::Dock)
+    }
+
+    /// Windows whose geometry the client owns. Menus and tooltips position
+    /// themselves against the pointer or their parent; clamping them to the
+    /// work area moves them away from the widget that opened them.
+    pub fn positions_itself(self) -> bool {
+        matches!(
+            self,
+            Kind::Dock
+                | Kind::Desktop
+                | Kind::Menu
+                | Kind::Notification
+                | Kind::Tooltip
+                | Kind::Splash
+        )
+    }
+
+    /// A newly mapped window of this kind takes keyboard focus. A dock or
+    /// desktop is background chrome; a splash or notification must not steal
+    /// typing from the application the user was using. Menus do take focus
+    /// when they are real managed windows so their keyboard navigation works.
+    pub fn takes_focus(self) -> bool {
+        !matches!(
+            self,
+            Kind::Dock | Kind::Desktop | Kind::Notification | Kind::Tooltip | Kind::Splash
+        )
     }
 }
 
@@ -180,8 +217,15 @@ pub struct Client {
     pub fullscreen: bool,
     pub maximized_vert: bool,
     pub maximized_horz: bool,
-    /// Hidden because it is minimised or on another workspace.
+    /// Effective visibility: hidden when it is on another workspace,
+    /// minimised, parked on the scratchpad or temporarily hidden by Show
+    /// Desktop. Recomputed by `Wm::apply_visibility`.
     pub hidden: bool,
+    /// Iconified by the user (WM_CHANGE_STATE, a tasklist click or the title
+    /// bar minimise button), separate from workspace and Show Desktop hiding.
+    pub minimized: bool,
+    /// Hidden as a parked scratchpad window.
+    pub parked: bool,
     /// True when the window floats instead of taking a slot in the tiling
     /// tree: dialogs and transients start here, and `floating toggle` moves a
     /// normal window in and out of the tree.
@@ -190,14 +234,15 @@ pub struct Client {
     /// container. Kept apart from `hidden` so switching workspaces and
     /// minimising do not forget which tab was showing.
     pub tab_hidden: bool,
-    /// Stacking hints a client can set through `_NET_WM_STATE`. Read by the
-    /// stacking pass once layer assignment lands.
-    #[allow(dead_code)]
+    /// Stacking and tasklist hints a client sets through `_NET_WM_STATE`.
+    /// Preserved when the WM rewrites the property, and used for sticky
+    /// windows, docks and the panel's tasklist.
     pub sticky: bool,
-    #[allow(dead_code)]
     pub above: bool,
-    #[allow(dead_code)]
     pub below: bool,
+    pub skip_taskbar: bool,
+    pub skip_pager: bool,
+    pub demands_attention: bool,
 
     pub transient_for: Option<Window>,
     /// Set when the client draws its own decorations through `_MOTIF_WM_HINTS`.
@@ -285,6 +330,14 @@ impl Client {
             0,
             1024,
         );
+        let state_cookie = x11.conn.get_property(
+            false,
+            window,
+            x11.atoms.net_wm_state,
+            AtomEnum::ANY,
+            0,
+            1024,
+        );
 
         let name = property_value(name_cookie);
         let wm_name = property_value(wm_name_cookie);
@@ -301,6 +354,27 @@ impl Client {
             property_cardinals(transient_cookie).and_then(|values| values.first().copied());
         // Recorded here so a later layout pass does not have to ask again.
         let syncs = property_cardinals(sync_cookie).is_some_and(|values| !values.is_empty());
+        let states = property_cardinals(state_cookie).unwrap_or_default();
+        let has = |atom: u32| states.contains(&atom);
+        // Docks, desktops, popups and notifications carry tasklist/pager
+        // exclusions and stickiness even when the client forgot to set them.
+        let always_on_workspace = matches!(kind, Kind::Dock | Kind::Desktop);
+        let skip_by_kind = matches!(
+            kind,
+            Kind::Dock
+                | Kind::Desktop
+                | Kind::Menu
+                | Kind::Notification
+                | Kind::Tooltip
+                | Kind::Splash
+        );
+        let sticky = has(x11.atoms.net_wm_state_sticky) || always_on_workspace;
+        let above = has(x11.atoms.net_wm_state_above)
+            || matches!(kind, Kind::Menu | Kind::Notification | Kind::Tooltip);
+        let below = has(x11.atoms.net_wm_state_below) || kind.is_below();
+        let skip_taskbar = has(x11.atoms.net_wm_state_skip_taskbar) || skip_by_kind;
+        let skip_pager = has(x11.atoms.net_wm_state_skip_pager) || skip_by_kind;
+        let demands_attention = has(x11.atoms.net_wm_state_demands_attention);
 
         Self {
             window,
@@ -322,11 +396,16 @@ impl Client {
             maximized_vert: false,
             maximized_horz: false,
             hidden: false,
+            minimized: false,
+            parked: false,
             floating: false,
             tab_hidden: false,
-            sticky: false,
-            above: kind.is_above(),
-            below: kind.is_below(),
+            sticky,
+            above,
+            below,
+            skip_taskbar,
+            skip_pager,
+            demands_attention,
             transient_for,
             decorated,
             hints,
