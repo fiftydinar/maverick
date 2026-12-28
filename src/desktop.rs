@@ -7,6 +7,7 @@
 //! entries themselves.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -111,9 +112,33 @@ fn scan_all() -> Vec<DesktopEntry> {
         }
     }
 
-    entries.extend(crate::appimage::entries());
+    // Cached AppImage entries are additional launcher entries unless an
+    // installed desktop file (AM's `*-AM` entry, for example) already launches
+    // the same file through a symlink or wrapper.
+    let cached = crate::appimage::entries();
+    if !cached.is_empty() {
+        let desktop_files: HashSet<(u64, u64)> = entries
+            .iter()
+            .filter_map(|entry| file_identity(Path::new(&entry.executable)))
+            .collect();
+        for entry in cached {
+            let duplicate = entry
+                .appimage
+                .as_deref()
+                .and_then(file_identity)
+                .is_some_and(|identity| desktop_files.contains(&identity));
+            if !duplicate && seen.insert(entry.id.clone()) {
+                entries.push(entry);
+            }
+        }
+    }
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 /// Resolve one application by desktop id, by name, or by executable.
@@ -1200,5 +1225,23 @@ mod tests {
                 .id,
             "/home/user/Downloads/Foo.AppImage"
         );
+    }
+
+    #[test]
+    fn desktop_launchers_and_cached_bundles_share_file_identity() {
+        let base =
+            std::env::temp_dir().join(format!("maverick-desktop-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bundle = base.join("BlueDove.AppImage");
+        std::fs::write(&bundle, b"bundle").unwrap();
+        let link = base.join("blue-dove");
+        std::os::unix::fs::symlink(&bundle, &link).unwrap();
+        let other = base.join("other");
+        std::fs::write(&other, b"other").unwrap();
+        let bundle_id = file_identity(&bundle).unwrap();
+        assert_eq!(file_identity(&link), Some(bundle_id));
+        assert_ne!(file_identity(&other), Some(bundle_id));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

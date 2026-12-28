@@ -12,7 +12,9 @@
 //! still names the backing file for `mount_*` mounts (including AM's dwarfs
 //! bundles).
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -22,6 +24,9 @@ use crate::desktop::DesktopEntry;
 
 const CACHE_DIR: &str = "maverick/appimages";
 const META_FILE: &str = "meta.toml";
+/// Refuse to copy an absurdly large file (or a mistaken `.DirIcon` symlink to
+/// a huge asset) into the cache while handling a window map.
+const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedMeta {
@@ -34,16 +39,25 @@ struct CachedMeta {
 }
 
 fn cache_root() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
-        if !path.is_empty() {
-            return Some(PathBuf::from(path).join(CACHE_DIR));
+    cache_root_from(
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn cache_root_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(path) = xdg_cache_home {
+        let path = Path::new(path);
+        // XDG Base Directory says a relative value must be ignored.
+        if !path.as_os_str().is_empty() && path.is_absolute() {
+            return Some(path.join(CACHE_DIR));
         }
     }
-    let home = std::env::var_os("HOME")?;
-    if home.is_empty() {
+    let home = Path::new(home?);
+    if !home.is_absolute() {
         return None;
     }
-    Some(PathBuf::from(home).join(".cache").join(CACHE_DIR))
+    Some(home.join(".cache").join(CACHE_DIR))
 }
 
 /// Short, stable key for a canonical path. Cache directory names only need to
@@ -116,6 +130,79 @@ fn mount_root_for_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn has_appimage_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
+}
+
+fn parent_has_bundle_markers(parent: &Path) -> bool {
+    parent.join(".DirIcon").is_file()
+        || parent.join("AppRun").is_file()
+        || parent.join("AM-VERIFIED").is_file()
+}
+
+/// Whether a path looks like an AppImage or an extensionless self-contained
+/// bundle (AM's portable layout sits next to `AM-VERIFIED` / `.DirIcon` /
+/// `AppRun`).
+fn is_bundle_path(path: &Path) -> bool {
+    has_appimage_extension(path) || path.parent().is_some_and(parent_has_bundle_markers)
+}
+
+fn decode_mountinfo_field(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && index + 3 < bytes.len()
+            && let (Some(a), Some(b), Some(c)) = (
+                octal_digit(bytes[index + 1]),
+                octal_digit(bytes[index + 2]),
+                octal_digit(bytes[index + 3]),
+            )
+        {
+            out.push((a << 6) | (b << 3) | c);
+            index += 4;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    PathBuf::from(OsString::from_vec(out))
+}
+
+fn octal_digit(byte: u8) -> Option<u8> {
+    (b'0'..=b'7').contains(&byte).then_some(byte - b'0')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountInfo {
+    mount_point: PathBuf,
+    source: PathBuf,
+}
+
+fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+    let mut mounts = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some(mount_point) = fields.get(4) else {
+            continue;
+        };
+        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        let Some(source) = fields.get(separator + 2) else {
+            continue;
+        };
+        mounts.push(MountInfo {
+            mount_point: decode_mountinfo_field(mount_point),
+            source: decode_mountinfo_field(source),
+        });
+    }
+    mounts
+}
+
 fn read_environ(proc_dir: &Path, key: &str) -> Option<PathBuf> {
     let bytes = fs::read(proc_dir.join("environ")).ok()?;
     let prefix = format!("{key}=");
@@ -147,12 +234,7 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
         let path = Path::new(text);
         if let Some(root) = mount_root_for_path(path) {
             appdir = Some(root);
-        } else if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
-            && path.is_file()
-        {
+        } else if has_appimage_extension(path) && path.is_file() {
             appimage.get_or_insert_with(|| path.to_path_buf());
         }
     }
@@ -162,20 +244,12 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
             && let Some(root) = mount_root_for_path(&exe)
         {
             appdir = Some(root);
-        } else if appimage.is_none()
-            && exe
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
-            && exe.is_file()
-        {
+        } else if appimage.is_none() && has_appimage_extension(&exe) && exe.is_file() {
             appimage = Some(exe);
         } else if appimage.is_none()
             && appdir.is_none()
             && let Some(parent) = exe.parent()
-            && (parent.join(".DirIcon").is_file()
-                || parent.join("AppRun").is_file()
-                || parent.join("AM-VERIFIED").is_file())
+            && parent_has_bundle_markers(parent)
         {
             appdir = Some(parent.to_path_buf());
             appimage = Some(exe);
@@ -190,33 +264,26 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
         let target_appdir = appdir.clone();
         let target_image = appimage.as_ref().map(|path| canonical(path));
         if let Ok(mountinfo) = fs::read_to_string(proc_dir.join("mountinfo")) {
-            for line in mountinfo.lines() {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                let Some(mount_point) = fields.get(4).map(PathBuf::from) else {
-                    continue;
-                };
-                let Some(separator) = fields.iter().position(|field| *field == "-") else {
-                    continue;
-                };
-                let Some(source) = fields.get(separator + 2).map(PathBuf::from) else {
-                    continue;
-                };
-                let matches_dir = target_appdir.as_deref() == Some(mount_point.as_path());
-                let matches_image = target_image
-                    .as_deref()
-                    .is_some_and(|image| source == image || canonical(&source) == image);
+            for mount in parse_mountinfo(&mountinfo) {
+                let matches_dir = target_appdir.as_deref() == Some(mount.mount_point.as_path());
+                let matches_image = target_image.as_deref().is_some_and(|image| {
+                    mount.source == *image
+                        || (mount.source.file_name() == image.file_name()
+                            && mount.source.is_file()
+                            && canonical(&mount.source) == *image)
+                });
                 if !matches_dir && !matches_image {
                     continue;
                 }
-                if matches_dir && appimage.is_none() && source.is_file() {
-                    appimage = Some(source);
+                if matches_dir && appimage.is_none() && mount.source.is_file() {
+                    appimage = Some(mount.source);
                 }
                 if matches_image
                     && appdir
                         .as_deref()
                         .is_none_or(|dir| !appdir_from_mount_point(dir))
                 {
-                    appdir = Some(mount_point);
+                    appdir = Some(mount.mount_point);
                 }
                 if appdir.is_some() && appimage.is_some() {
                     break;
@@ -376,24 +443,41 @@ fn entries_in(root: &Path) -> Vec<DesktopEntry> {
     entries
 }
 
-/// Resolve an AppImage path that has not necessarily run yet.
+/// Resolve an AppImage or extensionless bundle path that has not necessarily
+/// run yet. Arbitrary files are rejected unless they are a cached bundle or
+/// carry the standard bundle markers next to them.
 pub fn entry_for_path(path: &Path) -> Option<DesktopEntry> {
+    entry_for_path_in(path, cache_root().as_deref())
+}
+
+fn entry_for_path_in(path: &Path, cache_root: Option<&Path>) -> Option<DesktopEntry> {
     if !path.is_file() {
         return None;
     }
     let path = canonical(path);
-    let dir = cache_root()?.join(cache_key(&path));
-    if let Some(meta) = read_meta(&dir)
-        && meta.path == path.to_string_lossy()
-        && let Some(entry) = entry_from_meta(&dir, meta)
-    {
-        return Some(entry);
+    let path_string = path.to_string_lossy().into_owned();
+    let (mtime_ns, size) = file_stamp(&path)?;
+
+    if let Some(root) = cache_root {
+        let dir = root.join(cache_key(&path));
+        if let Some(meta) = read_meta(&dir)
+            && meta.path == path_string
+            && meta.mtime_ns == mtime_ns
+            && meta.size == size
+            && let Some(entry) = entry_from_meta(&dir, meta)
+        {
+            return Some(entry);
+        }
     }
+
+    if !is_bundle_path(&path) {
+        return None;
+    }
+
     let (name, icon) = image_metadata(&path, None);
     let icon_string = icon
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let path_string = path.to_string_lossy().into_owned();
     Some(DesktopEntry {
         id: path_string.clone(),
         name,
@@ -426,7 +510,13 @@ fn write_cache(
     }
 
     fs::create_dir_all(&dir).ok()?;
-    let icon_file = match icon_source.and_then(|source| fs::read(source).ok()) {
+    let icon_bytes = icon_source.and_then(|source| {
+        let metadata = fs::metadata(source).ok()?;
+        (metadata.len() > 0 && metadata.len() <= MAX_ICON_BYTES)
+            .then(|| fs::read(source).ok())
+            .flatten()
+    });
+    let icon_file = match icon_bytes {
         Some(bytes) if !bytes.is_empty() => {
             let name = format!("icon-{}", bytes_key(&bytes));
             let icon_path = dir.join(&name);
@@ -507,6 +597,87 @@ mod tests {
             Some(Path::new("/tmp/.mount_foo123"))
         );
         assert_eq!(mount_root_for_path(Path::new("/usr/bin/foo")), None);
+    }
+
+    #[test]
+    fn mountinfo_fields_decode_octal_escapes() {
+        assert_eq!(
+            decode_mountinfo_field(r"/tmp/sp\040ace\134dir"),
+            PathBuf::from("/tmp/sp ace\\dir")
+        );
+        let line =
+            r"1 0 0:1 / /tmp/my\040mount rw - fuse.dwarfs /home/user/My\040Apps/Foo.AppImage ro";
+        let mounts = parse_mountinfo(line);
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_point, PathBuf::from("/tmp/my mount"));
+        assert_eq!(
+            mounts[0].source,
+            PathBuf::from("/home/user/My Apps/Foo.AppImage")
+        );
+    }
+
+    #[test]
+    fn relative_xdg_cache_home_is_ignored() {
+        let root = cache_root_from(
+            Some(OsStr::new("relative/cache")),
+            Some(OsStr::new("/home/user")),
+        );
+        assert_eq!(
+            root.as_deref(),
+            Some(Path::new("/home/user/.cache/maverick/appimages"))
+        );
+        let root = cache_root_from(
+            Some(OsStr::new("/var/cache/user")),
+            Some(OsStr::new("/home/user")),
+        );
+        assert_eq!(
+            root.as_deref(),
+            Some(Path::new("/var/cache/user/maverick/appimages"))
+        );
+    }
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("maverick-appimage-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn extensionless_bundle_can_resolve_before_first_run_and_stale_cache_refreshes() {
+        let base = temp_base("entry");
+        let bundle_dir = base.join("bundle");
+        fs::create_dir_all(bundle_dir.join("icons")).unwrap();
+        fs::write(bundle_dir.join("AM-VERIFIED"), b"ok").unwrap();
+        let image = bundle_dir.join("blue-dove");
+        fs::write(&image, b"binary").unwrap();
+        fs::write(bundle_dir.join("icons").join("blue-dove"), b"icon").unwrap();
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let other = plain.join("notes");
+        fs::write(&other, b"not a bundle").unwrap();
+        let root = base.join("cache");
+
+        let entry = entry_for_path_in(&image, Some(&root)).expect("AM bundle markers");
+        assert_eq!(entry.name, "blue-dove");
+        assert_eq!(entry.appimage.as_deref(), Some(image.as_path()));
+        assert!(entry.icon.ends_with("icons/blue-dove"));
+        assert!(
+            entry_for_path_in(&other, Some(&root)).is_none(),
+            "an ordinary extensionless file is not a bundle"
+        );
+
+        write_cache(&root, &image, "Cached Name", None).unwrap();
+        let cached = entry_for_path_in(&image, Some(&root)).unwrap();
+        assert_eq!(cached.name, "Cached Name");
+        fs::write(&image, b"binary updated and longer").unwrap();
+        let refreshed = entry_for_path_in(&image, Some(&root)).unwrap();
+        assert_eq!(
+            refreshed.name, "blue-dove",
+            "updated stamp must not reuse the old cached name"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

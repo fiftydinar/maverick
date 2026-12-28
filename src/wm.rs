@@ -4107,12 +4107,16 @@ impl Wm {
                 // no frame) to minimise it, switch workspace or hide a tab
                 // sends an UnmapNotify whose event window is the client
                 // itself. That is our own hide, not the client withdrawing.
-                let hidden_by_wm = self.clients.iter().any(|client| {
-                    client.window == event.window
-                        && (client.hidden || client.tab_hidden || client.minimized)
-                });
+                // A framed client that withdraws into its frame must still be
+                // unmanaged even while it was hidden.
+                let hidden_unframed = from_client
+                    && self.clients.iter().any(|client| {
+                        client.window == event.window
+                            && client.frame.is_none()
+                            && (client.hidden || client.tab_hidden)
+                    });
 
-                if !synthetic && !hidden_by_wm && (from_client || from_frame) {
+                if unmap_is_withdrawal(synthetic, from_client, from_frame, hidden_unframed) {
                     tracing::debug!(
                         window = event.window,
                         event_window = event.event,
@@ -7065,6 +7069,17 @@ fn is_floating(client: &Client) -> bool {
     client.floating || !client.can_tile()
 }
 
+/// Whether an UnmapNotify describes a client withdrawing rather than the WM
+/// hiding an unframed client it manages.
+fn unmap_is_withdrawal(
+    synthetic: bool,
+    from_client: bool,
+    from_frame: bool,
+    hidden_unframed: bool,
+) -> bool {
+    !synthetic && (from_client || from_frame) && !(from_client && hidden_unframed)
+}
+
 fn parse_direction(text: &str) -> Option<Direction> {
     match text {
         "left" => Some(Direction::Left),
@@ -7244,5 +7259,33 @@ mod strut_tests {
             strut.reserved_for(&out, 1280, 720, Some(panel)),
             (0, 0, 40, 0)
         );
+    }
+}
+
+#[cfg(test)]
+mod unmap_tests {
+    use super::unmap_is_withdrawal;
+
+    #[test]
+    fn wm_hidden_unframed_unmap_is_not_a_withdrawal() {
+        assert!(!unmap_is_withdrawal(false, true, false, true));
+    }
+
+    #[test]
+    fn visible_unframed_withdrawal_is_unmanaged() {
+        assert!(unmap_is_withdrawal(false, true, false, false));
+    }
+
+    #[test]
+    fn framed_withdrawal_is_unmanaged_even_when_hidden() {
+        // Wine-style withdrawal into the frame reports event == frame, not the
+        // client window, so hidden_unframed is false for it.
+        assert!(unmap_is_withdrawal(false, false, true, false));
+    }
+
+    #[test]
+    fn synthetic_or_unrelated_unmaps_are_ignored() {
+        assert!(!unmap_is_withdrawal(true, true, false, false));
+        assert!(!unmap_is_withdrawal(false, false, false, false));
     }
 }

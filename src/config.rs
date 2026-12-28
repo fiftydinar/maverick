@@ -355,10 +355,8 @@ impl DockEntry {
             },
             None => {
                 let path = Path::new(query);
-                let appimage = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
+                let looks_like_path = path.is_absolute() || query.contains('/');
+                let appimage = (looks_like_path && path.is_file())
                     .then(|| crate::appimage::entry_for_path(path))
                     .flatten();
                 if let Some(entry) = appimage {
@@ -1188,5 +1186,25 @@ pinned = ["other"]
         let two = entry("/home/user/Apps/Foo.AppImage");
         assert_ne!(one.key(), two.key());
         assert_eq!(one.key(), "/home/user/Downloads/Foo.AppImage");
+    }
+
+    #[test]
+    fn extensionless_bundle_pin_resolves_before_first_run() {
+        let base =
+            std::env::temp_dir().join(format!("maverick-dock-pin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("AM-VERIFIED"), b"ok").unwrap();
+        let bundle = base.join("blue-dove");
+        std::fs::write(&bundle, b"binary").unwrap();
+        let query = bundle.to_string_lossy().into_owned();
+        let entry = DockEntry::resolve_from(&query, &[]);
+        assert_eq!(
+            entry.appimage.as_deref(),
+            Some(bundle.as_path()),
+            "an extensionless AM bundle can be pinned before it runs"
+        );
+        assert_eq!(entry.name, "blue-dove");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
