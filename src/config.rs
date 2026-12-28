@@ -1194,15 +1194,14 @@ pinned = ["other"]
             std::env::temp_dir().join(format!("maverick-dock-pin-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        std::fs::write(base.join("AM-VERIFIED"), b"ok").unwrap();
         let bundle = base.join("blue-dove");
-        std::fs::write(&bundle, b"binary").unwrap();
+        std::fs::write(&bundle, b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0").unwrap();
         let query = bundle.to_string_lossy().into_owned();
         let entry = DockEntry::resolve_from(&query, &[]);
         assert_eq!(
             entry.appimage.as_deref(),
             Some(bundle.as_path()),
-            "an extensionless AM bundle can be pinned before it runs"
+            "an extensionless AppImage can be pinned before it runs"
         );
         assert_eq!(entry.name, "blue-dove");
         let _ = std::fs::remove_dir_all(&base);

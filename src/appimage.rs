@@ -8,9 +8,8 @@
 //! `WM_CLASS`, and keeps the entry available after the process exits.
 //!
 //! Nothing here executes the image. When a process exposes `APPIMAGE`/`APPDIR`
-//! we read the mount it already made; otherwise the mount table of the process
-//! still names the backing file for `mount_*` mounts (including AM's dwarfs
-//! bundles).
+//! we read the mount it already made; otherwise the process's mount table
+//! still names the backing file for `mount_*` mounts.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -136,17 +135,30 @@ fn has_appimage_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
 }
 
-fn parent_has_bundle_markers(parent: &Path) -> bool {
-    parent.join(".DirIcon").is_file()
-        || parent.join("AppRun").is_file()
-        || parent.join("AM-VERIFIED").is_file()
+/// AppImage type 1/2 files are ELF executables with the `AI\x01` / `AI\x02`
+/// magic at offset 8. Reading the header avoids treating an unrelated file
+/// with an `.AppImage` name (or an extensionless executable) as an image.
+fn has_appimage_magic(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    &header[..4] == b"\x7fELF" && (&header[8..11] == b"AI\x01" || &header[8..11] == b"AI\x02")
 }
 
-/// Whether a path looks like an AppImage or an extensionless self-contained
-/// bundle (AM's portable layout sits next to `AM-VERIFIED` / `.DirIcon` /
-/// `AppRun`).
+/// A self-contained AppDir extracted on disk has these at its root; the
+/// executable inside can be a script or a wrapper without AppImage magic.
+fn parent_has_appdir_markers(parent: &Path) -> bool {
+    parent.join(".DirIcon").is_file() || parent.join("AppRun").is_file()
+}
+
+/// Whether a path looks like an AppImage or an extracted AppDir executable.
 fn is_bundle_path(path: &Path) -> bool {
-    has_appimage_extension(path) || path.parent().is_some_and(parent_has_bundle_markers)
+    path.is_file()
+        && (has_appimage_magic(path) || path.parent().is_some_and(parent_has_appdir_markers))
 }
 
 fn decode_mountinfo_field(raw: &str) -> PathBuf {
@@ -234,7 +246,7 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
         let path = Path::new(text);
         if let Some(root) = mount_root_for_path(path) {
             appdir = Some(root);
-        } else if has_appimage_extension(path) && path.is_file() {
+        } else if has_appimage_extension(path) && path.is_file() && has_appimage_magic(path) {
             appimage.get_or_insert_with(|| path.to_path_buf());
         }
     }
@@ -244,12 +256,16 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
             && let Some(root) = mount_root_for_path(&exe)
         {
             appdir = Some(root);
-        } else if appimage.is_none() && has_appimage_extension(&exe) && exe.is_file() {
+        } else if appimage.is_none()
+            && has_appimage_extension(&exe)
+            && exe.is_file()
+            && has_appimage_magic(&exe)
+        {
             appimage = Some(exe);
         } else if appimage.is_none()
             && appdir.is_none()
             && let Some(parent) = exe.parent()
-            && parent_has_bundle_markers(parent)
+            && (has_appimage_magic(&exe) || parent_has_appdir_markers(parent))
         {
             appdir = Some(parent.to_path_buf());
             appimage = Some(exe);
@@ -294,7 +310,10 @@ fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
 
     let appimage = appimage?;
     let appimage = canonical(&appimage);
-    if !appimage.is_file() {
+    let extracted_appdir = appdir
+        .as_deref()
+        .is_some_and(|dir| dir != appimage.as_path() && parent_has_appdir_markers(dir));
+    if !appimage.is_file() || !(has_appimage_magic(&appimage) || extracted_appdir) {
         return None;
     }
     Some((appimage, appdir))
@@ -368,7 +387,8 @@ fn image_metadata(image: &Path, appdir: Option<&Path>) -> (String, Option<PathBu
         }
     }
 
-    // AM's portable layout keeps the icon next to the wrapper, in `icons/`.
+    // Portable/extracted bundles sometimes keep the icon next to the
+    // executable, in `icons/` or beside it.
     if icon.is_none() {
         let base = image
             .file_stem()
@@ -607,13 +627,32 @@ mod tests {
     }
 
     #[test]
+    fn appimage_magic_accepts_type_1_and_2_only() {
+        let base = temp_base("magic");
+        let type1 = base.join("type1");
+        fs::write(&type1, b"\x7fELF\x01\x01\x01\0AI\x01\0\0\0\0").unwrap();
+        let type2 = base.join("type2");
+        fs::write(&type2, b"\x7fELF\x02\x01\x01\0AI\x02\0\0\0\0").unwrap();
+        let elf = base.join("elf");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0").unwrap();
+        let short = base.join("short");
+        fs::write(&short, b"\x7fELF").unwrap();
+        assert!(has_appimage_magic(&type1));
+        assert!(has_appimage_magic(&type2));
+        assert!(!has_appimage_magic(&elf));
+        assert!(!has_appimage_magic(&short));
+        assert!(!has_appimage_magic(&base.join("missing")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn mountinfo_fields_decode_octal_escapes() {
         assert_eq!(
             decode_mountinfo_field(r"/tmp/sp\040ace\134dir"),
             PathBuf::from("/tmp/sp ace\\dir")
         );
         let line =
-            r"1 0 0:1 / /tmp/my\040mount rw - fuse.dwarfs /home/user/My\040Apps/Foo.AppImage ro";
+            r"1 0 0:1 / /tmp/my\040mount rw - fuse.appimage /home/user/My\040Apps/Foo.AppImage ro";
         let mounts = parse_mountinfo(line);
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].mount_point, PathBuf::from("/tmp/my mount"));
@@ -656,17 +695,18 @@ mod tests {
         let base = temp_base("entry");
         let bundle_dir = base.join("bundle");
         fs::create_dir_all(bundle_dir.join("icons")).unwrap();
-        fs::write(bundle_dir.join("AM-VERIFIED"), b"ok").unwrap();
         let image = bundle_dir.join("blue-dove");
-        fs::write(&image, b"binary").unwrap();
+        fs::write(&image, b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0").unwrap();
         fs::write(bundle_dir.join("icons").join("blue-dove"), b"icon").unwrap();
         let plain = base.join("plain");
         fs::create_dir_all(&plain).unwrap();
         let other = plain.join("notes");
         fs::write(&other, b"not a bundle").unwrap();
+        let fake = plain.join("Fake.AppImage");
+        fs::write(&fake, b"not an elf").unwrap();
         let root = base.join("cache");
 
-        let entry = entry_for_path_in(&image, Some(&root)).expect("AM bundle markers");
+        let entry = entry_for_path_in(&image, Some(&root)).expect("extensionless AppImage");
         assert_eq!(entry.name, "blue-dove");
         assert_eq!(entry.appimage.as_deref(), Some(image.as_path()));
         assert!(entry.icon.ends_with("icons/blue-dove"));
@@ -674,11 +714,15 @@ mod tests {
             entry_for_path_in(&other, Some(&root)).is_none(),
             "an ordinary extensionless file is not a bundle"
         );
+        assert!(
+            entry_for_path_in(&fake, Some(&root)).is_none(),
+            "a non-ELF file named .AppImage is rejected"
+        );
 
         write_cache(&root, &image, "Cached Name", None).unwrap();
         let cached = entry_for_path_in(&image, Some(&root)).unwrap();
         assert_eq!(cached.name, "Cached Name");
-        fs::write(&image, b"binary updated and longer").unwrap();
+        fs::write(&image, b"\x7fELF\x02\x01\x01\x00AI\x02updated").unwrap();
         let refreshed = entry_for_path_in(&image, Some(&root)).unwrap();
         assert_eq!(
             refreshed.name, "blue-dove",
