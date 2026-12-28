@@ -1176,6 +1176,7 @@ fn output_dpi(conn: &RustConnection, root: Window) -> Option<f64> {
 
 fn display_scale(conn: &RustConnection, screen: &x11rb::protocol::xproto::Screen) -> f64 {
     let dpi = output_dpi(conn, screen.root)
+        .or_else(|| maverick_ui::display::preferred_dpi(conn, screen.root, false).map(f64::from))
         .or_else(|| xft_dpi(conn, screen.root))
         .or_else(|| std::env::var("XFT_DPI").ok()?.parse().ok())
         .or_else(|| {
@@ -1270,9 +1271,10 @@ fn run() -> Result<()> {
         title,
     )?;
     conn.map_window(window)?;
-    if let Err(err) = maverick_ui::display::apply(&conn, screen.root, false) {
-        tracing::warn!(%err, "cannot apply the display DPI settings");
-    }
+    // The greeter may run on its own X server or inside another session such
+    // as XFCE; only read the configured/session DPI for our own UI scale and
+    // never rewrite the session's RandR output properties. The user session's
+    // window manager owns applying DPI once it starts.
     let scale = display_scale(&conn, screen);
     let cursor_size = (24.0 * scale).round().max(1.0) as u32;
     if let Err(err) = maverick_ui::cursor::install_with_size(&conn, window, root, cursor_size) {

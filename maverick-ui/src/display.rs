@@ -70,6 +70,30 @@ pub fn apply<C: Connection>(conn: &C, root: Window, user: bool) -> Result<()> {
     Ok(())
 }
 
+/// The DPI a Maverick session would apply to the first monitor output, without
+/// writing any RandR output property.
+///
+/// The greeter runs before a window manager and must size itself, but it may
+/// also run inside another session whose DPI should not be touched. This gives
+/// it the configured (or resolution-derived) scale read-only.
+pub fn preferred_dpi<C: Connection>(conn: &C, root: Window, user: bool) -> Option<i32> {
+    let settings = load(user).unwrap_or_default();
+    let monitors = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
+    for monitor in &monitors.monitors {
+        if let Some(output) = monitor.outputs.first() {
+            let name = conn
+                .get_atom_name(*output)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+                .unwrap_or_default();
+            let rule = settings.outputs.get(&name).unwrap_or(&settings.base);
+            return Some(resolve_dpi(rule, monitor.width, monitor.height));
+        }
+    }
+    None
+}
+
 fn resolve_dpi(rule: &Rule, width: u16, height: u16) -> i32 {
     let auto_scale = if height > 0 {
         f64::from(height) / REFERENCE_HEIGHT
