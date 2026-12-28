@@ -458,19 +458,26 @@ fn entry_for_path_in(path: &Path, cache_root: Option<&Path>) -> Option<DesktopEn
     let path_string = path.to_string_lossy().into_owned();
     let (mtime_ns, size) = file_stamp(&path)?;
 
+    let mut known_bundle = false;
     if let Some(root) = cache_root {
         let dir = root.join(cache_key(&path));
         if let Some(meta) = read_meta(&dir)
             && meta.path == path_string
-            && meta.mtime_ns == mtime_ns
-            && meta.size == size
-            && let Some(entry) = entry_from_meta(&dir, meta)
         {
-            return Some(entry);
+            if meta.mtime_ns == mtime_ns
+                && meta.size == size
+                && let Some(entry) = entry_from_meta(&dir, meta)
+            {
+                return Some(entry);
+            }
+            // The path was previously detected as an AppImage even if its file
+            // name has no extension and its parent carries no bundle markers;
+            // keep resolving it as a bundle across updates.
+            known_bundle = true;
         }
     }
 
-    if !is_bundle_path(&path) {
+    if !known_bundle && !is_bundle_path(&path) {
         return None;
     }
 
@@ -677,6 +684,18 @@ mod tests {
             refreshed.name, "blue-dove",
             "updated stamp must not reuse the old cached name"
         );
+
+        // An AppImage detected from APPIMAGE may live under an extensionless
+        // name with no parent markers. Once cached, an update must still
+        // resolve as a bundle rather than disappearing.
+        let env_bundle = base.join("env-bundle");
+        fs::write(&env_bundle, b"first").unwrap();
+        write_cache(&root, &env_bundle, "Env Bundle", None).unwrap();
+        fs::write(&env_bundle, b"second, longer").unwrap();
+        let resolved = entry_for_path_in(&env_bundle, Some(&root))
+            .expect("a cached bundle without markers stays resolvable");
+        assert_eq!(resolved.name, "env-bundle");
+        assert_eq!(resolved.appimage.as_deref(), Some(env_bundle.as_path()));
         let _ = fs::remove_dir_all(&base);
     }
 

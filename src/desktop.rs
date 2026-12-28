@@ -114,7 +114,7 @@ fn scan_all() -> Vec<DesktopEntry> {
 
     // Cached AppImage entries are additional launcher entries unless an
     // installed desktop file (AM's `*-AM` entry, for example) already launches
-    // the same file through a symlink or wrapper.
+    // that same file, directly or through a symlink.
     let cached = crate::appimage::entries();
     if !cached.is_empty() {
         let desktop_files: HashSet<(u64, u64)> = entries
