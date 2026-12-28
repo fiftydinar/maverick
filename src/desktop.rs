@@ -28,6 +28,11 @@ pub struct DesktopEntry {
     /// order and with localized names. These are shortcuts of this application,
     /// not applications themselves.
     pub actions: Vec<DesktopAction>,
+    /// The canonical path of the AppImage or self-contained bundle this entry
+    /// describes, when it came from `appimage` rather than a desktop file.
+    /// This is the application's identity: two copies at different paths stay
+    /// separate even when their window classes are identical.
+    pub appimage: Option<PathBuf>,
 }
 
 /// The fields and localized names of one `[Desktop Action ...]` group.
@@ -106,6 +111,7 @@ fn scan_all() -> Vec<DesktopEntry> {
         }
     }
 
+    entries.extend(crate::appimage::entries());
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries
 }
@@ -117,6 +123,18 @@ fn scan_all() -> Vec<DesktopEntry> {
 /// index once and use [`resolve_in`].
 pub fn resolve_in(entries: &[DesktopEntry], query: &str) -> Option<DesktopEntry> {
     let needle = query.to_lowercase();
+
+    if query.contains('/') {
+        let path = Path::new(query);
+        let canonical = std::fs::canonicalize(path).ok();
+        if let Some(found) = entries.iter().find(|entry| {
+            entry.appimage.as_deref().is_some_and(|app| {
+                app == path || canonical.as_deref() == Some(app) || app.to_string_lossy() == query
+            })
+        }) {
+            return Some(found.clone());
+        }
+    }
 
     if let Some(found) = entries
         .iter()
@@ -163,7 +181,8 @@ pub fn for_window<'a>(
     // one per-entry fallback pass lets an earlier, loosely matching desktop id
     // steal a window from its exact class match (and consequently its icon).
     if let Some(entry) = entries.iter().find(|entry| {
-        !class.is_empty()
+        entry.appimage.is_none()
+            && !class.is_empty()
             && entry
                 .wm_class
                 .as_deref()
@@ -173,6 +192,9 @@ pub fn for_window<'a>(
     }
 
     entries.iter().find(|entry| {
+        if entry.appimage.is_some() {
+            return false;
+        }
         let id = entry.id.to_lowercase();
         let base = id.strip_suffix("-am").unwrap_or(&id);
         let executable = Path::new(&entry.executable)
@@ -391,7 +413,51 @@ fn parse_text(path: &Path, text: &str) -> ParsedDesktop {
         icon,
         wm_class,
         actions,
+        appimage: None,
     })
+}
+
+/// Read the display name and icon name from desktop metadata embedded in a
+/// bundle (an AppImage root `.desktop` file, for example), without requiring
+/// the rest of the desktop entry to be valid or installed.
+pub(crate) fn desktop_name_and_icon(text: &str) -> (Option<String>, Option<String>) {
+    let mut group = String::new();
+    let mut fields = HashMap::<String, String>::new();
+    let mut localized_names = HashMap::<String, String>::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            group = line[1..line.len() - 1].to_string();
+            continue;
+        }
+        if group != "Desktop Entry" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = unescape_value(value.trim());
+        if let Some(locale) = key
+            .strip_prefix("Name[")
+            .and_then(|key| key.strip_suffix(']'))
+        {
+            localized_names.insert(locale.to_string(), value);
+        } else {
+            fields.insert(key.to_string(), value);
+        }
+    }
+
+    let name = local_name(&fields, &localized_names);
+    let icon = fields
+        .get("Icon")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    (name, icon)
 }
 
 /// Read the `[Desktop Action ...]` groups named by `Actions=`, in declared
@@ -833,7 +899,7 @@ fn flatpak_is_distrobox_shim(program: &str) -> bool {
 /// Quote one parsed Exec argument for `sh -c`. Desktop Exec is not shell code;
 /// quoting here preserves its argument boundaries and prevents shell operators
 /// or metacharacters in a desktop file from being executed.
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg
             .bytes()
@@ -960,6 +1026,7 @@ mod tests {
             icon: "/opt/icons/adobe-flash-player".into(),
             wm_class: Some("flashplayer".into()),
             actions: Vec::new(),
+            appimage: None,
         };
 
         let entries = [entry];
@@ -979,6 +1046,7 @@ mod tests {
                 icon: "extension-puzzle".into(),
                 wm_class: None,
                 actions: Vec::new(),
+                appimage: None,
             },
             DesktopEntry {
                 id: "authenticator-AM".into(),
@@ -988,6 +1056,7 @@ mod tests {
                 icon: "authenticator".into(),
                 wm_class: Some("com.belmoussaoui.Authenticator".into()),
                 actions: Vec::new(),
+                appimage: None,
             },
         ];
 
@@ -1100,5 +1169,36 @@ mod tests {
 
         let roots = roots();
         assert!(roots.contains(&PathBuf::from("/run/host/usr/share/applications")));
+    }
+
+    #[test]
+    fn embedded_desktop_metadata_is_read_without_an_installed_entry() {
+        let text = "[Desktop Entry]\nType=Application\nName=Foo\nIcon=foo-icon\n";
+        assert_eq!(
+            desktop_name_and_icon(text),
+            (Some("Foo".into()), Some("foo-icon".into()))
+        );
+    }
+
+    #[test]
+    fn appimage_entries_are_not_matched_by_window_class() {
+        let app = DesktopEntry {
+            id: "/home/user/Downloads/Foo.AppImage".into(),
+            name: "Foo".into(),
+            exec: "/home/user/Downloads/Foo.AppImage".into(),
+            executable: "/home/user/Downloads/Foo.AppImage".into(),
+            icon: "/home/user/.cache/maverick/appimages/x/icon".into(),
+            wm_class: Some("foo".into()),
+            actions: Vec::new(),
+            appimage: Some(PathBuf::from("/home/user/Downloads/Foo.AppImage")),
+        };
+        let entries = [app];
+        assert!(for_window(&entries, "foo", "foo").is_none());
+        assert_eq!(
+            resolve_in(&entries, "/home/user/Downloads/Foo.AppImage")
+                .expect("the exact image path resolves the entry")
+                .id,
+            "/home/user/Downloads/Foo.AppImage"
+        );
     }
 }

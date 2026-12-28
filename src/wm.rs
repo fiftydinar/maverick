@@ -1343,6 +1343,12 @@ impl Wm {
         client.width = geometry.width;
         client.height = geometry.height;
         client.workspace = self.current_workspace;
+        // A running AppImage is identified by its image path and bundled
+        // icon, not by WM_CLASS. Resolve and cache it once when the window is
+        // managed; the dock and launcher read the cached entry afterwards.
+        if let Some(pid) = client.pid {
+            client.app_image = crate::appimage::detect(pid);
+        }
         // Dialogs, transients and other non-tileable windows are floating from
         // the start; ordinary toplevels take a slot in the tiling tree.
         client.floating = !client.can_tile();
@@ -6352,6 +6358,27 @@ impl Wm {
             }
         } else if event.atom == atoms.net_wm_strut_partial || event.atom == atoms.net_wm_strut {
             self.update_struts();
+        } else if event.atom == atoms.net_wm_pid {
+            // Some toolkits set _NET_WM_PID after the window is mapped. Try the
+            // AppImage lookup again once it appears.
+            if let Some(index) = self
+                .clients
+                .iter()
+                .position(|client| client.window == event.window)
+            {
+                let pid = self
+                    .x11
+                    .get_cardinals(event.window, atoms.net_wm_pid)
+                    .and_then(|values| values.first().copied());
+                self.clients[index].pid = pid;
+                if self.clients[index].app_image.is_none() {
+                    self.clients[index].app_image = pid.and_then(crate::appimage::detect);
+                    if self.clients[index].app_image.is_some() {
+                        self.update_client_list();
+                        self.refresh_dock();
+                    }
+                }
+            }
         } else if event.atom == atoms.net_wm_state {
             // A client asked for a state change through the property instead of
             // a ClientMessage; treat it the same way.

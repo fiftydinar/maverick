@@ -320,11 +320,17 @@ pub struct DockEntry {
     pub executable: String,
     pub icon: String,
     pub wm_class: Option<String>,
+    /// Canonical path when this entry is an AppImage/bundle. The path is the
+    /// application identity, so two copies with the same WM_CLASS stay apart.
+    pub appimage: Option<PathBuf>,
 }
 
 impl DockEntry {
     /// The key used to match a running window to this entry.
     pub fn key(&self) -> String {
+        if let Some(path) = &self.appimage {
+            return path.to_string_lossy().into_owned();
+        }
         self.wm_class.as_deref().unwrap_or(&self.id).to_lowercase()
     }
 
@@ -345,15 +351,37 @@ impl DockEntry {
                 executable: entry.executable,
                 icon: entry.icon,
                 wm_class: entry.wm_class,
+                appimage: entry.appimage,
             },
-            None => Self {
-                id: query.to_string(),
-                name: query.to_string(),
-                exec: query.to_string(),
-                executable: query.to_string(),
-                icon: query.to_string(),
-                wm_class: None,
-            },
+            None => {
+                let path = Path::new(query);
+                let appimage = path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
+                    .then(|| crate::appimage::entry_for_path(path))
+                    .flatten();
+                if let Some(entry) = appimage {
+                    return Self {
+                        id: entry.id,
+                        name: entry.name,
+                        exec: entry.exec,
+                        executable: entry.executable,
+                        icon: entry.icon,
+                        wm_class: entry.wm_class,
+                        appimage: entry.appimage,
+                    };
+                }
+                Self {
+                    id: query.to_string(),
+                    name: query.to_string(),
+                    exec: query.to_string(),
+                    executable: query.to_string(),
+                    icon: query.to_string(),
+                    wm_class: None,
+                    appimage: None,
+                }
+            }
         }
     }
 }
@@ -1143,5 +1171,22 @@ pinned = ["other"]
             .unwrap();
         assert_eq!(config.dock.pinned, vec!["reliabilitty"]);
         assert_eq!(config.bar.height, 40);
+    }
+
+    #[test]
+    fn appimage_dock_entries_use_the_path_as_identity() {
+        let entry = |path: &str| DockEntry {
+            id: path.to_string(),
+            name: "Same App".into(),
+            exec: crate::desktop::shell_quote(path),
+            executable: path.to_string(),
+            icon: "/tmp/icon".into(),
+            wm_class: None,
+            appimage: Some(PathBuf::from(path)),
+        };
+        let one = entry("/home/user/Downloads/Foo.AppImage");
+        let two = entry("/home/user/Apps/Foo.AppImage");
+        assert_ne!(one.key(), two.key());
+        assert_eq!(one.key(), "/home/user/Downloads/Foo.AppImage");
     }
 }

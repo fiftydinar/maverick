@@ -571,19 +571,36 @@ impl Dock {
         // A second window of the same application adds to the same item.
         let mut seen_running = std::collections::HashMap::<String, usize>::new();
         for client in running {
-            let entry =
-                crate::desktop::for_window(&desktop_entries, &client.class, &client.instance);
+            // AppImage identity is the image path, resolved from the window's
+            // process; WM_CLASS is only the fallback for ordinary clients.
+            let app_entry = if let Some(app) = client.app_image.as_ref() {
+                Some(app)
+            } else {
+                crate::desktop::for_window(&desktop_entries, &client.class, &client.instance)
+            };
             tracing::debug!(
                 window = client.window,
                 title = %client.title,
                 class = %client.class,
                 instance = %client.instance,
-                desktop = ?entry.map(|entry| entry.id.as_str()),
+                appimage = ?client
+                    .app_image
+                    .as_ref()
+                    .and_then(|app| app.appimage.as_ref())
+                    .map(|path| path.display().to_string()),
+                desktop = ?app_entry.map(|entry| entry.id.as_str()),
                 "matched running window for dock"
             );
-            let key = entry
-                .map(|entry| entry.id.to_lowercase())
-                .unwrap_or_else(|| client.class.to_lowercase());
+            let key = if let Some(app) = client.app_image.as_ref() {
+                app.appimage
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| app.id.clone())
+            } else {
+                app_entry
+                    .map(|entry| entry.id.to_lowercase())
+                    .unwrap_or_else(|| client.class.to_lowercase())
+            };
             if let Some(&index) = seen_running.get(&key) {
                 let item = &mut items[index];
                 if item.window.is_none() {
@@ -605,7 +622,7 @@ impl Dock {
                 key,
                 title: if !client.title.is_empty() {
                     client.title.clone()
-                } else if let Some(entry) = entry {
+                } else if let Some(entry) = app_entry {
                     entry.name.clone()
                 } else {
                     client.class.clone()
@@ -613,11 +630,11 @@ impl Dock {
                 exec: None,
                 window: Some(client.window),
                 windows: vec![client.window],
-                icon: entry
+                icon: app_entry
                     .map(|entry| entry.icon.clone())
                     .filter(|icon| !icon.is_empty())
                     .or(Some(fallback_icon)),
-                desktop: entry.cloned(),
+                desktop: app_entry.cloned(),
                 pinned: false,
                 focused: client.focused,
             });
@@ -1122,6 +1139,13 @@ fn first_letter(value: &str) -> String {
 
 /// Whether a running window belongs to a pinned entry.
 fn matches_entry(entry: &DockEntry, client: &Client) -> bool {
+    if let Some(path) = &entry.appimage {
+        return client
+            .app_image
+            .as_ref()
+            .and_then(|app| app.appimage.as_ref())
+            .is_some_and(|app_path| app_path == path);
+    }
     matches_identity(entry, &client.class, &client.instance)
 }
 
@@ -1193,6 +1217,7 @@ mod tests {
             executable: "/home/user/.local/bin/cpu-x".into(),
             icon: "/home/user/apps/cpu-x/icons/cpu-x".into(),
             wm_class: None,
+            appimage: None,
         };
 
         assert!(matches_identity(

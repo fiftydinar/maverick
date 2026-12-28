@@ -167,6 +167,8 @@ mod tests {
             title: String::new(),
             class: String::new(),
             instance: String::new(),
+            pid: None,
+            app_image: None,
             x,
             y,
             width,

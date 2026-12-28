@@ -198,6 +198,12 @@ pub struct Client {
     /// Kept for window rules, which do not exist yet.
     #[allow(dead_code)]
     pub instance: String,
+    /// `_NET_WM_PID`, when the client publishes it. Used to identify a
+    /// running AppImage independently of its window class.
+    pub pid: Option<u32>,
+    /// AppImage metadata and icon resolved from `pid` when this window was
+    /// managed, when it turned out to be a running AppImage or bundle.
+    pub app_image: Option<crate::desktop::DesktopEntry>,
 
     /// Client geometry, in root coordinates.
     pub x: i16,
@@ -338,6 +344,9 @@ impl Client {
             0,
             1024,
         );
+        let pid_cookie =
+            x11.conn
+                .get_property(false, window, x11.atoms.net_wm_pid, AtomEnum::ANY, 0, 1);
 
         let name = property_value(name_cookie);
         let wm_name = property_value(wm_name_cookie);
@@ -375,6 +384,7 @@ impl Client {
         let skip_taskbar = has(x11.atoms.net_wm_state_skip_taskbar) || skip_by_kind;
         let skip_pager = has(x11.atoms.net_wm_state_skip_pager) || skip_by_kind;
         let demands_attention = has(x11.atoms.net_wm_state_demands_attention);
+        let pid = property_cardinals(pid_cookie).and_then(|values| values.first().copied());
 
         Self {
             window,
@@ -384,6 +394,8 @@ impl Client {
             title,
             class,
             instance,
+            pid,
+            app_image: None,
             x: 0,
             y: 0,
             width: 1,

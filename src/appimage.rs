@@ -1,0 +1,564 @@
+//! AppImage and self-contained bundle discovery.
+//!
+//! AppImages carry their own icon and metadata in a standard root
+//! (`.DirIcon`, `*.desktop`). A running AppImage already has that root mounted
+//! at `APPDIR`; we read the icon and metadata from there and cache a copy by
+//! the image's path. That lets the dock and launcher identify and draw the
+//! application by its path and bundled icon instead of guessing from
+//! `WM_CLASS`, and keeps the entry available after the process exits.
+//!
+//! Nothing here executes the image. When a process exposes `APPIMAGE`/`APPDIR`
+//! we read the mount it already made; otherwise the mount table of the process
+//! still names the backing file for `mount_*` mounts (including AM's dwarfs
+//! bundles).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use serde::{Deserialize, Serialize};
+
+use crate::desktop::DesktopEntry;
+
+const CACHE_DIR: &str = "maverick/appimages";
+const META_FILE: &str = "meta.toml";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedMeta {
+    path: String,
+    name: String,
+    /// File name inside this cache directory, not a full path.
+    icon: String,
+    mtime_ns: u128,
+    size: u64,
+}
+
+fn cache_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path).join(CACHE_DIR));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".cache").join(CACHE_DIR))
+}
+
+/// Short, stable key for a canonical path. Cache directory names only need to
+/// be collision-free in practice and safe on every filesystem.
+fn cache_key(path: &Path) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn bytes_key(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    Some((mtime_ns, metadata.len()))
+}
+
+/// A readable human name for an image that has no embedded desktop metadata.
+fn file_display_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("AppImage");
+    if name.len() > ".appimage".len()
+        && name[name.len() - ".appimage".len()..].eq_ignore_ascii_case(".appimage")
+    {
+        name[..name.len() - ".appimage".len()].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn appdir_from_mount_point(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(".mount_"))
+}
+
+fn mount_root_for_path(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(part) = current {
+        if part
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".mount_"))
+        {
+            return Some(part.to_path_buf());
+        }
+        current = part.parent();
+    }
+    None
+}
+
+fn read_environ(proc_dir: &Path, key: &str) -> Option<PathBuf> {
+    let bytes = fs::read(proc_dir.join("environ")).ok()?;
+    let prefix = format!("{key}=");
+    for field in bytes.split(|byte| *byte == 0) {
+        let Ok(text) = std::str::from_utf8(field) else {
+            continue;
+        };
+        if let Some(value) = text.strip_prefix(&prefix)
+            && !value.is_empty()
+        {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+/// Find the AppImage backing file and its mounted root from the process's
+/// environment, command line, or mount table.
+fn process_image(pid: u32) -> Option<(PathBuf, Option<PathBuf>)> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let mut appimage = read_environ(&proc_dir, "APPIMAGE");
+    let mut appdir = read_environ(&proc_dir, "APPDIR").filter(|path| path.is_dir());
+
+    if appdir.is_none()
+        && let Ok(cmdline) = fs::read(proc_dir.join("cmdline"))
+        && let Some(first) = cmdline.split(|byte| *byte == 0).next()
+        && let Ok(text) = std::str::from_utf8(first)
+    {
+        let path = Path::new(text);
+        if let Some(root) = mount_root_for_path(path) {
+            appdir = Some(root);
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
+            && path.is_file()
+        {
+            appimage.get_or_insert_with(|| path.to_path_buf());
+        }
+    }
+
+    if let Ok(exe) = fs::read_link(proc_dir.join("exe")) {
+        if appdir.is_none()
+            && let Some(root) = mount_root_for_path(&exe)
+        {
+            appdir = Some(root);
+        } else if appimage.is_none()
+            && exe
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
+            && exe.is_file()
+        {
+            appimage = Some(exe);
+        } else if appimage.is_none()
+            && appdir.is_none()
+            && let Some(parent) = exe.parent()
+            && (parent.join(".DirIcon").is_file()
+                || parent.join("AppRun").is_file()
+                || parent.join("AM-VERIFIED").is_file())
+        {
+            appdir = Some(parent.to_path_buf());
+            appimage = Some(exe);
+        }
+    }
+
+    // A running AppImage already has its own mount. Use mountinfo only to
+    // connect a known APPDIR mount to its backing image, or a known image path
+    // to its mount — never to pick an arbitrary `mount_*` mount visible in the
+    // process's namespace (container sessions see every mounted AppImage).
+    if appdir.is_some() || appimage.is_some() {
+        let target_appdir = appdir.clone();
+        let target_image = appimage.as_ref().map(|path| canonical(path));
+        if let Ok(mountinfo) = fs::read_to_string(proc_dir.join("mountinfo")) {
+            for line in mountinfo.lines() {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let Some(mount_point) = fields.get(4).map(PathBuf::from) else {
+                    continue;
+                };
+                let Some(separator) = fields.iter().position(|field| *field == "-") else {
+                    continue;
+                };
+                let Some(source) = fields.get(separator + 2).map(PathBuf::from) else {
+                    continue;
+                };
+                let matches_dir = target_appdir.as_deref() == Some(mount_point.as_path());
+                let matches_image = target_image
+                    .as_deref()
+                    .is_some_and(|image| source == image || canonical(&source) == image);
+                if !matches_dir && !matches_image {
+                    continue;
+                }
+                if matches_dir && appimage.is_none() && source.is_file() {
+                    appimage = Some(source);
+                }
+                if matches_image
+                    && appdir
+                        .as_deref()
+                        .is_none_or(|dir| !appdir_from_mount_point(dir))
+                {
+                    appdir = Some(mount_point);
+                }
+                if appdir.is_some() && appimage.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let appimage = appimage?;
+    let appimage = canonical(&appimage);
+    if !appimage.is_file() {
+        return None;
+    }
+    Some((appimage, appdir))
+}
+
+fn resolve_icon_name(root: &Path, icon: &str) -> Option<PathBuf> {
+    let icon = icon.trim();
+    if icon.is_empty() {
+        return None;
+    }
+    let direct = Path::new(icon);
+    if direct.is_absolute() {
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+    } else {
+        for candidate in [
+            root.join(icon),
+            root.join(format!("{icon}.png")),
+            root.join(format!("{icon}.svg")),
+            root.join("icons").join(icon),
+            root.join("icons").join(format!("{icon}.png")),
+            root.join("icons").join(format!("{icon}.svg")),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn embedded_desktop(root: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut files: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (name, icon) = crate::desktop::desktop_name_and_icon(&text);
+        if name.is_some() || icon.is_some() {
+            return Some((name, icon));
+        }
+    }
+    None
+}
+
+fn image_metadata(image: &Path, appdir: Option<&Path>) -> (String, Option<PathBuf>) {
+    let mut name = None;
+    let mut icon = None;
+
+    if let Some(root) = appdir {
+        if let Some((embedded_name, embedded_icon)) = embedded_desktop(root) {
+            name = embedded_name;
+            if let Some(icon_name) = embedded_icon {
+                icon = resolve_icon_name(root, &icon_name);
+            }
+        }
+        let dir_icon = root.join(".DirIcon");
+        if dir_icon.is_file() {
+            icon = Some(dir_icon);
+        }
+    }
+
+    // AM's portable layout keeps the icon next to the wrapper, in `icons/`.
+    if icon.is_none() {
+        let base = image
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("icon");
+        if let Some(parent) = image.parent() {
+            for candidate in [
+                parent.join(".DirIcon"),
+                parent.join("icons").join(base),
+                parent.join("icons").join(format!("{base}.png")),
+                parent.join("icons").join(format!("{base}.svg")),
+                parent.join(format!("{base}.png")),
+                parent.join(format!("{base}.svg")),
+            ] {
+                if candidate.is_file() {
+                    icon = Some(candidate);
+                    break;
+                }
+            }
+        }
+    }
+
+    (name.unwrap_or_else(|| file_display_name(image)), icon)
+}
+
+fn read_meta(dir: &Path) -> Option<CachedMeta> {
+    let text = fs::read_to_string(dir.join(META_FILE)).ok()?;
+    toml::from_str(&text).ok()
+}
+
+fn entry_from_meta(dir: &Path, meta: CachedMeta) -> Option<DesktopEntry> {
+    let path = PathBuf::from(&meta.path);
+    if !path.is_file() {
+        return None;
+    }
+    let icon_path = dir.join(&meta.icon);
+    let icon = if icon_path.is_file() {
+        icon_path.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+    Some(DesktopEntry {
+        id: meta.path.clone(),
+        name: meta.name,
+        exec: crate::desktop::shell_quote(&meta.path),
+        executable: meta.path,
+        icon,
+        wm_class: None,
+        actions: Vec::new(),
+        appimage: Some(path),
+    })
+}
+
+/// Cache entries for AppImages this session (or a previous one) has seen.
+pub fn entries() -> Vec<DesktopEntry> {
+    cache_root().map_or_else(Vec::new, |root| entries_in(&root))
+}
+
+fn entries_in(root: &Path) -> Vec<DesktopEntry> {
+    let Ok(dirs) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<DesktopEntry> = dirs
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let meta = read_meta(&dir)?;
+            entry_from_meta(&dir, meta)
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
+    entries
+}
+
+/// Resolve an AppImage path that has not necessarily run yet.
+pub fn entry_for_path(path: &Path) -> Option<DesktopEntry> {
+    if !path.is_file() {
+        return None;
+    }
+    let path = canonical(path);
+    let dir = cache_root()?.join(cache_key(&path));
+    if let Some(meta) = read_meta(&dir)
+        && meta.path == path.to_string_lossy()
+        && let Some(entry) = entry_from_meta(&dir, meta)
+    {
+        return Some(entry);
+    }
+    let (name, icon) = image_metadata(&path, None);
+    let icon_string = icon
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let path_string = path.to_string_lossy().into_owned();
+    Some(DesktopEntry {
+        id: path_string.clone(),
+        name,
+        exec: crate::desktop::shell_quote(&path_string),
+        executable: path_string,
+        icon: icon_string,
+        wm_class: None,
+        actions: Vec::new(),
+        appimage: Some(path),
+    })
+}
+
+fn write_cache(
+    root: &Path,
+    path: &Path,
+    name: &str,
+    icon_source: Option<&Path>,
+) -> Option<DesktopEntry> {
+    let dir = root.join(cache_key(path));
+    let (mtime_ns, size) = file_stamp(path)?;
+    let path_string = path.to_string_lossy().into_owned();
+
+    if let Some(meta) = read_meta(&dir)
+        && meta.path == path_string
+        && meta.mtime_ns == mtime_ns
+        && meta.size == size
+        && dir.join(&meta.icon).is_file()
+    {
+        return entry_from_meta(&dir, meta);
+    }
+
+    fs::create_dir_all(&dir).ok()?;
+    let icon_file = match icon_source.and_then(|source| fs::read(source).ok()) {
+        Some(bytes) if !bytes.is_empty() => {
+            let name = format!("icon-{}", bytes_key(&bytes));
+            let icon_path = dir.join(&name);
+            let temp = dir.join(format!("{name}.tmp"));
+            fs::write(&temp, &bytes).ok()?;
+            fs::rename(&temp, &icon_path).ok()?;
+            // Drop older icon revisions for the same AppImage path.
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path != icon_path
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("icon-"))
+                    {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+            name
+        }
+        _ => read_meta(&dir)
+            .map(|meta| meta.icon)
+            .filter(|name| dir.join(name).is_file())
+            .unwrap_or_default(),
+    };
+
+    let meta = CachedMeta {
+        path: path_string,
+        name: name.to_string(),
+        icon: icon_file,
+        mtime_ns,
+        size,
+    };
+    let text = toml::to_string(&meta).ok()?;
+    let temp = dir.join(format!("{META_FILE}.tmp"));
+    fs::write(&temp, text).ok()?;
+    fs::rename(&temp, dir.join(META_FILE)).ok()?;
+    entry_from_meta(&dir, meta)
+}
+
+/// Detect a running AppImage from its process id, read its mounted root and
+/// cache the metadata and icon by canonical image path.
+pub fn detect(pid: u32) -> Option<DesktopEntry> {
+    let (image, appdir) = process_image(pid)?;
+    let (name, icon) = image_metadata(&image, appdir.as_deref());
+    let root = cache_root()?;
+    write_cache(&root, &image, &name, icon.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_is_stable_and_path_specific() {
+        let a = cache_key(Path::new("/home/user/Downloads/Foo.AppImage"));
+        let b = cache_key(Path::new("/home/user/Downloads/Foo.AppImage"));
+        let c = cache_key(Path::new("/home/user/Apps/Foo.AppImage"));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn display_name_strips_appimage_extension_case_insensitively() {
+        assert_eq!(file_display_name(Path::new("/x/Foo.AppImage")), "Foo");
+        assert_eq!(file_display_name(Path::new("/x/Bar.appimage")), "Bar");
+        assert_eq!(file_display_name(Path::new("/x/baz")), "baz");
+    }
+
+    #[test]
+    fn mount_root_is_derived_from_mounted_binary() {
+        let path = Path::new("/tmp/.mount_foo123/usr/bin/foo");
+        assert_eq!(
+            mount_root_for_path(path).as_deref(),
+            Some(Path::new("/tmp/.mount_foo123"))
+        );
+        assert_eq!(mount_root_for_path(Path::new("/usr/bin/foo")), None);
+    }
+
+    #[test]
+    fn cache_keeps_path_identity_and_copies_the_icon() {
+        let base = std::env::temp_dir().join(format!(
+            "maverick-appimage-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("Foo.AppImage");
+        let other = base.join("Other").join("Foo.AppImage");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&source, b"one").unwrap();
+        fs::write(&other, b"two").unwrap();
+        let icon = base.join("icon.svg");
+        fs::write(
+            &icon,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>",
+        )
+        .unwrap();
+        let root = base.join("cache");
+
+        let first = write_cache(&root, &source, "Foo", Some(&icon)).unwrap();
+        let second = write_cache(&root, &other, "Foo", Some(&icon)).unwrap();
+        assert_eq!(first.name, "Foo");
+        assert_eq!(first.appimage.as_deref(), Some(source.as_path()));
+        assert_eq!(second.appimage.as_deref(), Some(other.as_path()));
+        assert_ne!(first.id, second.id);
+        assert!(Path::new(&first.icon).is_file());
+        assert!(Path::new(&second.icon).is_file());
+        let mut icons = crate::icons::IconCache::new();
+        assert!(
+            icons.themed(None, &first.icon, 32).is_some(),
+            "the copied .DirIcon must load without an extension"
+        );
+        // Same path returns the cached entry without needing another icon copy.
+        let again = write_cache(&root, &source, "Foo", Some(&icon)).unwrap();
+        assert_eq!(first.icon, again.icon);
+        // Both paths are exposed to the launcher/dock, with their own identities.
+        let cached = entries_in(&root);
+        assert_eq!(cached.len(), 2);
+        assert!(
+            cached
+                .iter()
+                .any(|entry| entry.appimage.as_deref() == Some(source.as_path()))
+        );
+        assert!(
+            cached
+                .iter()
+                .any(|entry| entry.appimage.as_deref() == Some(other.as_path()))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+}
