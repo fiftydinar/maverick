@@ -6620,6 +6620,7 @@ mod tests {
             icon: "org.example.Trivalent".into(),
             wm_class: None,
             actions: Vec::new(),
+            appimage: None,
         };
         let entries = vec![entry];
 
@@ -6662,6 +6663,7 @@ mod tests {
             icon: "viber".into(),
             wm_class: None,
             actions: Vec::new(),
+            appimage: None,
         };
         assert_eq!(
             stream_icon(&stream, &[viber]).as_deref(),
@@ -6711,6 +6713,7 @@ mod tests {
             icon: "viber-icon".into(),
             wm_class: None,
             actions: Vec::new(),
+            appimage: None,
         };
         state.streams = vec![stream_fixture("ViberPC", Some("viber"))];
         let (_, rows) = sound_panel_rows_from(&state, &[entry]);

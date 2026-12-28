@@ -60,6 +60,7 @@ src/
   icons.rs      icon lookup: theme directories and _NET_WM_ICON
 
   desktop.rs    .desktop parsing, search, and Exec quoting
+  appimage.rs   running AppImage/bundle path, bundled icon and metadata cache
   search.rs     launcher matching across scripts and small typos
   translit.rs   Latin <-> Cyrillic transliteration and diacritic folding
   spawn.rs      launching a client pinned to the display we manage
@@ -326,6 +327,14 @@ A panel such as `xfce4-panel` is an ordinary managed client with
   scratchpad parking and Show Desktop are tracked separately, so switching
   workspaces or activating a minimized window does not reveal every other
   minimized window on that workspace.
+
+A running AppImage or self-contained bundle is identified by its canonical image
+path (`_NET_WM_PID` → `/proc/<pid>/environ` `APPIMAGE`/`APPDIR`, falling back to
+the process mount table), so two copies at different paths stay separate even
+when their `WM_CLASS` is identical. Its name and `.DirIcon` come from the mounted
+root and are cached by path under `$XDG_CACHE_HOME/maverick/appimages/`, which
+also supplies its launcher entry and pinned dock icon after it exits. Ordinary
+windows still group by desktop entry or window class.
 
 Each dock item groups windows by desktop entry or window class. Its running
 indicators form a left-to-right row below the icon even when the dock itself is

@@ -6,6 +6,7 @@
 //! sharp edges instead of a stretched 1x bitmap.
 
 mod alphabet;
+mod appimage;
 mod appmenu;
 mod bar;
 mod caffeine;

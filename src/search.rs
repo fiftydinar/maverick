@@ -256,6 +256,7 @@ mod tests {
             icon: String::new(),
             wm_class: None,
             actions: Vec::new(),
+            appimage: None,
         }
     }
 
