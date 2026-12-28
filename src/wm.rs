@@ -4103,7 +4103,16 @@ impl Wm {
                     client.window == event.window && client.frame == Some(event.event)
                 });
 
-                if !synthetic && (from_client || from_frame) {
+                // Unmapping an unframed client (a CSD window or AppImage with
+                // no frame) to minimise it, switch workspace or hide a tab
+                // sends an UnmapNotify whose event window is the client
+                // itself. That is our own hide, not the client withdrawing.
+                let hidden_by_wm = self.clients.iter().any(|client| {
+                    client.window == event.window
+                        && (client.hidden || client.tab_hidden || client.minimized)
+                });
+
+                if !synthetic && !hidden_by_wm && (from_client || from_frame) {
                     tracing::debug!(
                         window = event.window,
                         event_window = event.event,
